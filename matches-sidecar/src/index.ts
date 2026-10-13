@@ -1,6 +1,8 @@
-import { COMPETITIONS } from "../../lib/matches/catalog";
 import {
-  apiFootballSeason,
+  COMPETITIONS,
+  getApiFootballFixtureLeagueIds,
+} from "../../lib/matches/catalog";
+import {
   mapApiFootballStatus,
   mapFootballDataStatus,
   syncWindow,
@@ -175,9 +177,32 @@ function failure(
   };
 }
 
+const API_FOOTBALL_REQUEST_INTERVAL_MS = 7_000;
+
+function apiFootballSeasonForWindow(value: unknown, from: string, to: string) {
+  if (!isRecord(value) || !Array.isArray(value.seasons)) return null;
+  const candidates = value.seasons.flatMap((season) => {
+    if (!isRecord(season) || !Number.isInteger(season.year)) return [];
+    const start = cleanString(season.start, 20);
+    const end = cleanString(season.end, 20);
+    const overlapsWindow = start && end
+      ? start.slice(0, 10) <= to && end.slice(0, 10) >= from
+      : season.current === true;
+    return overlapsWindow
+      ? [{ year: season.year as number, current: season.current === true }]
+      : [];
+  });
+  return candidates.sort((left, right) =>
+    Number(right.current) - Number(left.current) || right.year - left.year,
+  )[0]?.year ?? null;
+}
+
+function pause(milliseconds: number) {
+  return new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+}
+
 async function apiFootballResults(
   env: Env,
-  season: number,
   from: string,
   to: string,
 ) {
@@ -191,10 +216,9 @@ async function apiFootballResults(
     };
   }
   const headers = { "x-apisports-key": key, accept: "application/json" };
-  let supportedLeagueIds: Set<number>;
+  let catalogEntries: Map<number, unknown>;
   try {
     const catalogUrl = new URL("https://v3.football.api-sports.io/leagues");
-    catalogUrl.searchParams.set("season", String(season));
     const catalog = await fetchJson(catalogUrl, headers);
     if (!catalog.response.ok || !isRecord(catalog.body) || !Array.isArray(catalog.body.response)) {
       return {
@@ -204,13 +228,11 @@ async function apiFootballResults(
         ),
       };
     }
-    supportedLeagueIds = new Set(
-      catalog.body.response.flatMap((entry) =>
-        isRecord(entry) && isRecord(entry.league) && typeof entry.league.id === "number"
-          ? [entry.league.id]
-          : [],
-      ),
-    );
+    catalogEntries = new Map(catalog.body.response.flatMap((entry) =>
+      isRecord(entry) && isRecord(entry.league) && typeof entry.league.id === "number"
+        ? [[entry.league.id, entry] as const]
+        : [],
+    ));
   } catch (error) {
     const errorClass = error instanceof DOMException && error.name === "AbortError"
       ? "provider_timeout"
@@ -223,54 +245,96 @@ async function apiFootballResults(
     };
   }
 
-  const results = await Promise.all(COMPETITIONS.map(async (competition) => {
-    if (!supportedLeagueIds.has(competition.apiFootballId)) {
-      return failure(competition.id, "api_football", "season_not_available");
+  const results: CompetitionSyncResult[] = [];
+  const tasks: Array<{
+    competitionId: string;
+    leagueId: number;
+    season: number;
+  }> = [];
+
+  for (const competition of COMPETITIONS) {
+    for (const leagueId of getApiFootballFixtureLeagueIds(competition)) {
+      const entry = catalogEntries.get(leagueId);
+      if (!entry) {
+        results.push(failure(
+          competition.id,
+          "api_football",
+          "provider_competition_missing",
+        ));
+        continue;
+      }
+      const season = apiFootballSeasonForWindow(entry, from, to);
+      if (season == null) {
+        results.push({
+          competitionId: competition.id,
+          provider: "api_football",
+          supported: true,
+          success: true,
+          fixtures: [],
+        });
+        continue;
+      }
+      tasks.push({ competitionId: competition.id, leagueId, season });
     }
+  }
+
+  for (let index = 0; index < tasks.length; index += 1) {
+    if (index > 0) await pause(API_FOOTBALL_REQUEST_INTERVAL_MS);
+    const task = tasks[index];
     try {
       const url = new URL("https://v3.football.api-sports.io/fixtures");
-      url.searchParams.set("league", String(competition.apiFootballId));
-      url.searchParams.set("season", String(season));
+      url.searchParams.set("league", String(task.leagueId));
+      url.searchParams.set("season", String(task.season));
       url.searchParams.set("from", from);
       url.searchParams.set("to", to);
       url.searchParams.set("timezone", "UTC");
       const result = await fetchJson(url, headers);
       if (!result.response.ok || !isRecord(result.body) || !Array.isArray(result.body.response)) {
-        return failure(competition.id, "api_football", safeErrorClass(result.response));
+        results.push(failure(
+          task.competitionId,
+          "api_football",
+          safeErrorClass(result.response),
+        ));
+        continue;
       }
       const hasProviderErrors = Array.isArray(result.body.errors)
         ? result.body.errors.length > 0
         : isRecord(result.body.errors) && Object.keys(result.body.errors).length > 0;
       if (hasProviderErrors) {
-        return failure(competition.id, "api_football", "provider_application_error");
+        results.push(failure(
+          task.competitionId,
+          "api_football",
+          "provider_application_error",
+        ));
+        continue;
       }
       const fixtures = result.body.response.flatMap((fixture) => {
         const parsed = parseApiFootballFixture(
           fixture,
-          competition.id,
-          competition.apiFootballId,
+          task.competitionId,
+          task.leagueId,
         );
         return parsed ? [parsed] : [];
       });
-      return {
-        competitionId: competition.id,
+      results.push({
+        competitionId: task.competitionId,
         provider: "api_football" as const,
         supported: true,
         success: true,
         fixtures,
-      };
+      });
     } catch (error) {
-      return failure(
-        competition.id,
+      results.push(failure(
+        task.competitionId,
         "api_football",
         error instanceof DOMException && error.name === "AbortError"
           ? "provider_timeout"
           : "provider_network",
-      );
+      ));
     }
-  }));
+  }
 
-  return { requests: 1 + COMPETITIONS.length, results };
+  return { requests: 1 + tasks.length, results };
 }
 
 async function footballDataResults(env: Env, from: string, to: string) {
@@ -361,9 +425,8 @@ async function postToSites(env: Env, payload: MatchSyncPayload) {
 export async function runScheduledMatchSync(env: Env, now = new Date()) {
   const startedAt = new Date().toISOString();
   const { from, to } = syncWindow(now, 42);
-  const season = apiFootballSeason(now);
   const [apiFootball, footballData] = await Promise.all([
-    apiFootballResults(env, season, from, to),
+    apiFootballResults(env, from, to),
     footballDataResults(env, from, to),
   ]);
   const payload: MatchSyncPayload = {
@@ -380,7 +443,6 @@ export async function runScheduledMatchSync(env: Env, now = new Date()) {
   const sites = await postToSites(env, payload);
   return {
     ok: true,
-    season,
     windowFrom: from,
     windowTo: to,
     apiFootballRequests: apiFootball.requests,
