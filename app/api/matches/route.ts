@@ -1,0 +1,52 @@
+import { COMPETITIONS, getCompetitionBySlug } from "../../../lib/matches/catalog";
+import { listUpcomingFixtures } from "../../../lib/matches/public.server";
+
+const headers = {
+  "cache-control": "public, max-age=300, s-maxage=900, stale-while-revalidate=3600",
+  "content-type": "application/json; charset=utf-8",
+};
+
+export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const slug = url.searchParams.get("competition")?.trim();
+  if (!slug) {
+    return Response.json(
+      {
+        competitions: COMPETITIONS.map((competition) => ({
+          id: competition.id,
+          slug: competition.slug,
+          short_name: competition.shortName,
+          name: competition.name,
+          name_zh: competition.nameZh,
+          category: competition.category,
+        })),
+      },
+      { headers },
+    );
+  }
+
+  const competition = getCompetitionBySlug(slug);
+  if (!competition) {
+    return Response.json(
+      { error: "unsupported_competition" },
+      { status: 400, headers: { "cache-control": "no-store" } },
+    );
+  }
+  const result = await listUpcomingFixtures(competition.slug);
+  return Response.json(
+    {
+      competition: {
+        id: competition.id,
+        slug: competition.slug,
+        short_name: competition.shortName,
+        name: competition.name,
+        name_zh: competition.nameZh,
+      },
+      fixtures: result.fixtures,
+      last_synced_at: result.lastSyncedAt,
+      unavailable: result.unavailable,
+    },
+    { status: result.unavailable ? 503 : 200, headers },
+  );
+}
+

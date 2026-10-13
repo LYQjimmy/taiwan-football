@@ -1,0 +1,320 @@
+import "server-only";
+
+import { getD1 } from "../../db";
+import { GEMINI_NEWS_MODEL } from "../ai/gemini-contract";
+import { AIProviderError } from "../ai/gemini.server";
+import type { GeminiErrorClass } from "../ai/gemini-error";
+import type { PublicInstagramPost } from "../meta-instagram.server";
+import { upsertRawPosts } from "../raw-posts.server";
+import { enforceAnalysisInvariants } from "./rules";
+import { updateSourceHealth } from "./source-health.server";
+import {
+  markRun,
+  prepareSidecarTasks,
+  processRevision,
+  type PendingRevision,
+  type ProcessingSummary,
+} from "./pipeline.server";
+import type { AIProvider, AIUsage, ArticleProposal, AssertionForArticle, EventCandidateProposal, RawPostAIInput, RawPostAnalysis } from "./types";
+import { NEWS_PIPELINE_VERSION } from "./types";
+import { parseArticleProposal, parseRawPostAnalysis } from "./validation";
+
+const LEASE_NAME = "news-sidecar-sync-v1";
+const LEASE_SECONDS = 270;
+const MAX_BODY_BYTES = 256 * 1024;
+const SOURCES = new Set(["fabriziorom", "433"]);
+const GEMINI_ERROR_CLASSES = new Set<GeminiErrorClass>([
+  "request_invalid", "authentication", "permission", "model_not_found", "rate_limit", "quota_exhausted",
+  "timeout", "network", "upstream_5xx", "http_error", "schema_invalid",
+]);
+
+type RuntimeEnvironment = { NEWS_SIDECAR_TOKEN?: unknown };
+type SafeError = {
+  error_class: GeminiErrorClass;
+  retryable: boolean;
+  http_status: number | null;
+  google_code: number | null;
+  google_status: string | null;
+};
+type ArticleByIndex = {
+  event_index: number;
+  title: string;
+  summary: string;
+  used_assertion_indexes: number[];
+  usage: AIUsage;
+};
+
+function object(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("schema_invalid");
+  return value as Record<string, unknown>;
+}
+
+function exactKeys(row: Record<string, unknown>, allowed: readonly string[]): void {
+  if (Object.keys(row).some((key) => !allowed.includes(key))) throw new Error("schema_invalid");
+}
+
+function requiredString(value: unknown, max = 500): string {
+  if (typeof value !== "string" || !value || value.length > max) throw new Error("schema_invalid");
+  return value;
+}
+
+function nullableString(value: unknown, max = 500): string | null {
+  return value === null ? null : requiredString(value, max);
+}
+
+function timestamp(value: unknown): string {
+  const text = requiredString(value, 40);
+  if (Number.isNaN(Date.parse(text))) throw new Error("schema_invalid");
+  return new Date(text).toISOString();
+}
+
+function nonNegativeInteger(value: unknown): number | null {
+  return value === null ? null : Number.isInteger(value) && Number(value) >= 0 ? Number(value) : (() => { throw new Error("schema_invalid"); })();
+}
+
+function usage(value: unknown): AIUsage {
+  const row = object(value);
+  exactKeys(row, ["inputTokens", "outputTokens"]);
+  return { inputTokens: nonNegativeInteger(row.inputTokens), outputTokens: nonNegativeInteger(row.outputTokens) };
+}
+
+function safeError(value: unknown): SafeError {
+  const row = object(value);
+  exactKeys(row, ["error_class", "retryable", "http_status", "google_code", "google_status"]);
+  if (!GEMINI_ERROR_CLASSES.has(row.error_class as GeminiErrorClass) || typeof row.retryable !== "boolean") throw new Error("schema_invalid");
+  const httpStatus = row.http_status === null ? null : nonNegativeInteger(row.http_status);
+  const googleCode = row.google_code === null ? null : nonNegativeInteger(row.google_code);
+  const googleStatus = row.google_status === null ? null : requiredString(row.google_status, 64);
+  if (googleStatus && !/^[A-Z][A-Z0-9_]{1,63}$/.test(googleStatus)) throw new Error("schema_invalid");
+  return { error_class: row.error_class as GeminiErrorClass, retryable: row.retryable, http_status: httpStatus, google_code: googleCode, google_status: googleStatus };
+}
+
+function articleByIndex(value: unknown): ArticleByIndex {
+  const row = object(value);
+  exactKeys(row, ["event_index", "title", "summary", "used_assertion_indexes", "usage"]);
+  if (!Number.isInteger(row.event_index) || Number(row.event_index) < 0) throw new Error("schema_invalid");
+  if (!Array.isArray(row.used_assertion_indexes) || !row.used_assertion_indexes.length || row.used_assertion_indexes.length > 30 || row.used_assertion_indexes.some((item) => !Number.isInteger(item) || Number(item) < 0)) throw new Error("schema_invalid");
+  const validated = parseArticleProposal({ title: row.title, summary: row.summary, used_assertion_ids: row.used_assertion_indexes.map(String) });
+  return {
+    event_index: Number(row.event_index), title: validated.title, summary: validated.summary,
+    used_assertion_indexes: row.used_assertion_indexes.map(Number), usage: usage(row.usage),
+  };
+}
+
+async function runtimeEnvironment(): Promise<RuntimeEnvironment> {
+  try {
+    const { env } = await import("cloudflare:workers");
+    return env as RuntimeEnvironment;
+  } catch {
+    return process.env as RuntimeEnvironment;
+  }
+}
+
+async function digest(value: string): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+}
+
+async function equalToken(left: string, right: string): Promise<boolean> {
+  const [a, b] = await Promise.all([digest(left), digest(right)]);
+  let mismatch = a.length ^ b.length;
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) mismatch |= (a[index] ?? 0) ^ (b[index] ?? 0);
+  return mismatch === 0;
+}
+
+export async function authorizeSidecar(request: Request): Promise<401 | 403 | null> {
+  const configured = (await runtimeEnvironment()).NEWS_SIDECAR_TOKEN;
+  const header = request.headers.get("authorization");
+  if (typeof configured !== "string" || configured.length < 32 || !header?.startsWith("Bearer ")) return 401;
+  return await equalToken(header.slice(7), configured) ? null : 403;
+}
+
+export async function readSidecarJson(request: Request): Promise<unknown> {
+  const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/.test(contentType)) throw new Error("content_type_invalid");
+  const declared = Number(request.headers.get("content-length") ?? 0);
+  if (declared > MAX_BODY_BYTES) throw new Error("payload_too_large");
+  const text = await request.text();
+  if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) throw new Error("payload_too_large");
+  try { return JSON.parse(text); } catch { throw new Error("json_invalid"); }
+}
+
+function changed(result: D1Result): boolean {
+  return result.success && Number(result.meta?.changes ?? 0) > 0;
+}
+
+export async function acquireSidecarState(database?: D1Database) {
+  database ??= await getD1();
+  const now = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + LEASE_SECONDS * 1_000).toISOString();
+  const leaseToken = crypto.randomUUID();
+  const acquired = await database.prepare(`INSERT INTO pipeline_leases (lease_name, owner_token, expires_at, acquired_at)
+    VALUES (?, ?, ?, ?) ON CONFLICT(lease_name) DO UPDATE SET owner_token = excluded.owner_token,
+    expires_at = excluded.expires_at, acquired_at = excluded.acquired_at WHERE pipeline_leases.expires_at <= ?`).bind(
+    LEASE_NAME, leaseToken, expiresAt, now, now,
+  ).run();
+  if (!changed(acquired)) return null;
+  const states = await database.prepare(`SELECT source, watermark_post_id, watermark_published_at, next_cursor,
+    possible_gap FROM source_health WHERE source IN ('fabriziorom','433') ORDER BY source`).all<{
+      source: string; watermark_post_id: string | null; watermark_published_at: string | null; next_cursor: string | null; possible_gap: number;
+    }>();
+  const probe = await database.prepare("SELECT last_success_at FROM pipeline_health WHERE pipeline_name = 'gemini-sidecar-probe'")
+    .first<{ last_success_at: string | null }>();
+  return {
+    lease_token: leaseToken,
+    lease_expires_at: expiresAt,
+    sources: ["433", "fabriziorom"].map((source) => {
+      const row = (states.results ?? []).find((item) => item.source === source);
+      return { source, watermark_post_id: row?.watermark_post_id ?? null, watermark_published_at: row?.watermark_published_at ?? null, next_cursor: row?.next_cursor ?? null, possible_gap: Boolean(row?.possible_gap) };
+    }),
+    ai_probe_required: !probe?.last_success_at,
+    limits: { max_pages_per_source: 2, max_ai_tasks: 1 },
+  };
+}
+
+async function validLease(database: D1Database, token: string): Promise<boolean> {
+  const row = await database.prepare("SELECT owner_token, expires_at FROM pipeline_leases WHERE lease_name = ?")
+    .bind(LEASE_NAME).first<{ owner_token: string; expires_at: string }>();
+  return Boolean(row && row.expires_at > new Date().toISOString() && await equalToken(row.owner_token, token));
+}
+
+function post(value: unknown, source: "fabriziorom" | "433"): PublicInstagramPost {
+  const row = object(value);
+  exactKeys(row, ["id", "caption", "media_type", "permalink", "timestamp"]);
+  const permalink = requiredString(row.permalink, 500);
+  const url = new URL(permalink);
+  if (url.protocol !== "https:" || !(url.hostname === "instagram.com" || url.hostname.endsWith(".instagram.com"))) throw new Error("schema_invalid");
+  return { source, id: requiredString(row.id, 200), caption: nullableString(row.caption, 20_000), media_type: requiredString(row.media_type, 40), permalink, timestamp: timestamp(row.timestamp) };
+}
+
+async function updateSource(database: D1Database, value: unknown): Promise<number> {
+  const row = object(value);
+  exactKeys(row, ["source", "success", "posts", "next_cursor", "possible_gap", "error_class"]);
+  if (!SOURCES.has(String(row.source)) || typeof row.success !== "boolean" || !Array.isArray(row.posts) || row.posts.length > 48 || typeof row.possible_gap !== "boolean") throw new Error("schema_invalid");
+  const source = row.source as "fabriziorom" | "433";
+  const posts = row.posts.map((item) => post(item, source));
+  const nextCursor = nullableString(row.next_cursor, 2_000);
+  const errorClass = row.error_class === null ? null : requiredString(row.error_class, 64);
+  if ((row.success && errorClass !== null) || (!row.success && !/^meta_(network|timeout|http_4xx|http_5xx|schema)$/.test(errorClass ?? ""))) throw new Error("schema_invalid");
+  if (posts.length) await upsertRawPosts(posts);
+  const attemptedAt = new Date().toISOString();
+  const newest = [...posts].sort((left, right) => right.timestamp.localeCompare(left.timestamp))[0];
+  await updateSourceHealth(database, {
+    source, attemptedAt, success: row.success, errorClass,
+    newestPostId: newest?.id ?? null, newestPublishedAt: newest?.timestamp ?? null,
+    nextCursor, possibleGap: row.possible_gap,
+  });
+  return posts.length;
+}
+
+export async function prepareSidecarCycle(value: unknown, database?: D1Database) {
+  database ??= await getD1();
+  const row = object(value);
+  exactKeys(row, ["action", "lease_token", "sources"]);
+  if (row.action !== "prepare" || !Array.isArray(row.sources) || row.sources.length !== 2) throw new Error("schema_invalid");
+  const leaseToken = requiredString(row.lease_token, 100);
+  if (!await validLease(database, leaseToken)) throw new Error("lease_invalid");
+  const unique = new Set(row.sources.map((item) => object(item).source));
+  if (unique.size !== 2 || !unique.has("433") || !unique.has("fabriziorom")) throw new Error("schema_invalid");
+  let observed = 0;
+  for (const source of row.sources) observed += await updateSource(database, source);
+  const prepared = await prepareSidecarTasks({ database, provider: { provider: "gemini", model: GEMINI_NEWS_MODEL }, limit: 1 });
+  return {
+    observed_posts: observed,
+    deterministic_rejections: prepared.rejected,
+    tasks: prepared.tasks.map((task) => ({
+      run_id: task.run_id, revision_id: task.revision_id, source: task.source,
+      source_post_timestamp: task.source_published_at, caption: task.caption_raw ?? "",
+    })),
+  };
+}
+
+class PrecomputedProvider implements AIProvider {
+  readonly provider = "gemini";
+  readonly model = GEMINI_NEWS_MODEL;
+  private articleIndex = 0;
+  constructor(private readonly analysis: RawPostAnalysis, private readonly analysisUsage: AIUsage, private readonly articles: ArticleByIndex[]) {}
+  async analyzeRawPost(): Promise<{ value: RawPostAnalysis; usage: AIUsage }> { return { value: this.analysis, usage: this.analysisUsage }; }
+  async writeArticle(input: { event: EventCandidateProposal; assertions: AssertionForArticle[] }): Promise<{ value: ArticleProposal; usage: AIUsage }> {
+    void input.event;
+    const article = this.articles[this.articleIndex++];
+    if (!article || article.event_index !== this.articleIndex - 1) throw new AIProviderError("schema_invalid", false);
+    const ids = article.used_assertion_indexes.map((index) => input.assertions[index]?.assertion_id);
+    if (ids.some((id) => !id)) throw new AIProviderError("schema_invalid", false);
+    return { value: parseArticleProposal({ title: article.title, summary: article.summary, used_assertion_ids: ids }), usage: article.usage };
+  }
+}
+
+async function updateProbe(database: D1Database, value: unknown): Promise<void> {
+  if (value === null) return;
+  const row = object(value);
+  exactKeys(row, ["ok", "error"]);
+  if (typeof row.ok !== "boolean") throw new Error("schema_invalid");
+  const now = new Date().toISOString();
+  const error = row.ok ? null : safeError(row.error);
+  await database.prepare(`INSERT INTO pipeline_health (
+    pipeline_name, last_attempt_at, last_success_at, last_error_class, consecutive_failures, updated_at
+  ) VALUES ('gemini-sidecar-probe', ?, ?, ?, ?, ?)
+  ON CONFLICT(pipeline_name) DO UPDATE SET last_attempt_at = excluded.last_attempt_at,
+    last_success_at = CASE WHEN excluded.last_error_class IS NULL THEN excluded.last_success_at ELSE pipeline_health.last_success_at END,
+    last_error_class = excluded.last_error_class,
+    consecutive_failures = CASE WHEN excluded.last_error_class IS NULL THEN 0 ELSE pipeline_health.consecutive_failures + 1 END,
+    updated_at = excluded.updated_at`).bind(now, row.ok ? now : null, error?.error_class ?? null, row.ok ? 0 : 1, now).run();
+}
+
+async function processingRow(database: D1Database, runId: string, revisionId: string): Promise<(PendingRevision & { retry_count: number; status: string }) | null> {
+  return database.prepare(`SELECT p.raw_post_id, r.revision_id, r.content_hash, p.source, r.caption_raw,
+    r.source_published_at, pr.retry_count, pr.status FROM processing_runs pr
+    JOIN raw_posts p ON p.raw_post_id = pr.raw_post_id JOIN raw_post_revisions r ON r.revision_id = pr.revision_id
+    WHERE pr.run_id = ? AND pr.revision_id = ? AND pr.pipeline_version = ?`).bind(
+    runId, revisionId, NEWS_PIPELINE_VERSION,
+  ).first<PendingRevision & { retry_count: number; status: string }>();
+}
+
+export async function finishSidecarCycle(value: unknown, database?: D1Database) {
+  database ??= await getD1();
+  const row = object(value);
+  exactKeys(row, ["action", "lease_token", "ai_probe", "results"]);
+  if (row.action !== "results" || !Array.isArray(row.results) || row.results.length > 1) throw new Error("schema_invalid");
+  const leaseToken = requiredString(row.lease_token, 100);
+  if (!await validLease(database, leaseToken)) throw new Error("lease_invalid");
+  await updateProbe(database, row.ai_probe);
+  const summary: ProcessingSummary = { attempted: 0, succeeded: 0, retryable: 0, needsReview: 0, rejected: 0 };
+  for (const item of row.results) {
+    const result = object(item);
+    exactKeys(result, ["run_id", "revision_id", "analysis", "articles", "usage", "error"]);
+    const runId = requiredString(result.run_id, 100);
+    const revisionId = requiredString(result.revision_id, 200);
+    const pending = await processingRow(database, runId, revisionId);
+    if (!pending || pending.status === "succeeded" || pending.status === "needs_review" || pending.status === "failed") continue;
+    if (pending.status !== "processing") throw new Error("run_not_claimed");
+    if (result.error !== null) {
+      const error = safeError(result.error);
+      const providerError = new AIProviderError(error.error_class, error.retryable, { httpStatus: error.http_status, googleCode: error.google_code, googleStatus: error.google_status });
+      await markRun(database, runId, error.retryable ? "retryable" : "needs_review", {
+        errorClass: providerError.persistedClass(), retryCount: error.retryable ? pending.retry_count + 1 : pending.retry_count,
+      });
+      if (error.retryable) summary.retryable += 1; else summary.needsReview += 1;
+      continue;
+    }
+    if (!Array.isArray(result.articles)) throw new Error("schema_invalid");
+    const analysis = parseRawPostAnalysis(result.analysis);
+    const articles = result.articles.map(articleByIndex);
+    const input: RawPostAIInput = { source: pending.source, source_post_timestamp: pending.source_published_at, caption: pending.caption_raw ?? "" };
+    const enforced = enforceAnalysisInvariants(input, analysis);
+    const expected = enforced.decision === "keep" && enforced.assertions.length > 0 ? enforced.event_candidates.length : 0;
+    if (articles.length !== expected || articles.some((article, index) => article.event_index !== index)) throw new Error("schema_invalid");
+    const provider = new PrecomputedProvider(analysis, usage(result.usage), articles);
+    await processRevision(database, pending, provider, summary, { runId, retryCount: pending.retry_count });
+  }
+  const now = new Date().toISOString();
+  await database.prepare(`INSERT INTO pipeline_health (
+    pipeline_name, last_attempt_at, last_success_at, last_error_class, consecutive_failures,
+    retryable_failures, needs_review_count, updated_at
+  ) VALUES ('news-v1', ?, ?, NULL, 0, ?, ?, ?)
+  ON CONFLICT(pipeline_name) DO UPDATE SET last_attempt_at = excluded.last_attempt_at,
+    last_success_at = excluded.last_success_at, last_error_class = NULL, consecutive_failures = 0,
+    retryable_failures = excluded.retryable_failures, needs_review_count = excluded.needs_review_count,
+    updated_at = excluded.updated_at`).bind(now, now, summary.retryable, summary.needsReview, now).run();
+  await database.prepare("DELETE FROM pipeline_leases WHERE lease_name = ? AND owner_token = ?").bind(LEASE_NAME, leaseToken).run();
+  return summary;
+}

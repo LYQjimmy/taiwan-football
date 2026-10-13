@@ -1,0 +1,433 @@
+import "server-only";
+
+import { getD1 } from "../../db";
+import { AIProviderError, GeminiProvider } from "../ai/gemini.server";
+import {
+  ARTICLE_PROMPT_VERSION,
+  NEWS_PIPELINE_VERSION,
+  NEWS_PROMPT_VERSION,
+  NEWS_SCHEMA_VERSION,
+  type AIProvider,
+  type AssertionForArticle,
+  type EventCandidateProposal,
+  type RawPostAIInput,
+} from "./types";
+import {
+  buildEventKey,
+  deterministicEligibility,
+  enforceAnalysisInvariants,
+  transferWindowFor,
+} from "./rules";
+
+export type PendingRevision = {
+  raw_post_id: string;
+  revision_id: string;
+  content_hash: string;
+  source: "fabriziorom" | "433";
+  caption_raw: string | null;
+  source_published_at: string;
+};
+
+type ExistingEvent = {
+  event_id: string;
+  transfer_status: string | null;
+  transfer_outcome: string | null;
+};
+type ExistingArticle = {
+  article_id: string;
+  current_revision_number: number;
+  current_revision_id: string | null;
+  current_used_assertion_ids_json: string | null;
+};
+
+export type ProcessingSummary = {
+  attempted: number;
+  succeeded: number;
+  retryable: number;
+  needsReview: number;
+  rejected: number;
+};
+
+function changes(result: D1Result): number {
+  return typeof result.meta?.changes === "number" ? result.meta.changes : result.success ? 1 : 0;
+}
+
+function boundedRetryAt(retryCount: number): string {
+  const seconds = Math.min(6 * 60 * 60, 60 * 2 ** Math.min(retryCount, 8));
+  return new Date(Date.now() + seconds * 1_000).toISOString();
+}
+
+async function acquireLease(database: D1Database, leaseName: string, seconds = 120): Promise<string | null> {
+  const owner = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const expires = new Date(Date.now() + seconds * 1_000).toISOString();
+  const result = await database.prepare(`INSERT INTO pipeline_leases (lease_name, owner_token, expires_at, acquired_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(lease_name) DO UPDATE SET owner_token = excluded.owner_token, expires_at = excluded.expires_at, acquired_at = excluded.acquired_at
+    WHERE pipeline_leases.expires_at <= ?`).bind(leaseName, owner, expires, now, now).run();
+  return result.success && changes(result) > 0 ? owner : null;
+}
+
+async function releaseLease(database: D1Database, leaseName: string, owner: string): Promise<void> {
+  await database.prepare("DELETE FROM pipeline_leases WHERE lease_name = ? AND owner_token = ?").bind(leaseName, owner).run();
+}
+
+export async function claimProcessingRun(database: D1Database, row: PendingRevision, provider: Pick<AIProvider, "provider" | "model">): Promise<{ runId: string; retryCount: number } | null> {
+  const existing = await database.prepare(`SELECT run_id, status, retry_count, next_retry_at
+    FROM processing_runs WHERE revision_id = ? AND pipeline_version = ? LIMIT 1`)
+    .bind(row.revision_id, NEWS_PIPELINE_VERSION)
+    .first<{ run_id: string; status: string; retry_count: number; next_retry_at: string | null }>();
+  const now = new Date().toISOString();
+  if (existing) {
+    if (existing.status === "succeeded" || existing.status === "processing" || existing.status === "needs_review" || existing.status === "failed") return null;
+    if (existing.next_retry_at && existing.next_retry_at > now) return null;
+    const result = await database.prepare(`UPDATE processing_runs SET status = 'processing', started_at = ?, updated_at = ?, error_class = NULL
+      WHERE run_id = ? AND status IN ('pending','retryable')`).bind(now, now, existing.run_id).run();
+    return result.success && changes(result) > 0 ? { runId: existing.run_id, retryCount: existing.retry_count } : null;
+  }
+  const runId = crypto.randomUUID();
+  const result = await database.prepare(`INSERT OR IGNORE INTO processing_runs (
+    run_id, raw_post_id, revision_id, input_content_hash, pipeline_version, provider, model,
+    prompt_version, schema_version, status, retry_count, started_at, created_at, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', 0, ?, ?, ?)`).bind(
+    runId, row.raw_post_id, row.revision_id, row.content_hash, NEWS_PIPELINE_VERSION,
+    provider.provider, provider.model, NEWS_PROMPT_VERSION, NEWS_SCHEMA_VERSION, now, now, now,
+  ).run();
+  return result.success && changes(result) > 0 ? { runId, retryCount: 0 } : null;
+}
+
+export async function markRun(database: D1Database, runId: string, status: string, options: {
+  errorClass?: string | null;
+  retryCount?: number;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+} = {}): Promise<void> {
+  const now = new Date().toISOString();
+  const nextRetry = status === "retryable" ? boundedRetryAt(options.retryCount ?? 1) : null;
+  await database.prepare(`UPDATE processing_runs SET status = ?, retry_count = ?, next_retry_at = ?, error_class = ?,
+    input_tokens = ?, output_tokens = ?, completed_at = ?, updated_at = ? WHERE run_id = ?`).bind(
+    status, options.retryCount ?? 0, nextRetry, options.errorClass ?? null,
+    options.inputTokens ?? null, options.outputTokens ?? null,
+    status === "retryable" ? null : now, now, runId,
+  ).run();
+}
+
+async function persistAssertions(database: D1Database, row: PendingRevision, runId: string, proposal: ReturnType<typeof enforceAnalysisInvariants>): Promise<AssertionForArticle[]> {
+  const now = new Date().toISOString();
+  const alreadyPersisted = await database.prepare(`SELECT assertion_id, source, subject_text, predicate,
+    object_text, modality, evidence_excerpt FROM source_assertions
+    WHERE revision_id = ? ORDER BY created_at, assertion_id`).bind(row.revision_id).all<AssertionForArticle>();
+  if ((alreadyPersisted.results ?? []).length > 0) return alreadyPersisted.results ?? [];
+
+  const superseded = await database.prepare(`SELECT assertion_id, assertion_status FROM source_assertions
+    WHERE raw_post_id = ? AND revision_id <> ? AND assertion_status IN ('active','needs_review')`)
+    .bind(row.raw_post_id, row.revision_id).all<{ assertion_id: string; assertion_status: string }>();
+  const assertions = proposal.assertions.map((assertion) => ({
+    ...assertion,
+    assertion_id: crypto.randomUUID(),
+    source: row.source,
+  }));
+  if (assertions.length === 0) return [];
+  const statements = [
+    ...(superseded.results ?? []).flatMap((assertion) => [
+      database.prepare("UPDATE source_assertions SET assertion_status = 'superseded', updated_at = ? WHERE assertion_id = ?")
+        .bind(now, assertion.assertion_id),
+      database.prepare(`INSERT INTO assertion_status_history (
+        history_id, assertion_id, previous_status, next_status, reason, processing_run_id, created_at
+      ) VALUES (?, ?, ?, 'superseded', 'raw_post_revision', ?, ?)`).bind(
+        crypto.randomUUID(), assertion.assertion_id, assertion.assertion_status, runId, now,
+      ),
+    ]),
+    ...assertions.flatMap((assertion) => [
+    database.prepare(`INSERT INTO source_assertions (
+      assertion_id, raw_post_id, revision_id, source, assertion_type, subject_text, predicate,
+      object_text, modality, evidence_excerpt, confidence, normalized_json, assertion_status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`).bind(
+      assertion.assertion_id, row.raw_post_id, row.revision_id, row.source, assertion.assertion_type,
+      assertion.subject_text, assertion.predicate, assertion.object_text, assertion.modality,
+      assertion.evidence_excerpt, assertion.confidence,
+      proposal.decision === "needs_review" ? "needs_review" : "active", now, now,
+    ),
+    database.prepare(`INSERT INTO assertion_status_history (
+      history_id, assertion_id, previous_status, next_status, reason, processing_run_id, created_at
+    ) VALUES (?, ?, NULL, ?, 'initial_extraction', ?, ?)`).bind(
+      crypto.randomUUID(), assertion.assertion_id,
+      proposal.decision === "needs_review" ? "needs_review" : "active", runId, now,
+    ),
+    ]),
+  ];
+  const results = await database.batch(statements);
+  if (results.some((result) => !result.success)) throw new Error("assertion_persistence_failed");
+  return assertions.map((assertion) => ({
+    assertion_id: assertion.assertion_id,
+    source: row.source,
+    subject_text: assertion.subject_text,
+    predicate: assertion.predicate,
+    object_text: assertion.object_text,
+    modality: assertion.modality,
+    evidence_excerpt: assertion.evidence_excerpt,
+  }));
+}
+
+async function upsertEvent(database: D1Database, row: PendingRevision, event: EventCandidateProposal, assertions: AssertionForArticle[], runId: string, needsReview: boolean): Promise<string> {
+  const eventKey = buildEventKey(event, row.source_published_at);
+  const existing = await database.prepare(`SELECT event_id, transfer_status, transfer_outcome FROM news_events
+    WHERE event_key = ? AND transfer_window = ? AND merged_into_event_id IS NULL LIMIT 1`)
+    .bind(eventKey, event.category === "transfer" ? transferWindowFor(row.source_published_at) : null)
+    .first<ExistingEvent>();
+  const now = new Date().toISOString();
+  const eventId = existing?.event_id ?? crypto.randomUUID();
+  const outcomesInConflict = Boolean(
+    existing?.transfer_outcome && event.transfer_outcome &&
+    existing.transfer_outcome !== event.transfer_outcome &&
+    [existing.transfer_outcome, event.transfer_outcome].some((value) => ["completed", "collapsed", "cancelled", "staying"].includes(value)),
+  );
+  const statusRank = ["rumour", "interest", "contact", "negotiations", "bid", "agreement", "here_we_go", "official"];
+  const strongerStatus = !existing?.transfer_status || !event.transfer_status
+    ? event.transfer_status ?? existing?.transfer_status ?? null
+    : statusRank.indexOf(event.transfer_status) >= statusRank.indexOf(existing.transfer_status)
+      ? event.transfer_status
+      : existing.transfer_status;
+  if (existing) {
+    await database.prepare(`UPDATE news_events SET last_source_published_at = CASE WHEN ? > last_source_published_at THEN ? ELSE last_source_published_at END,
+      transfer_status = ?, bid_status = COALESCE(?, bid_status),
+      transfer_outcome = COALESCE(?, transfer_outcome), agreement_scope = COALESCE(?, agreement_scope),
+      official_basis = COALESCE(?, official_basis), primary_source = CASE WHEN category = 'transfer' AND ? = 'fabriziorom' THEN ? ELSE primary_source END,
+      review_state = CASE WHEN ? THEN 'needs_review' ELSE review_state END,
+      updated_at = ? WHERE event_id = ?`).bind(
+      row.source_published_at, row.source_published_at, strongerStatus, event.bid_status,
+      event.transfer_outcome, event.agreement_scope, event.official_basis, row.source, row.source,
+      needsReview || outcomesInConflict ? 1 : 0, now, eventId,
+    ).run();
+  } else {
+    await database.prepare(`INSERT INTO news_events (
+      event_id, category, subcategory, event_state, transfer_status, bid_status, transfer_outcome,
+      agreement_scope, official_basis, transfer_fee_json, contract_length, primary_source, person_text,
+      from_club_text, to_club_text, competition_text, transfer_window, event_proposition, event_key,
+      first_source_published_at, last_source_published_at, review_state, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
+      eventId, event.category, event.subcategory,
+      event.transfer_outcome === "completed" ? "confirmed" : "developing",
+      event.transfer_status, event.bid_status, event.transfer_outcome, event.agreement_scope,
+      event.official_basis, event.transfer_fee ? JSON.stringify(event.transfer_fee) : null,
+      event.contract_length, row.source, event.players[0] ?? null, event.from_club, event.to_club,
+      event.competitions[0] ?? null, event.category === "transfer" ? transferWindowFor(row.source_published_at) : null,
+      event.event_proposition, eventKey, row.source_published_at, row.source_published_at,
+      needsReview ? "needs_review" : "auto_approved", now, now,
+    ).run();
+  }
+  const selected = event.assertion_indexes.flatMap((index) => assertions[index] ? [assertions[index]] : []);
+  if (selected.length) {
+    const linked = await database.batch(selected.map((assertion, index) => database.prepare(`INSERT OR IGNORE INTO event_sources (
+      event_id, raw_post_id, assertion_id, source_role, merge_confidence, added_at
+    ) VALUES (?, ?, ?, ?, ?, ?)`).bind(
+      eventId, row.raw_post_id, assertion.assertion_id,
+      outcomesInConflict ? "contradicting" : index === 0 && !existing ? "primary" : "corroborating", 1, now,
+    )));
+    if (linked.some((result) => !result.success)) throw new Error("event_link_failed");
+  }
+  return eventId;
+}
+
+async function persistArticle(database: D1Database, eventId: string, event: EventCandidateProposal, assertions: AssertionForArticle[], provider: AIProvider): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
+  const proposal = await provider.writeArticle({ event, assertions });
+  const allowedIds = new Set(assertions.map((assertion) => assertion.assertion_id));
+  if (!proposal.value.used_assertion_ids.length || proposal.value.used_assertion_ids.some((id) => !allowedIds.has(id))) {
+    throw new AIProviderError("schema_invalid", false);
+  }
+  const existing = await database.prepare(`SELECT a.article_id, a.current_revision_number,
+    (SELECT article_revision_id FROM article_revisions WHERE article_id = a.article_id AND revision_number = a.current_revision_number) AS current_revision_id,
+    (SELECT used_assertion_ids_json FROM article_revisions WHERE article_id = a.article_id AND revision_number = a.current_revision_number) AS current_used_assertion_ids_json
+    FROM news_articles a WHERE a.event_id = ? LIMIT 1`).bind(eventId).first<ExistingArticle>();
+  const evidenceKey = JSON.stringify([...proposal.value.used_assertion_ids].sort());
+  if (existing?.current_used_assertion_ids_json) {
+    try {
+      const currentKey = JSON.stringify((JSON.parse(existing.current_used_assertion_ids_json) as string[]).sort());
+      if (currentKey === evidenceKey) return proposal.usage;
+    } catch {
+      // A malformed legacy evidence list is replaced by a valid revision below.
+    }
+  }
+  const articleId = existing?.article_id ?? crypto.randomUUID();
+  const revisionNumber = (existing?.current_revision_number ?? 0) + 1;
+  const revisionId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const statements = [
+    existing
+      ? database.prepare(`UPDATE news_articles SET current_revision_number = ?, article_status = 'published', published_at = COALESCE(published_at, ?), updated_at = ? WHERE article_id = ?`)
+        .bind(revisionNumber, now, now, articleId)
+      : database.prepare(`INSERT INTO news_articles (article_id, event_id, language, current_revision_number, article_status, published_at, created_at, updated_at)
+        VALUES (?, ?, 'zh-Hant-TW', 1, 'published', ?, ?, ?)`).bind(articleId, eventId, now, now, now),
+    database.prepare(`INSERT INTO article_revisions (
+      article_revision_id, article_id, revision_number, title, summary, body, article_status,
+      used_assertion_ids_json, previous_revision_id, provider, model, prompt_version, schema_version,
+      generated_at, published_at
+    ) VALUES (?, ?, ?, ?, ?, NULL, 'published', ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
+      revisionId, articleId, revisionNumber, proposal.value.title, proposal.value.summary,
+      evidenceKey, existing?.current_revision_id ?? null,
+      provider.provider, provider.model, ARTICLE_PROMPT_VERSION, NEWS_SCHEMA_VERSION, now, now,
+    ),
+    ...proposal.value.used_assertion_ids.map((assertionId) => database.prepare(`INSERT INTO article_evidence (
+      article_revision_id, assertion_id, supported_claim
+    ) VALUES (?, ?, ?)`).bind(revisionId, assertionId, proposal.value.summary)),
+  ];
+  const results = await database.batch(statements);
+  if (results.some((result) => !result.success)) throw new Error("article_persistence_failed");
+  return proposal.usage;
+}
+
+export async function processRevision(database: D1Database, row: PendingRevision, provider: AIProvider, summary: ProcessingSummary, existingClaim?: { runId: string; retryCount: number }): Promise<void> {
+  const input: RawPostAIInput = { source: row.source, source_post_timestamp: row.source_published_at, caption: row.caption_raw ?? "" };
+  const eligibility = deterministicEligibility(input);
+  const claim = existingClaim ?? await claimProcessingRun(database, row, provider);
+  if (!claim) return;
+  summary.attempted += 1;
+  if (!eligibility.eligible) {
+    await markRun(database, claim.runId, "succeeded");
+    await database.prepare("UPDATE raw_posts SET processed = 1 WHERE raw_post_id = ? AND current_revision_id = ?").bind(row.raw_post_id, row.revision_id).run();
+    summary.rejected += 1;
+    return;
+  }
+  try {
+    const analyzed = await provider.analyzeRawPost(input);
+    const proposal = enforceAnalysisInvariants(input, analyzed.value);
+    if (proposal.decision === "reject") {
+      await markRun(database, claim.runId, "succeeded", analyzed.usage);
+      await database.prepare("UPDATE raw_posts SET processed = 1 WHERE raw_post_id = ? AND current_revision_id = ?").bind(row.raw_post_id, row.revision_id).run();
+      summary.rejected += 1;
+      return;
+    }
+    const assertions = await persistAssertions(database, row, claim.runId, proposal);
+    let articleInputTokens = 0;
+    let articleOutputTokens = 0;
+    for (const event of proposal.event_candidates) {
+      const eventId = await upsertEvent(database, row, event, assertions, claim.runId, proposal.decision === "needs_review");
+      if (proposal.decision === "keep" && assertions.length > 0) {
+        const articleUsage = await persistArticle(database, eventId, event, assertions, provider);
+        articleInputTokens += articleUsage.inputTokens ?? 0;
+        articleOutputTokens += articleUsage.outputTokens ?? 0;
+      }
+    }
+    const status = proposal.decision === "needs_review" || proposal.event_candidates.length === 0 ? "needs_review" : "succeeded";
+    await markRun(database, claim.runId, status, {
+      inputTokens: (analyzed.usage.inputTokens ?? 0) + articleInputTokens,
+      outputTokens: (analyzed.usage.outputTokens ?? 0) + articleOutputTokens,
+    });
+    await database.prepare("UPDATE raw_posts SET processed = 1 WHERE raw_post_id = ? AND current_revision_id = ?").bind(row.raw_post_id, row.revision_id).run();
+    if (status === "needs_review") summary.needsReview += 1;
+    else summary.succeeded += 1;
+  } catch (error) {
+    if (error instanceof AIProviderError && error.retryable) {
+      await markRun(database, claim.runId, "retryable", { errorClass: error.persistedClass(), retryCount: claim.retryCount + 1 });
+      summary.retryable += 1;
+      return;
+    }
+    await markRun(database, claim.runId, "needs_review", {
+      errorClass: error instanceof AIProviderError ? error.persistedClass() : "pipeline_error",
+      retryCount: claim.retryCount,
+    });
+    summary.needsReview += 1;
+  }
+}
+
+export type SidecarPreparedTask = PendingRevision & { run_id: string; retry_count: number };
+
+export async function prepareSidecarTasks(options: {
+  database: D1Database;
+  provider: Pick<AIProvider, "provider" | "model">;
+  limit?: number;
+}): Promise<{ tasks: SidecarPreparedTask[]; rejected: number }> {
+  const now = new Date().toISOString();
+  const staleBefore = new Date(Date.now() - 10 * 60 * 1_000).toISOString();
+  await options.database.prepare(`UPDATE processing_runs SET status = 'retryable', next_retry_at = ?,
+    error_class = 'sidecar_lease_expired', updated_at = ?
+    WHERE pipeline_version = ? AND status = 'processing' AND started_at < ?`).bind(
+    now, now, NEWS_PIPELINE_VERSION, staleBefore,
+  ).run();
+  const limit = Math.max(1, Math.min(options.limit ?? 1, 3));
+  const rows = await options.database.prepare(`SELECT p.raw_post_id, r.revision_id, r.content_hash, p.source,
+    r.caption_raw, r.source_published_at FROM raw_posts p
+    JOIN raw_post_revisions r ON r.revision_id = p.current_revision_id
+    LEFT JOIN processing_runs pr ON pr.revision_id = r.revision_id AND pr.pipeline_version = ?
+    WHERE p.unavailable_at IS NULL AND (
+      pr.run_id IS NULL OR (pr.status = 'retryable' AND (pr.next_retry_at IS NULL OR pr.next_retry_at <= ?))
+    ) ORDER BY r.source_published_at ASC LIMIT ?`).bind(
+    NEWS_PIPELINE_VERSION, now, limit,
+  ).all<PendingRevision>();
+  const tasks: SidecarPreparedTask[] = [];
+  let rejected = 0;
+  for (const row of rows.results ?? []) {
+    const claim = await claimProcessingRun(options.database, row, options.provider);
+    if (!claim) continue;
+    const input: RawPostAIInput = { source: row.source, source_post_timestamp: row.source_published_at, caption: row.caption_raw ?? "" };
+    if (!deterministicEligibility(input).eligible) {
+      await markRun(options.database, claim.runId, "succeeded");
+      await options.database.prepare("UPDATE raw_posts SET processed = 1 WHERE raw_post_id = ? AND current_revision_id = ?")
+        .bind(row.raw_post_id, row.revision_id).run();
+      rejected += 1;
+      continue;
+    }
+    tasks.push({ ...row, run_id: claim.runId, retry_count: claim.retryCount });
+  }
+  return { tasks, rejected };
+}
+
+export async function processPendingNews(options: { limit?: number; provider?: AIProvider; database?: D1Database } = {}): Promise<ProcessingSummary> {
+  const database = options.database ?? await getD1();
+  const provider = options.provider ?? new GeminiProvider();
+  const limit = Math.max(1, Math.min(options.limit ?? 8, 25));
+  const leaseName = "news-pipeline-v1";
+  const owner = await acquireLease(database, leaseName);
+  const summary: ProcessingSummary = { attempted: 0, succeeded: 0, retryable: 0, needsReview: 0, rejected: 0 };
+  if (!owner) return summary;
+  const startedAt = new Date().toISOString();
+  try {
+    const rows = await database.prepare(`SELECT p.raw_post_id, r.revision_id, r.content_hash, p.source,
+      r.caption_raw, r.source_published_at FROM raw_posts p
+      JOIN raw_post_revisions r ON r.revision_id = p.current_revision_id
+      LEFT JOIN processing_runs pr ON pr.revision_id = r.revision_id AND pr.pipeline_version = ?
+      WHERE p.unavailable_at IS NULL AND (
+        pr.run_id IS NULL OR (pr.status = 'retryable' AND (pr.next_retry_at IS NULL OR pr.next_retry_at <= ?))
+      ) ORDER BY r.source_published_at ASC LIMIT ?`).bind(NEWS_PIPELINE_VERSION, startedAt, limit).all<PendingRevision>();
+    for (const row of rows.results ?? []) await processRevision(database, row, provider, summary);
+    const successAt = new Date().toISOString();
+    await database.prepare(`INSERT INTO pipeline_health (
+      pipeline_name, last_attempt_at, last_success_at, last_error_class, consecutive_failures,
+      pending_backlog, retryable_failures, needs_review_count, updated_at
+    ) VALUES ('news-v1', ?, ?, NULL, 0, 0, ?, ?, ?)
+    ON CONFLICT(pipeline_name) DO UPDATE SET last_attempt_at = excluded.last_attempt_at,
+      last_success_at = excluded.last_success_at, last_error_class = NULL, consecutive_failures = 0,
+      retryable_failures = excluded.retryable_failures, needs_review_count = excluded.needs_review_count,
+      updated_at = excluded.updated_at`).bind(startedAt, successAt, summary.retryable, summary.needsReview, successAt).run();
+    return summary;
+  } finally {
+    await releaseLease(database, leaseName, owner);
+  }
+}
+
+export async function mergeNewsEvents(options: {
+  sourceEventId: string;
+  targetEventId: string;
+  reason: string;
+  confidence: number;
+  processingRunId?: string;
+  database?: D1Database;
+}): Promise<void> {
+  if (options.sourceEventId === options.targetEventId || options.confidence < 0 || options.confidence > 1) throw new Error("invalid_merge");
+  const database = options.database ?? await getD1();
+  const source = await database.prepare("SELECT * FROM news_events WHERE event_id = ? AND merged_into_event_id IS NULL").bind(options.sourceEventId).first<Record<string, unknown>>();
+  const target = await database.prepare("SELECT event_id FROM news_events WHERE event_id = ? AND merged_into_event_id IS NULL").bind(options.targetEventId).first();
+  if (!source || !target) throw new Error("event_not_mergeable");
+  const now = new Date().toISOString();
+  const results = await database.batch([
+    database.prepare("UPDATE news_events SET merged_into_event_id = ?, updated_at = ? WHERE event_id = ? AND merged_into_event_id IS NULL").bind(options.targetEventId, now, options.sourceEventId),
+    database.prepare(`INSERT INTO event_merge_history (
+      merge_id, source_event_id, target_event_id, merge_reason, merge_confidence, automated,
+      pipeline_version, processing_run_id, prior_state_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`).bind(
+      crypto.randomUUID(), options.sourceEventId, options.targetEventId, options.reason.slice(0, 300),
+      options.confidence, NEWS_PIPELINE_VERSION, options.processingRunId ?? null, JSON.stringify(source), now,
+    ),
+  ]);
+  if (results.some((result) => !result.success)) throw new Error("event_merge_failed");
+}

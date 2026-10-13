@@ -1,0 +1,25 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "taiwan-football-matches-sidecar",
+  "main": "dist/index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-08-17",
+  "workers_dev": false,
+  "vars": {
+    "SITES_INTERNAL_BASE_URL": "https://football-competition-guide-tw.jimmy484002.chatgpt.site"
+  },
+  "secrets": {
+    "required": [
+      "API_FOOTBALL_KEY",
+      "FOOTBALL_DATA_KEY",
+      "MATCHES_SIDECAR_TOKEN"
+    ]
+  },
+  "triggers": {
+    "crons": ["17 0,6,12,18 * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
+}

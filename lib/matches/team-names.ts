@@ -1,0 +1,43 @@
+const TEAM_NAMES_ZH: Readonly<Record<string, string>> = {
+  "arsenal": "兵工廠",
+  "aston villa": "阿斯頓維拉",
+  "barcelona": "巴塞隆納",
+  "bayern munich": "拜仁慕尼黑",
+  "borussia dortmund": "多特蒙德",
+  "chelsea": "切爾西",
+  "inter milan": "國際米蘭",
+  "juventus": "尤文圖斯",
+  "liverpool": "利物浦",
+  "manchester city": "曼城",
+  "manchester united": "曼聯",
+  "milan": "AC米蘭",
+  "napoli": "拿坡里",
+  "newcastle united": "紐卡索聯",
+  "paris saint germain": "巴黎聖日耳曼",
+  "real madrid": "皇家馬德里",
+  "roma": "羅馬",
+  "tottenham hotspur": "托特納姆熱刺",
+  "atletico madrid": "馬德里競技",
+  "athletic bilbao": "畢爾包競技",
+  "real betis": "皇家貝提斯",
+  "real sociedad": "皇家社會",
+  "villarreal": "比利亞雷阿爾",
+  "bayer leverkusen": "勒沃庫森",
+  "rb leipzig": "RB萊比錫",
+  "eintracht frankfurt": "法蘭克福",
+  "marseille": "馬賽",
+  "monaco": "摩納哥",
+  "lyon": "里昂",
+  "lille": "里爾",
+  "benfica": "本菲卡",
+  "porto": "波爾圖",
+  "sporting lisbon": "葡萄牙體育會",
+  "ajax": "阿賈克斯",
+  "psv": "PSV恩荷芬",
+  "feyenoord": "飛燕諾",
+};
+
+export function controlledChineseTeamName(canonicalKey: string) {
+  return TEAM_NAMES_ZH[canonicalKey] ?? null;
+}
+

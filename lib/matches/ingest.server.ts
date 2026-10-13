@@ -1,0 +1,422 @@
+import "server-only";
+
+import { getD1 } from "../../db";
+import { COMPETITIONS } from "./catalog";
+import { canonicalTeamKey } from "./normalize";
+import { isFixtureDeduplicationCandidate } from "./reconcile";
+import { controlledChineseTeamName } from "./team-names";
+import type {
+  FixtureProvider,
+  FixtureStatus,
+  MatchSyncPayload,
+  NormalizedFixture,
+  NormalizedTeam,
+} from "./types";
+
+type TeamRow = {
+  team_id: string;
+  canonical_key: string;
+  name: string;
+  name_zh: string | null;
+  logo_url: string | null;
+  api_football_id: string | null;
+  football_data_id: string | null;
+  translation_status: "verified" | "missing";
+};
+
+type FixtureRow = {
+  fixture_id: string;
+  api_football_fixture_id: string | null;
+  football_data_match_id: string | null;
+  competition_id: string;
+  home_team_id: string;
+  away_team_id: string;
+  kickoff_at: string;
+  status: FixtureStatus;
+  round: string | null;
+  primary_provider: FixtureProvider;
+};
+
+function providerKey(provider: FixtureProvider, providerId: string) {
+  return `${provider}:${providerId}`;
+}
+
+function fixturePairKey(competitionId: string, homeTeamId: string, awayTeamId: string) {
+  return `${competitionId}:${homeTeamId}:${awayTeamId}`;
+}
+
+async function runBatches(database: D1Database, statements: D1PreparedStatement[]) {
+  for (let index = 0; index < statements.length; index += 75) {
+    await database.batch(statements.slice(index, index + 75));
+  }
+}
+
+export async function ingestMatchSync(payload: MatchSyncPayload) {
+  const database = await getD1();
+  const now = payload.completedAt;
+  const statements: D1PreparedStatement[] = [];
+
+  for (const competition of COMPETITIONS) {
+    statements.push(
+      database.prepare(`
+        INSERT INTO competitions (
+          competition_id, slug, name, name_zh, category, display_order, enabled,
+          api_football_id, football_data_code, logo_url, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+        ON CONFLICT(competition_id) DO UPDATE SET
+          slug = excluded.slug,
+          name = excluded.name,
+          name_zh = excluded.name_zh,
+          category = excluded.category,
+          display_order = excluded.display_order,
+          enabled = 1,
+          api_football_id = excluded.api_football_id,
+          football_data_code = excluded.football_data_code,
+          logo_url = excluded.logo_url,
+          updated_at = excluded.updated_at
+      `).bind(
+        competition.id,
+        competition.slug,
+        competition.name,
+        competition.nameZh,
+        competition.category,
+        competition.displayOrder,
+        competition.apiFootballId,
+        competition.footballDataCode,
+        competition.logoUrl,
+        now,
+        now,
+      ),
+    );
+  }
+
+  const teamRows = (await database.prepare(`
+    SELECT team_id, canonical_key, name, name_zh, logo_url,
+      api_football_id, football_data_id, translation_status
+    FROM teams
+  `).all<TeamRow>()).results ?? [];
+  const teamsById = new Map(teamRows.map((team) => [team.team_id, team]));
+  const teamsByCanonicalKey = new Map(teamRows.map((team) => [team.canonical_key, team]));
+  const teamsByProvider = new Map<string, TeamRow>();
+  for (const team of teamRows) {
+    if (team.api_football_id) {
+      teamsByProvider.set(providerKey("api_football", team.api_football_id), team);
+    }
+    if (team.football_data_id) {
+      teamsByProvider.set(providerKey("football_data", team.football_data_id), team);
+    }
+  }
+
+  const fixtureRows = (await database.prepare(`
+    SELECT fixture_id, api_football_fixture_id, football_data_match_id,
+      competition_id, home_team_id, away_team_id, kickoff_at, status, round,
+      primary_provider
+    FROM fixtures
+    WHERE kickoff_at >= ? OR (status IN ('postponed','cancelled','suspended') AND kickoff_at >= ?)
+  `).bind(
+    new Date(Date.parse(payload.windowFrom) - 2 * 24 * 60 * 60 * 1_000).toISOString(),
+    new Date(Date.parse(payload.windowFrom) - 45 * 24 * 60 * 60 * 1_000).toISOString(),
+  ).all<FixtureRow>()).results ?? [];
+  const fixturesById = new Map(fixtureRows.map((fixture) => [fixture.fixture_id, fixture]));
+  const fixturesByProvider = new Map<string, FixtureRow>();
+  const fixturesByPair = new Map<string, FixtureRow[]>();
+  for (const fixture of fixtureRows) {
+    if (fixture.api_football_fixture_id) {
+      fixturesByProvider.set(
+        providerKey("api_football", fixture.api_football_fixture_id),
+        fixture,
+      );
+    }
+    if (fixture.football_data_match_id) {
+      fixturesByProvider.set(
+        providerKey("football_data", fixture.football_data_match_id),
+        fixture,
+      );
+    }
+    const pair = fixturePairKey(
+      fixture.competition_id,
+      fixture.home_team_id,
+      fixture.away_team_id,
+    );
+    fixturesByPair.set(pair, [...(fixturesByPair.get(pair) ?? []), fixture]);
+  }
+
+  function resolveTeam(provider: FixtureProvider, incoming: NormalizedTeam) {
+    const externalKey = providerKey(provider, incoming.providerId);
+    const key = canonicalTeamKey(incoming.name);
+    let team = teamsByProvider.get(externalKey) ?? teamsByCanonicalKey.get(key);
+    const nameZh = controlledChineseTeamName(key);
+
+    if (!team) {
+      team = {
+        team_id: `team_${crypto.randomUUID()}`,
+        canonical_key: key,
+        name: incoming.name,
+        name_zh: nameZh,
+        logo_url: incoming.logoUrl,
+        api_football_id: provider === "api_football" ? incoming.providerId : null,
+        football_data_id: provider === "football_data" ? incoming.providerId : null,
+        translation_status: nameZh ? "verified" : "missing",
+      };
+      statements.push(
+        database.prepare(`
+          INSERT INTO teams (
+            team_id, canonical_key, name, name_zh, logo_url,
+            api_football_id, football_data_id, translation_status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          team.team_id,
+          team.canonical_key,
+          team.name,
+          team.name_zh,
+          team.logo_url,
+          team.api_football_id,
+          team.football_data_id,
+          team.translation_status,
+          now,
+          now,
+        ),
+      );
+      teamsById.set(team.team_id, team);
+      teamsByCanonicalKey.set(key, team);
+    } else {
+      const nextApiId = provider === "api_football"
+        ? team.api_football_id ?? incoming.providerId
+        : team.api_football_id;
+      const nextFootballDataId = provider === "football_data"
+        ? team.football_data_id ?? incoming.providerId
+        : team.football_data_id;
+      const preferIncoming = provider === "api_football";
+      const nextName = preferIncoming ? incoming.name : team.name;
+      const nextLogo = preferIncoming
+        ? incoming.logoUrl ?? team.logo_url
+        : team.logo_url ?? incoming.logoUrl;
+      const nextNameZh = team.name_zh ?? nameZh;
+      const nextTranslationStatus = nextNameZh ? "verified" : "missing";
+      if (
+        nextApiId !== team.api_football_id ||
+        nextFootballDataId !== team.football_data_id ||
+        nextName !== team.name ||
+        nextLogo !== team.logo_url ||
+        nextNameZh !== team.name_zh ||
+        nextTranslationStatus !== team.translation_status
+      ) {
+        statements.push(
+          database.prepare(`
+            UPDATE teams
+            SET name = ?, name_zh = ?, logo_url = ?, api_football_id = ?,
+              football_data_id = ?, translation_status = ?, updated_at = ?
+            WHERE team_id = ?
+          `).bind(
+            nextName,
+            nextNameZh,
+            nextLogo,
+            nextApiId,
+            nextFootballDataId,
+            nextTranslationStatus,
+            now,
+            team.team_id,
+          ),
+        );
+        team.name = nextName;
+        team.name_zh = nextNameZh;
+        team.logo_url = nextLogo;
+        team.api_football_id = nextApiId;
+        team.football_data_id = nextFootballDataId;
+        team.translation_status = nextTranslationStatus;
+      }
+    }
+
+    teamsByProvider.set(externalKey, team);
+    return team;
+  }
+
+  const apiSuccess = new Set(
+    payload.results
+      .filter((result) => result.provider === "api_football" && result.success)
+      .map((result) => result.competitionId),
+  );
+  const successfulResults = payload.results
+    .filter((result) => result.supported && result.success)
+    .sort((left, right) =>
+      left.provider === right.provider ? 0 : left.provider === "api_football" ? -1 : 1,
+    );
+
+  function ingestFixture(incoming: NormalizedFixture) {
+    const homeTeam = resolveTeam(incoming.provider, incoming.homeTeam);
+    const awayTeam = resolveTeam(incoming.provider, incoming.awayTeam);
+    const externalKey = providerKey(incoming.provider, incoming.providerFixtureId);
+    let fixture = fixturesByProvider.get(externalKey);
+
+    if (!fixture) {
+      const pair = fixturePairKey(incoming.competitionId, homeTeam.team_id, awayTeam.team_id);
+      fixture = (fixturesByPair.get(pair) ?? [])
+        .filter((candidate) => isFixtureDeduplicationCandidate(candidate, {
+          provider: incoming.provider,
+          competitionId: incoming.competitionId,
+          homeTeamId: homeTeam.team_id,
+          awayTeamId: awayTeam.team_id,
+          kickoffAt: incoming.kickoffAt,
+        }))
+        .sort((left, right) =>
+          Math.abs(Date.parse(left.kickoff_at) - Date.parse(incoming.kickoffAt)) -
+          Math.abs(Date.parse(right.kickoff_at) - Date.parse(incoming.kickoffAt)),
+        )[0];
+    }
+
+    if (!fixture) {
+      fixture = {
+        fixture_id: `fixture_${crypto.randomUUID()}`,
+        api_football_fixture_id:
+          incoming.provider === "api_football" ? incoming.providerFixtureId : null,
+        football_data_match_id:
+          incoming.provider === "football_data" ? incoming.providerFixtureId : null,
+        competition_id: incoming.competitionId,
+        home_team_id: homeTeam.team_id,
+        away_team_id: awayTeam.team_id,
+        kickoff_at: incoming.kickoffAt,
+        status: incoming.status,
+        round: incoming.round,
+        primary_provider: incoming.provider,
+      };
+      statements.push(
+        database.prepare(`
+          INSERT INTO fixtures (
+            fixture_id, api_football_fixture_id, football_data_match_id,
+            competition_id, home_team_id, away_team_id, kickoff_at, status,
+            round, primary_provider, provider_updated_at, last_synced_at,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          fixture.fixture_id,
+          fixture.api_football_fixture_id,
+          fixture.football_data_match_id,
+          fixture.competition_id,
+          fixture.home_team_id,
+          fixture.away_team_id,
+          fixture.kickoff_at,
+          fixture.status,
+          fixture.round,
+          fixture.primary_provider,
+          now,
+          now,
+          now,
+          now,
+        ),
+      );
+      fixturesById.set(fixture.fixture_id, fixture);
+      const pair = fixturePairKey(
+        fixture.competition_id,
+        fixture.home_team_id,
+        fixture.away_team_id,
+      );
+      fixturesByPair.set(pair, [...(fixturesByPair.get(pair) ?? []), fixture]);
+    } else {
+      const nextApiId = incoming.provider === "api_football"
+        ? fixture.api_football_fixture_id ?? incoming.providerFixtureId
+        : fixture.api_football_fixture_id;
+      const nextFootballDataId = incoming.provider === "football_data"
+        ? fixture.football_data_match_id ?? incoming.providerFixtureId
+        : fixture.football_data_match_id;
+      const applySchedule =
+        incoming.provider === "api_football" ||
+        fixture.primary_provider === "football_data" ||
+        !apiSuccess.has(incoming.competitionId);
+      const nextKickoff = applySchedule ? incoming.kickoffAt : fixture.kickoff_at;
+      const nextStatus = applySchedule ? incoming.status : fixture.status;
+      const nextRound = applySchedule ? incoming.round : fixture.round;
+      const nextPrimaryProvider = incoming.provider === "api_football"
+        ? "api_football"
+        : fixture.primary_provider;
+      statements.push(
+        database.prepare(`
+          UPDATE fixtures
+          SET api_football_fixture_id = ?, football_data_match_id = ?,
+            kickoff_at = ?, status = ?, round = ?, primary_provider = ?,
+            provider_updated_at = ?, last_synced_at = ?, updated_at = ?
+          WHERE fixture_id = ?
+        `).bind(
+          nextApiId,
+          nextFootballDataId,
+          nextKickoff,
+          nextStatus,
+          nextRound,
+          nextPrimaryProvider,
+          now,
+          now,
+          now,
+          fixture.fixture_id,
+        ),
+      );
+      fixture.api_football_fixture_id = nextApiId;
+      fixture.football_data_match_id = nextFootballDataId;
+      fixture.kickoff_at = nextKickoff;
+      fixture.status = nextStatus;
+      fixture.round = nextRound;
+      fixture.primary_provider = nextPrimaryProvider;
+    }
+
+    fixturesByProvider.set(externalKey, fixture);
+  }
+
+  for (const result of successfulResults) {
+    for (const fixture of result.fixtures) ingestFixture(fixture);
+  }
+
+  const competitionSucceeded = COMPETITIONS.filter((competition) =>
+    payload.results.some(
+      (result) => result.competitionId === competition.id && result.supported && result.success,
+    ),
+  ).length;
+  const competitionFailed = COMPETITIONS.length - competitionSucceeded;
+  const status = competitionSucceeded === COMPETITIONS.length
+    ? "succeeded"
+    : competitionSucceeded > 0
+      ? "partial"
+      : "failed";
+  const errors = payload.results
+    .filter((result) => result.supported && !result.success)
+    .map((result) => `${result.competitionId}:${result.provider}:${result.errorClass ?? "unknown"}`)
+    .slice(0, 30);
+  const runId = `fixture_sync_${crypto.randomUUID()}`;
+  statements.push(
+    database.prepare(`
+      INSERT INTO fixture_sync_runs (
+        run_id, started_at, completed_at, status, window_from, window_to,
+        api_football_requests, football_data_requests, competitions_succeeded,
+        competitions_failed, fixtures_received, error_summary, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      runId,
+      payload.startedAt,
+      payload.completedAt,
+      status,
+      payload.windowFrom,
+      payload.windowTo,
+      payload.requestCounts.apiFootball,
+      payload.requestCounts.footballData,
+      competitionSucceeded,
+      competitionFailed,
+      successfulResults.reduce((total, result) => total + result.fixtures.length, 0),
+      errors.length ? JSON.stringify(errors) : null,
+      now,
+    ),
+  );
+
+  await runBatches(database, statements);
+  const missingNames = (await database.prepare(`
+    SELECT name FROM teams WHERE translation_status = 'missing' ORDER BY name LIMIT 500
+  `).all<{ name: string }>()).results?.map((row) => row.name) ?? [];
+
+  return {
+    runId,
+    status,
+    competitionsSucceeded: competitionSucceeded,
+    competitionsFailed: competitionFailed,
+    fixturesReceived: successfulResults.reduce(
+      (total, result) => total + result.fixtures.length,
+      0,
+    ),
+    missingTeamNames: missingNames,
+  };
+}
