@@ -1,0 +1,31 @@
+import { spawn } from 'node:child_process';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const resultsDir=path.join(root,'.test-results');
+await mkdir(resultsDir,{recursive:true});
+const inherited={...process.env};
+for(const key of Object.keys(inherited)) if(/API_KEY|_KEY$|TOKEN|SECRET|PASSWORD|CREDENTIAL|META_IG_BUSINESS_ACCOUNT_ID|META_GRAPH|CLOUDFLARE_ACCOUNT_ID|SITES_INTERNAL_BASE_URL/i.test(key)) delete inherited[key];
+const env={...inherited,WRANGLER_WRITE_LOGS:'false',WRANGLER_LOG_PATH:'.wrangler/logs',MINIFLARE_REGISTRY_PATH:'.wrangler/registry',CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false',CLOUDFLARE_INCLUDE_PROCESS_ENV:'false'};
+const steps=[
+  ['site-build',['node_modules/vinext/dist/cli.js','build']],
+  ['match-worker-build',['node_modules/vite/bin/vite.js','build','--config','matches-sidecar/vite.config.ts']],
+  ['news-worker-test-bundle',['scripts/news-test-bundle.mjs']],
+  ['existing-tests',['--test','tests/seo.test.mjs','tests/meta-instagram.test.mjs','tests/news-system.test.mjs','tests/sidecar.test.mjs','tests/sidecar-cycle.test.mjs','tests/matches.test.mjs']],
+];
+const results=[];
+for(const [name,args] of steps){
+  console.log(`Running ${name}`);
+  const result=await new Promise((resolve,reject)=>{
+    const started=Date.now();let output='';
+    const child=spawn(process.execPath,args,{cwd:root,env,windowsHide:true,stdio:['ignore','pipe','pipe']});
+    for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{const text=chunk.toString();output+=text;process.stdout.write(text);});
+    child.on('error',reject);child.on('close',code=>resolve({name,code,durationMs:Date.now()-started,output}));
+  });
+  await writeFile(path.join(resultsDir,`${name}.txt`),result.output);
+  results.push({name:result.name,exitCode:result.code,durationMs:result.durationMs});
+  if(result.code!==0){process.exitCode=1;break;}
+}
+await writeFile(path.join(resultsDir,'summary.json'),JSON.stringify({checkedAt:new Date().toISOString(),nodeVersion:process.version,productionCalls:false,steps:results},null,2)+'\n');
+console.log(JSON.stringify(results));

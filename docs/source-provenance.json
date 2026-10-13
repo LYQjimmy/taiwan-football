@@ -1,0 +1,26 @@
+{
+  "product": "台灣足球人",
+  "intendedRepository": "taiwan-football",
+  "intendedVisibility": "private",
+  "sitesProjectId": "appgprj_6a6f6a5490f88191abb938d1f53c3c35",
+  "sitesProductionVersion": 27,
+  "originalSourceCommit": "7e9a96d435a5fa0652a04c1f37d061f944b8758b",
+  "preparedBaselineCommit": "bd7be9256c22290143af40398e89811b1be45e98",
+  "baselineTag": "sites-v27",
+  "baselineSourceFileCount": 89,
+  "baselineTreeIdenticalToOriginal": true,
+  "originalHistoryImported": false,
+  "remoteCreatedDuringPreparation": false,
+  "credentialValuesIncluded": false,
+  "productionDataIncluded": false,
+  "preparationCommitIdentity": "Local project preparation <local-preparation@localhost.invalid>",
+  "unpublishedChangedFiles": [
+    "app/globals.css",
+    "app/matches/page.tsx",
+    "lib/matches/catalog.ts",
+    "lib/matches/normalize.ts",
+    "matches-sidecar/src/index.ts",
+    "tests/matches.test.mjs",
+    "tests/seo.test.mjs"
+  ]
+}
