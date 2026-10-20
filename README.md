@@ -1,6 +1,6 @@
 # taiwan-football — 台灣足球人
 
-既有網站的完整原始專案，供 Codex、Gemini 與其他工具共同維護。預定 GitHub visibility 為 **private**；目前只有本機準備，沒有 GitHub remote 或上傳。
+既有網站的完整原始專案，供 Codex、Gemini 與其他工具共同維護。GitHub Repository 已為 **private**，可由取得合法權限的工具 clone；原本「尚未上傳」描述是歷史準備狀態。2026-10-17 已重新認證回讀，未修改既有遠端歷史。
 
 正式網址：https://football-competition-guide-tw.jimmy484002.chatgpt.site
 
@@ -54,3 +54,7 @@ AI Studio 官方支持 GitHub 匯入及雙向同步，但文件未確認指定�
 保留 `.openai/hosting.json` 中既有 project ID、DB binding、r2:null，以及 Sites build integration 和已套用 migration。GitHub 是開發來源，Sites 是發布端。未來明確授權發布後，透過原 Sites project 的 save／deploy 流程，才能更新同一網址；GitHub push 不代表 Sites 已更新。[Sites 文件](https://learn.chatgpt.com/docs/sites?surface=app)
 
 `public/` 全部 6 個原資源保留。外部 Logo／新聞頭像維持原 URL，前次備份快取與 ZIP 不上傳。第三方素材權利未完整審核，沒有擅自宣告開源授權。
+
+## 跨工具交接紀錄
+
+接手順序、分支與重大修改紀錄見 [docs/AI-HANDOFF.md](docs/AI-HANDOFF.md)。本輪文件只在獨立本機分支準備，尚未commit/push；各工具須獨立授權，不能假設已連接。
