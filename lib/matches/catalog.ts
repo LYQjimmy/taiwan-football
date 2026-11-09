@@ -12,6 +12,7 @@ export type Competition = {
   category: CompetitionCategory;
   displayOrder: number;
   apiFootballId: number;
+  apiFootballFixtureLeagueIds?: readonly number[];
   footballDataCode: string | null;
   logoUrl: string;
 };
@@ -125,6 +126,55 @@ export const COMPETITIONS: readonly Competition[] = [
     footballDataCode: null,
     logoUrl: "https://media.api-sports.io/football/leagues/5.png",
   },
+  {
+    id: "cmp_euro_championship",
+    slug: "euro",
+    shortName: "歐國盃",
+    name: "UEFA European Championship",
+    nameZh: "歐洲國家盃",
+    category: "national_team",
+    displayOrder: 10,
+    apiFootballId: 4,
+    footballDataCode: null,
+    logoUrl: "https://media.api-sports.io/football/leagues/4.png",
+  },
+  {
+    id: "cmp_copa_america",
+    slug: "copa-america",
+    shortName: "美洲盃",
+    name: "Copa América",
+    nameZh: "美洲國家盃",
+    category: "national_team",
+    displayOrder: 11,
+    apiFootballId: 9,
+    footballDataCode: null,
+    logoUrl: "https://media.api-sports.io/football/leagues/9.png",
+  },
+  {
+    id: "cmp_asian_cup",
+    slug: "asian-cup",
+    shortName: "亞洲盃",
+    name: "AFC Asian Cup",
+    nameZh: "亞洲盃",
+    category: "national_team",
+    displayOrder: 12,
+    apiFootballId: 7,
+    footballDataCode: null,
+    logoUrl: "https://media.api-sports.io/football/leagues/7.png",
+  },
+  {
+    id: "cmp_world_cup_qualifiers",
+    slug: "world-cup-qualifiers",
+    shortName: "世界盃資格賽",
+    name: "FIFA World Cup Qualifiers",
+    nameZh: "世界盃資格賽",
+    category: "national_team",
+    displayOrder: 13,
+    apiFootballId: 32,
+    apiFootballFixtureLeagueIds: [29, 30, 31, 32, 33, 34, 37],
+    footballDataCode: null,
+    logoUrl: "https://media.api-sports.io/football/leagues/1.png",
+  },
 ] as const;
 
 export const COMPETITION_CATEGORIES: ReadonlyArray<{
@@ -138,5 +188,9 @@ export const COMPETITION_CATEGORIES: ReadonlyArray<{
 
 export function getCompetitionBySlug(slug: string) {
   return COMPETITIONS.find((competition) => competition.slug === slug) ?? null;
+}
+
+export function getApiFootballFixtureLeagueIds(competition: Competition) {
+  return competition.apiFootballFixtureLeagueIds ?? [competition.apiFootballId];
 }
 

@@ -225,9 +225,6 @@ h2 { margin: 0 0 clamp(2.5rem, 5vw, 4.5rem); font-size: clamp(2.15rem, 5vw, 4.25
 .competition-card__copy strong { font-size: clamp(1.25rem, 2.3vw, 1.75rem); letter-spacing: -.03em; }
 .competition-card__copy small { overflow: hidden; color: var(--muted); font-size: .78rem; letter-spacing: .04em; text-overflow: ellipsis; white-space: nowrap; }
 .competition-card__arrow { color: var(--accent); font-size: 1.1rem; }
-.competition-card--disabled { width: 100%; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--ink); cursor: default; font: inherit; opacity: 1; text-align: left; }
-.competition-card--disabled:nth-child(odd) { border-right: 1px solid var(--line); }
-.competition-card--disabled:hover, .competition-card--disabled:focus-visible { background: transparent; color: var(--ink); }
 
 @media (max-width: 760px) {
   .matches-shell { width: min(100% - 2.7rem, 46rem); }

@@ -233,7 +233,7 @@ export function parseMatchSyncPayload(value: unknown): MatchSyncPayload {
     !Number.isInteger(value.requestCounts.apiFootball) ||
     !Number.isInteger(value.requestCounts.footballData) ||
     !Array.isArray(value.results) ||
-    value.results.length > 30
+    value.results.length > 50
   ) {
     throw new Error("invalid_sync_payload");
   }

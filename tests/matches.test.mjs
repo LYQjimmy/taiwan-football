@@ -29,7 +29,7 @@ after(async () => {
   await vite?.close();
 });
 
-test("competition catalog exposes exactly the requested nine routes", () => {
+test("competition catalog exposes all thirteen requested routes", () => {
   assert.deepEqual(
     catalog.COMPETITIONS.map((competition) => competition.slug),
     [
@@ -42,9 +42,13 @@ test("competition catalog exposes exactly the requested nine routes", () => {
       "europa-league",
       "conference-league",
       "nations-league",
+      "euro",
+      "copa-america",
+      "asian-cup",
+      "world-cup-qualifiers",
     ],
   );
-  assert.equal(new Set(catalog.COMPETITIONS.map((competition) => competition.id)).size, 9);
+  assert.equal(new Set(catalog.COMPETITIONS.map((competition) => competition.id)).size, 13);
   assert.deepEqual(
     catalog.COMPETITIONS.filter((competition) => competition.footballDataCode).map(
       (competition) => competition.slug,
@@ -166,18 +170,15 @@ test("fixture cards stay compact and show only teams, crests, date, time, or sta
   assert.match(styles, /@media \(max-width: 760px\)[\s\S]*\.match-grid \{ grid-template-columns: 1fr; \}/);
 });
 
-test("additional national-team competitions are visible but intentionally inert", async () => {
+test("additional national-team competitions are first-class active routes", async () => {
   const page = await readFile(path.join(root, "app/matches/page.tsx"), "utf8");
-  const styles = await readFile(path.join(root, "app/globals.css"), "utf8");
   for (const name of ["歐國盃", "美洲盃", "亞洲盃", "世界盃資格賽"]) {
-    assert.match(page, new RegExp(name));
+    assert.ok(catalog.COMPETITIONS.some((competition) => competition.shortName === name));
   }
-  assert.match(page, /className="competition-card competition-card--disabled"/);
-  assert.match(page, /disabled\s+key=/);
   for (const slug of ["euro", "copa-america", "asian-cup", "world-cup-qualifiers"]) {
-    assert.doesNotMatch(page, new RegExp(`/matches/${slug}`));
+    assert.ok(catalog.COMPETITIONS.some((competition) => competition.slug === slug));
   }
-  assert.match(styles, /\.competition-card--disabled[^}]*cursor: default/);
+  assert.doesNotMatch(page, /competition-card--disabled|disabled\s+key=/);
 });
 
 test("match schema separates canonical and provider IDs and tracks missing translations", async () => {
@@ -224,18 +225,24 @@ test("incremental D1 migration preserves News V1 and creates optimized match tab
 test("sidecar keeps provider keys in headers and stays within the free daily quota", async () => {
   const sidecar = await readFile(path.join(root, "matches-sidecar/src/index.ts"), "utf8");
   const config = await readFile(path.join(root, "matches-sidecar/wrangler.jsonc"), "utf8");
-  const providerCount = catalog.COMPETITIONS.length;
+  const providerLeagueCount = catalog.COMPETITIONS.reduce(
+    (total, competition) => total +
+      (competition.apiFootballFixtureLeagueIds?.length ?? 1),
+    0,
+  );
   const secondaryCount = catalog.COMPETITIONS.filter(
     (competition) => competition.footballDataCode,
   ).length;
-  const apiFootballRequestsPerRun = 1 + providerCount;
+  const apiFootballRequestsPerRun = 1 + providerLeagueCount;
   const footballDataRequestsPerRun = secondaryCount;
-  assert.equal(apiFootballRequestsPerRun * 4, 40);
+  assert.equal(apiFootballRequestsPerRun * 4, 80);
+  assert.ok(apiFootballRequestsPerRun * 4 <= 100);
   assert.equal(footballDataRequestsPerRun * 4, 24);
   assert.match(sidecar, /"x-apisports-key": key/);
   assert.match(sidecar, /"X-Auth-Token": key/);
   assert.match(sidecar, /authorization: `Bearer \$\{token\}`/);
   assert.doesNotMatch(sidecar, /access_token=|api_key=|API_FOOTBALL_KEY\}\)|FOOTBALL_DATA_KEY\}\)/);
+  assert.match(sidecar, /API_FOOTBALL_REQUEST_INTERVAL_MS = 7_000/);
   assert.match(config, /"17 0,6,12,18 \* \* \*"/);
   assert.doesNotMatch(config, /"\*\/5/);
 });

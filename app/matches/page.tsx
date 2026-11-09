@@ -9,30 +9,7 @@ import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
 import SiteNav from "../SiteNav";
 
 const matchesUrl = absoluteUrl("/matches");
-const description = "瀏覽五大聯賽、三大歐洲俱樂部賽事與歐洲國家聯賽的未來賽程。";
-
-const inactiveNationalTeamCompetitions = [
-  {
-    shortName: "歐國盃",
-    name: "UEFA European Championship",
-    logoUrl: "https://media.api-sports.io/football/leagues/4.png",
-  },
-  {
-    shortName: "美洲盃",
-    name: "Copa América",
-    logoUrl: "https://media.api-sports.io/football/leagues/9.png",
-  },
-  {
-    shortName: "亞洲盃",
-    name: "AFC Asian Cup",
-    logoUrl: "https://media.api-sports.io/football/leagues/7.png",
-  },
-  {
-    shortName: "世界盃資格賽",
-    name: "FIFA World Cup Qualifiers",
-    logoUrl: "https://media.api-sports.io/football/leagues/1.png",
-  },
-] as const;
+const description = "瀏覽五大聯賽、歐洲俱樂部賽事與國家隊賽事的未來賽程。";
 
 export const metadata: Metadata = {
   title: "比賽中心",
@@ -106,35 +83,6 @@ export default function MatchesPage() {
                   </span>
                 </Link>
               ))}
-              {category.id === "national_team"
-                ? inactiveNationalTeamCompetitions.map((competition) => (
-                    <button
-                      aria-disabled="true"
-                      className="competition-card competition-card--disabled"
-                      disabled
-                      key={competition.shortName}
-                      type="button"
-                    >
-                      <span className="competition-card__logo">
-                        <Image
-                          alt=""
-                          aria-hidden="true"
-                          height={64}
-                          src={competition.logoUrl}
-                          unoptimized
-                          width={64}
-                        />
-                      </span>
-                      <span className="competition-card__copy">
-                        <strong>{competition.shortName}</strong>
-                        <small>{competition.name}</small>
-                      </span>
-                      <span className="competition-card__arrow" aria-hidden="true">
-                        —
-                      </span>
-                    </button>
-                  ))
-                : null}
             </div>
           </section>
         ))}
