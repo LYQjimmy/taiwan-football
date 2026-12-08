@@ -1,0 +1,464 @@
+// Offline harness for the matches worker code.
+//
+// Everything here is local and deterministic:
+//   * Vite's SSR module runner loads the real TypeScript modules (no copies).
+//   * `node:sqlite` backs a minimal D1 shim exposed through the same
+//     `__SITES_D1_TEST_DATABASE__` global that `db/index.ts` already supports.
+//   * `fetch` is replaced with an in-process router, so no provider or Sites
+//     request ever leaves the machine.
+//
+// The harness intentionally does not modify product behavior; it only provides
+// the seams that the existing code already exposes for tests.
+
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+
+export const ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../..",
+);
+
+const SERVER_ONLY_STUB = path.join(
+  ROOT,
+  "tests/matches/support/server-only-stub.mjs",
+);
+
+const MODULE_IDS = {
+  catalog: "/lib/matches/catalog.ts",
+  normalize: "/lib/matches/normalize.ts",
+  reconcile: "/lib/matches/reconcile.ts",
+  ingest: "/lib/matches/ingest.server.ts",
+  publicServer: "/lib/matches/public.server.ts",
+  auth: "/lib/matches/auth.server.ts",
+  sidecar: "/matches-sidecar/src/index.ts",
+  apiRoute: "/app/api/matches/route.ts",
+  ingestRoute: "/app/api/internal/matches-sidecar/ingest/route.ts",
+};
+
+export const MIGRATIONS = [
+  "drizzle/0000_lush_power_pack.sql",
+  "drizzle/0001_news_system_v1.sql",
+  "drizzle/0002_smiling_dreaming_celestial.sql",
+];
+
+export async function startHarness(moduleNames = ["ingest", "publicServer"]) {
+  const vite = await createServer({
+    root: ROOT,
+    configFile: false,
+    appType: "custom",
+    logLevel: "silent",
+    server: { middlewareMode: true },
+    resolve: {
+      alias: [{ find: /^server-only$/, replacement: SERVER_ONLY_STUB }],
+    },
+  });
+
+  const modules = {};
+  try {
+    for (const name of moduleNames) {
+      const id = MODULE_IDS[name];
+      if (!id) throw new Error(`unknown_harness_module:${name}`);
+      modules[name] = await vite.ssrLoadModule(id);
+    }
+  } catch (error) {
+    await vite.close();
+    throw error;
+  }
+
+  return {
+    modules,
+    close: () => vite.close(),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* D1 shim over node:sqlite                                                   */
+/* -------------------------------------------------------------------------- */
+
+function toSqliteValue(value) {
+  if (value === undefined) return null;
+  if (value === true) return 1;
+  if (value === false) return 0;
+  return value;
+}
+
+function statement(sqlite, sql, bound) {
+  const prepared = sqlite.prepare(sql);
+  return {
+    bind(...values) {
+      return statement(sqlite, sql, values.map(toSqliteValue));
+    },
+    async all() {
+      return { success: true, results: prepared.all(...bound), meta: {} };
+    },
+    async first(column) {
+      const row = prepared.get(...bound);
+      if (!row) return null;
+      return column ? (row[column] ?? null) : row;
+    },
+    async run() {
+      const info = prepared.run(...bound);
+      return {
+        success: true,
+        results: [],
+        meta: { changes: info.changes, last_row_id: info.lastInsertRowid },
+      };
+    },
+  };
+}
+
+export async function createTestDatabase() {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec("PRAGMA foreign_keys = ON");
+  for (const migration of MIGRATIONS) {
+    const sql = await readFile(path.join(ROOT, migration), "utf8");
+    for (const raw of sql.split("--> statement-breakpoint")) {
+      const statementSql = raw.trim();
+      if (statementSql) sqlite.exec(statementSql);
+    }
+  }
+
+  const d1 = {
+    prepare(sql) {
+      return statement(sqlite, sql, []);
+    },
+    // Real D1 batches are atomic; mirror that so partial ingest failures are
+    // observable in the same way they would be in production.
+    async batch(list) {
+      sqlite.exec("BEGIN");
+      try {
+        const results = [];
+        for (const item of list) results.push(await item.run());
+        sqlite.exec("COMMIT");
+        return results;
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    async exec(sql) {
+      sqlite.exec(sql);
+      return { count: 0, duration: 0 };
+    },
+  };
+
+  return {
+    sqlite,
+    d1,
+    close() {
+      sqlite.close();
+    },
+  };
+}
+
+export function useDatabase(d1) {
+  globalThis.__SITES_D1_TEST_DATABASE__ = d1;
+}
+
+export function clearDatabase() {
+  delete globalThis.__SITES_D1_TEST_DATABASE__;
+}
+
+export async function withDatabase(run) {
+  const database = await createTestDatabase();
+  useDatabase(database.d1);
+  try {
+    return await run(database);
+  } finally {
+    clearDatabase();
+    database.close();
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* fetch mock                                                                 */
+/* -------------------------------------------------------------------------- */
+
+export function jsonResponse(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+export function installFetchMock(handler) {
+  const original = globalThis.fetch;
+  const calls = [];
+
+  globalThis.fetch = async (input, init = {}) => {
+    const url = input instanceof URL
+      ? input
+      : new URL(typeof input === "string" ? input : input.url);
+    const call = {
+      url: url.toString(),
+      hostname: url.hostname,
+      pathname: url.pathname,
+      searchParams: Object.fromEntries(url.searchParams),
+      method: init.method ?? "GET",
+      headers: init.headers ?? {},
+      body: init.body ?? null,
+    };
+    calls.push(call);
+
+    const result = await handler(url, init, call);
+    if (result instanceof Response) return result;
+    if (result && typeof result === "object" && ("status" in result || "body" in result)) {
+      return jsonResponse(result.status ?? 200, "body" in result ? result.body : result);
+    }
+    return jsonResponse(200, result);
+  };
+
+  return {
+    calls,
+    restore() {
+      globalThis.fetch = original;
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Provider fixtures                                                          */
+/* -------------------------------------------------------------------------- */
+
+export function apiFootballLeagues(entries, { errors = [] } = {}) {
+  return {
+    get: "leagues",
+    parameters: {},
+    errors,
+    results: entries.length,
+    paging: { current: 1, total: 1 },
+    response: entries,
+  };
+}
+
+export function apiFootballSeason({ year, start, end, current = false }) {
+  return { year, start, end, current };
+}
+
+export function apiFootballLeagueEntry({ leagueId, seasons }) {
+  return {
+    league: {
+      id: leagueId,
+      name: `League ${leagueId}`,
+      type: "League",
+      logo: "https://media.api-sports.io/football/leagues/39.png",
+    },
+    country: { name: "Test", code: "TT", flag: null },
+    seasons,
+  };
+}
+
+export function apiFootballTeam({ id, name, logo = null }) {
+  return { id, name, logo };
+}
+
+export function apiFootballFixture({
+  id,
+  leagueId = 39,
+  date,
+  status = "NS",
+  round = "Regular Season - 1",
+  home,
+  away,
+}) {
+  return {
+    fixture: {
+      id,
+      referee: null,
+      timezone: "UTC",
+      date,
+      timestamp: Math.floor(Date.parse(date) / 1_000),
+      periods: { first: null, second: null },
+      venue: { id: null, name: "Test Ground", city: "Test" },
+      status: { long: status, short: status, elapsed: null },
+    },
+    league: {
+      id: leagueId,
+      name: `League ${leagueId}`,
+      country: "Test",
+      logo: null,
+      flag: null,
+      season: 2026,
+      round,
+      standings: true,
+    },
+    teams: { home, away },
+    goals: { home: null, away: null },
+    score: { halftime: { home: null, away: null }, fulltime: { home: null, away: null } },
+  };
+}
+
+export function apiFootballFixtures(fixtures, { errors = [] } = {}) {
+  return {
+    get: "fixtures",
+    parameters: {},
+    errors,
+    results: fixtures.length,
+    paging: { current: 1, total: 1 },
+    response: fixtures,
+  };
+}
+
+export function footballDataTeam({ id, name, shortName = null, crest = null }) {
+  return { id, name, shortName, crest };
+}
+
+export function footballDataMatch({
+  id,
+  utcDate,
+  status = "SCHEDULED",
+  stage = "REGULAR_SEASON",
+  matchday = 1,
+  home,
+  away,
+}) {
+  return {
+    id,
+    utcDate,
+    status,
+    matchday,
+    stage,
+    group: null,
+    homeTeam: home,
+    awayTeam: away,
+    score: { winner: null, duration: "REGULAR", fullTime: { home: null, away: null } },
+    competition: { id: 2014, name: "Test Competition", code: "PL" },
+  };
+}
+
+export function footballDataMatches(matches) {
+  return { count: matches.length, filters: {}, competition: {}, matches };
+}
+
+export const SEASON_2026 = apiFootballSeason({
+  year: 2026,
+  start: "2026-08-01",
+  end: "2027-05-31",
+  current: true,
+});
+
+/* -------------------------------------------------------------------------- */
+/* Sidecar runner                                                             */
+/* -------------------------------------------------------------------------- */
+
+export const TEST_ENV = {
+  API_FOOTBALL_KEY: "test-api-football-key",
+  FOOTBALL_DATA_KEY: "test-football-data-key",
+  MATCHES_SIDECAR_TOKEN: "test-sidecar-token",
+  SITES_INTERNAL_BASE_URL: "https://sites.test",
+};
+
+export function providerRouter(overrides = {}) {
+  return (url) => {
+    if (url.hostname === "v3.football.api-sports.io" && url.pathname === "/leagues") {
+      return overrides.leagues
+        ? overrides.leagues(url)
+        : { body: apiFootballLeagues([]) };
+    }
+    if (url.hostname === "v3.football.api-sports.io" && url.pathname === "/fixtures") {
+      return overrides.fixtures
+        ? overrides.fixtures(url)
+        : { body: apiFootballFixtures([]) };
+    }
+    if (url.hostname === "api.football-data.org") {
+      return overrides.footballData
+        ? overrides.footballData(url)
+        : { body: footballDataMatches([]) };
+    }
+    if (url.hostname === "sites.test" && url.pathname.endsWith("/ingest")) {
+      return overrides.ingest ? overrides.ingest(url) : { body: { ok: true } };
+    }
+    throw new Error(`unexpected_request:${url}`);
+  };
+}
+
+export async function runSidecar(harness, options = {}) {
+  const { env = {}, now = new Date(), overrides = {}, handler } = options;
+  const mock = installFetchMock(handler ?? providerRouter(overrides));
+  try {
+    const result = await harness.modules.sidecar.runScheduledMatchSync(
+      { ...TEST_ENV, ...env },
+      now,
+    );
+    const ingestCall = mock.calls.find((call) => call.method === "POST");
+    const payload = ingestCall?.body ? JSON.parse(ingestCall.body) : null;
+    return { result, payload, calls: mock.calls };
+  } finally {
+    mock.restore();
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Ingest payload builders                                                    */
+/* -------------------------------------------------------------------------- */
+
+export function normalizedTeam({ providerId, name, logoUrl = null }) {
+  return { providerId, name, logoUrl };
+}
+
+export function normalizedFixture({
+  provider,
+  providerFixtureId,
+  competitionId,
+  kickoffAt,
+  status = "scheduled",
+  round = null,
+  home,
+  away,
+}) {
+  return {
+    provider,
+    providerFixtureId,
+    competitionId,
+    kickoffAt,
+    status,
+    round,
+    homeTeam: home,
+    awayTeam: away,
+  };
+}
+
+export function syncResult({
+  competitionId,
+  provider,
+  fixtures = [],
+  success = true,
+  supported = true,
+  errorClass,
+}) {
+  return { competitionId, provider, supported, success, fixtures, errorClass };
+}
+
+export function syncPayload({
+  results,
+  startedAt = "2026-08-17T00:00:00.000Z",
+  completedAt = "2026-08-17T00:01:00.000Z",
+  windowFrom = "2026-08-17",
+  windowTo = "2026-09-28",
+} = {}) {
+  return {
+    startedAt,
+    completedAt,
+    windowFrom,
+    windowTo,
+    requestCounts: { apiFootball: 1, footballData: 1 },
+    results,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Small DOM-free helpers                                                     */
+/* -------------------------------------------------------------------------- */
+
+export function findResult(payload, competitionId, provider) {
+  return payload.results.find(
+    (result) => result.competitionId === competitionId && result.provider === provider,
+  );
+}
+
+export function countRows(sqlite, table) {
+  return sqlite.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count;
+}

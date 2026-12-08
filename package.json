@@ -15,6 +15,8 @@
     "test:news": "node --test tests/news-system.test.mjs",
     "test:sidecar": "node --test tests/sidecar.test.mjs",
     "test:matches": "node --test tests/matches.test.mjs",
+    "test:matches:behavior": "node --test tests/matches/behavior/provider-http-errors.test.mjs tests/matches/behavior/provider-parsing.test.mjs tests/matches/behavior/ingest-dedup.test.mjs tests/matches/behavior/ingest-route.test.mjs tests/matches/behavior/public-api.test.mjs tests/matches/behavior/pipeline.test.mjs",
+    "test:matches:defects": "node scripts/check-matches-defects.mjs",
     "build:matches-sidecar": "vite build --config matches-sidecar/vite.config.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
