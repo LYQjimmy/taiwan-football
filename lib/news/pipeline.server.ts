@@ -1,6 +1,6 @@
 import "server-only";
 
-import { PUBLIC_EVENT, retainedProgress, transition, type ExistingEvent } from "./publication";
+import { PUBLIC_EVENT, retainedProgress, assessPublication, type ExistingEvent } from "./publication";
 import { getD1 } from "../../db";
 import { AIProviderError, GeminiProvider } from "../ai/gemini.server";
 import {
@@ -175,8 +175,11 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
     .bind(eventKey, window).first<ExistingEvent>();
   const now = new Date().toISOString();
   const eventId = existing?.event_id ?? crypto.randomUUID();
-  const selected = [...new Set(event.assertion_indexes)].flatMap(i => assertions[i] ? [assertions[i]] : []);
-  const action = transition(existing, event, row.source_published_at, selected, row.caption_raw ?? "");
+  const candidates = [...new Set(event.assertion_indexes)].flatMap(i => assertions[i] ? [assertions[i]] : []);
+  const { action, selected, conflicts } = assessPublication(existing, event, row.source_published_at, candidates, row.caption_raw ?? "");
+  // Even a link to a needs_review assertion closes PUBLIC_EVENT. Leave ignored
+  // input on its own processing run, without changing the current publication.
+  if (action === "ignore") return { eventId, existing, blocked: false, publish: false };
   const blocked = needsReview || action === "conflict" || action === "review";
   const statements: D1PreparedStatement[] = [];
   if (!existing) {
@@ -200,7 +203,8 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
     );
   }
   for (const [index, assertion] of selected.entries()) {
-    const role = action === "conflict" ? "contradicting" : !existing && index === 0 ? "primary" : "corroborating";
+    const disputed = conflicts.has(assertion.assertion_id);
+    const role = disputed ? "contradicting" : blocked ? "needs_review" : !existing && index === 0 ? "primary" : "corroborating";
     statements.push(database.prepare(`INSERT OR IGNORE INTO event_sources (
       event_id, raw_post_id, assertion_id, source_role, merge_confidence, added_at
     ) VALUES (?, ?, ?, ?, ?, ?)`).bind(eventId, row.raw_post_id, assertion.assertion_id, role, 1, now));
@@ -210,7 +214,7 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
           (history_id, assertion_id, previous_status, next_status, reason, processing_run_id, created_at)
           SELECT ?, assertion_id, assertion_status, 'needs_review', ?, ?, ? FROM source_assertions
           WHERE assertion_id = ? AND assertion_status = 'active'`)
-          .bind(crypto.randomUUID(), action === "conflict" ? "transfer_conflict" : "event_review", runId, now, assertion.assertion_id),
+          .bind(crypto.randomUUID(), disputed ? "transfer_conflict" : "event_review", runId, now, assertion.assertion_id),
         database.prepare("UPDATE source_assertions SET assertion_status = 'needs_review', updated_at = ? WHERE assertion_id = ? AND assertion_status = 'active'")
           .bind(now, assertion.assertion_id),
       );
