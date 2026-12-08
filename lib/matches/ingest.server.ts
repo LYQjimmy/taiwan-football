@@ -2,7 +2,7 @@ import "server-only";
 
 import { getD1 } from "../../db";
 import { COMPETITIONS } from "./catalog";
-import { canonicalTeamKey } from "./normalize";
+import { canonicalTeamKey, scopedTeamKey } from "./normalize";
 import { isFixtureDeduplicationCandidate } from "./reconcile";
 import { controlledChineseTeamName } from "./team-names";
 import type {
@@ -141,11 +141,39 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
     fixturesByPair.set(pair, [...(fixturesByPair.get(pair) ?? []), fixture]);
   }
 
+  function providerIdConflict(team: TeamRow, provider: FixtureProvider, providerId: string) {
+    const existingId = provider === "api_football"
+      ? team.api_football_id
+      : team.football_data_id;
+    return existingId != null && existingId !== providerId;
+  }
+
   function resolveTeam(provider: FixtureProvider, incoming: NormalizedTeam) {
     const externalKey = providerKey(provider, incoming.providerId);
-    const key = canonicalTeamKey(incoming.name);
-    let team = teamsByProvider.get(externalKey) ?? teamsByCanonicalKey.get(key);
-    const nameZh = controlledChineseTeamName(key);
+    const baseKey = canonicalTeamKey(incoming.name);
+    let key = baseKey;
+    let team = teamsByProvider.get(externalKey);
+
+    if (!team) {
+      const candidate = teamsByCanonicalKey.get(key);
+      if (candidate && !providerIdConflict(candidate, provider, incoming.providerId)) {
+        // Cross-provider alias/normalisation match: the candidate is not yet
+        // bound to a different ID for this provider, so it is the same club.
+        team = candidate;
+      } else if (candidate) {
+        // Same display name, but this provider already has a different ID for
+        // it. Never merge by name similarity; keep the clubs separate with a
+        // provider-scoped canonical key so the unique index still holds.
+        key = scopedTeamKey(baseKey, provider, incoming.providerId);
+        team = teamsByCanonicalKey.get(key);
+      }
+    }
+
+    // Existing translations win (see nextNameZh below), and the controlled
+    // Chinese name is looked up by the base key so scoped duplicates do not
+    // lose it.
+    const nameZh = controlledChineseTeamName(baseKey) ??
+      controlledChineseTeamName(key);
 
     if (!team) {
       team = {
