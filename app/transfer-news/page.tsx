@@ -23,6 +23,7 @@ export const metadata: Metadata = {
 };
 
 const statusLabels: Record<string, string> = {
+  collapsed: "談判破裂", cancelled: "交易取消", staying: "留隊", completed: "轉會完成",
   rumour: "傳聞", interest: "關注", contact: "已接觸", negotiations: "談判中",
   bid: "已報價", agreement: "達成協議", here_we_go: "Here we go", official: "來源稱已官宣",
 };
@@ -32,7 +33,8 @@ function date(value: string) {
 }
 
 function NewsCard({ article }: { article: PublicNewsArticle }) {
-  const status = article.transfer?.status;
+  const outcome = article.transfer?.outcome;
+  const status = outcome && outcome !== "pending" ? outcome : article.transfer?.status;
   return (
     <article className="news-card">
       <div className="news-card__meta">
