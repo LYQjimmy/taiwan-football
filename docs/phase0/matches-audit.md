@@ -1,11 +1,21 @@
 # Phase 0 — Matches Audit（賽事功能盤點）
 
 - 盤點日期：2026-12-08（Asia/Taipei）
+- 修訂：第 2 版（2026-12-08），依 PR #3 審查意見調整
 - 基準 SHA：`db1c57e4ffae81a1b1da743bc344c4c4c58f370d`
 - 分支：`feature/matches-p0`
 - 範圍：`lib/matches/`、`matches-sidecar/`、`app/matches/`、`app/api/matches`、`app/api/internal/matches-sidecar`、`db/schema.ts`、`drizzle/`、`tests/`、`scripts/`
 - 限制：未修改產品程式、未呼叫任何供應商 API、未執行正式同步、未部署、未套用遠端 migration、未操作 secrets。
 - 本文件只記錄程式支援、Mock／本機測試與真實資料可用性三者的差異；**本次沒有真實供應商資料**，因此任何「資料可用」結論都只能是待驗證。
+
+本版修訂重點：
+
+1. 將「程式配置上限」、「依程式推算的預估用量」與「真實帳戶用量」分成三層，不再混稱「已使用 80/100」。
+2. 重新實數 alias 與中文隊名（**15 筆 alias、36 筆中文隊名**，先前誤記 16／37）。
+3. Phase 1 改為**離線行為測試先行**；真實 API 驗證移到授權後的獨立驗收關卡。
+4. 額度驗收改為**每日總預算**，必須涵蓋排程、重試與手動重跑，不得只限制單輪。
+5. 明確規定 `±36h` 只是去重**候選**條件，不得自動強制合併；補上合法不同場次、延期、同名球隊、非拉丁名稱的測試案例。
+6. 更新官方來源與條款結論（football-data.org 註冊頁 T&C、FAQ 署名要求、隊徽權利；API-Football 存取權與發布授權分離）。
 
 ---
 
@@ -17,10 +27,12 @@
 | 既有測試（6 份） | **Pass** 37、Fail 0、Skip 1（共 38） |
 | `tsc --noEmit --incremental false` | **Pass**（exit 0，0 errors） |
 | 13 項賽事路由與目錄 | **Pass**（程式層面 13/13 存在） |
+| API 用量 | 程式配置上限 **20 次/輪**、排程 4 輪 → **80 次/日上限**；真實帳戶用量**未取得**（無 dashboard 讀值） |
+| 隊名資料 | alias **15 筆**、中文隊名 **36 筆**（無國家隊） |
 | 真實資料可用性 | **未驗證（阻塞）**：無供應商 key、無測試 D1 資料；本階段禁止呼叫供應商 API |
-| 主要風險 | 跨供應商去重不完整、7 項賽事無備援且額度僅剩 20%、ingest 與 sidecar 解析缺少行為測試、免費方案商業使用條款待確認 |
+| 主要風險 | 跨供應商去重不完整、7 項賽事無備援且排程已用掉 80% 配置額度、ingest 與 sidecar 解析缺少行為測試、署名與再利用授權未落地 |
 
-結論：**程式骨架與本機驗證通過，但不能視為賽事資料功能已驗收**。Phase 1 必須先建立可重現的真實資料驗證環境，再修正身分／去重與額度問題。
+結論：**程式骨架與本機驗證通過，但不能視為賽事資料功能已驗收**。Phase 1 先以離線行為測試建立可回歸的基準並修正身分／去重／額度邏輯；真實 API 只在取得授權後以獨立關卡驗收。
 
 ---
 
@@ -55,10 +67,10 @@
 | `lib/matches/catalog.ts` | ~196 | 13 項賽事目錄、分類、provider ID、logo、slug 查詢 |
 | `lib/matches/types.ts` | ~67 | 正規化 fixture／team／sync payload 型別 |
 | `lib/matches/normalize.ts` | ~261 | 隊名正規化、狀態映射、賽季／視窗、台北時間格式化、ingest payload 白名單驗證 |
-| `lib/matches/reconcile.ts` | ~40 | 跨供應商 fixture 去重候選判斷（同賽事、同隊、kickoff ±36h、該供應商 ID 尚未綁定） |
+| `lib/matches/reconcile.ts` | ~40 | 跨供應商 fixture 去重**候選**判斷（同賽事、同隊、kickoff ±36h、該供應商 ID 尚未綁定）；候選不等於可合併 |
 | `lib/matches/ingest.server.ts` | ~422 | 將 sidecar payload 寫入 D1：competitions upsert、teams 解析、fixtures upsert／去重、sync run 記錄 |
 | `lib/matches/public.server.ts` | ~98 | 公開查詢：依 slug 取未來賽程、最近同步時間、DB 失敗時安全降級 |
-| `lib/matches/team-names.ts` | ~43 | 37 筆英文 canonical key → 繁體中文隊名 |
+| `lib/matches/team-names.ts` | ~43 | 36 筆英文 canonical key → 繁體中文隊名 |
 | `lib/matches/auth.server.ts` | ~40 | `MATCHES_SIDECAR_TOKEN` Bearer 驗證（SHA-256 + 固定時間比較） |
 | `matches-sidecar/src/index.ts` | ~464 | 排程抓取 API-Football／football-data.org、正規化、POST 回 Sites ingest |
 | `matches-sidecar/wrangler.jsonc` | 25 | cron `17 0,6,12,18 * * *`、必填 secrets、observability |
@@ -139,13 +151,25 @@ Cron (4×/day, 17 分)
 | M-06 | `apiFootballSeason(now)` 為死碼，且用「6 月切季」的簡化規則，與 sidecar 實際判定不一致，容易誤用。 | `lib/matches/normalize.ts:84-86` | Low |
 | M-07 | 若聯賽目錄的 `seasons` 不含重疊賽季，sidecar 回報 `success: true, fixtures: []`，表面成功、實際無資料，無法與「真的沒有賽程」區分。 | `matches-sidecar/src/index.ts:266-276` | Medium |
 
-### 4.3 資料覆蓋與備援
+### 4.3 資料覆蓋與 API 用量
+
+#### 4.3.1 用量三層區分
+
+先前版本把「配置上限」寫成「已使用 80/100」，這是錯的。三層必須分開：
+
+| 層次 | 數值 | 依據 | 可信度 |
+| --- | --- | --- | --- |
+| 程式配置上限 | 每輪 1 次 `/leagues` + 19 次 `/fixtures` = **20 次**；4 輪/日 → **80 次/日**；football-data 每輪 6 次 → 24 次/日 | `catalog.ts`：12 項單一 league id，世界盃資格賽另加 7 個 id。賽季不重疊時 sidecar 不發 fixtures 請求，所以 20 是**上限**，不是固定值 | 可由程式碼與現有測試直接驗證 |
+| 依程式推算的預估 | 賽季重疊期間接近 **80/100（80%）**；非賽季較低；尚未含重試與手動重跑 | 以 provider 正常回傳、每輪都執行 4 次為假設 | 推算值，非實測 |
+| 真實帳戶用量 | **未取得**：無授權 key、無 dashboard 讀值、無回應 header 記錄 | 本階段禁止呼叫供應商 API | 未知，Phase 1 授權後量測 |
+
+因此本文件只主張「排程配置會用掉每日額度的 80%」，不主張「帳戶已用掉 80 次」。
 
 | ID | 問題 | 位置 | 嚴重度 |
 | --- | --- | --- | --- |
 | M-08 | 只有 6/13 有第二來源；歐霸、歐協聯、歐國聯、歐國盃、美洲盃、亞洲盃、世界盃資格賽在 API-Football 失敗或額度耗盡時**完全沒有備援**。 | `catalog.ts`、`sidecar/index.ts:342-350` | High |
-| M-09 | 免費額度使用率 80%：每輪 20 次（1 次 `/leagues` + 19 次 `/fixtures`）× 4 輪 = 80/100。任何手動重跑、重試或新增賽事就會撞 429，且沒有跨日計數器或預算守門。 | `sidecar/index.ts:180,337`、`wrangler.jsonc:19`、`tests/matches.test.mjs:228-247` | High |
-| M-10 | 世界盃資格賽每輪最多 7 次 league 查詢，非賽事期間仍可能浪費額度；無「無賽季即跳過」的持久快取。 | `sidecar/index.ts:255-279` | Medium |
+| M-09 | 沒有**每日總預算**概念：排程配置已佔 80/100，一次完整重試（+20）就到 100，任何手動重跑即超額；程式沒有 ledger、沒有剩餘量 header 檢查、也沒有「預算不足就拒絕執行」的行為。現有測試只驗靜態算術 `20×4=80`。 | `sidecar/index.ts:180,337,425-452`、`wrangler.jsonc:19`、`tests/matches.test.mjs:228-247` | High |
+| M-10 | 世界盃資格賽每輪最多 7 次 league 查詢，非賽事期間仍可能浪費額度；無「無賽季即跳過」的持久快取，也沒有把節省下來的額度留給重試。 | `sidecar/index.ts:255-279` | Medium |
 | M-11 | 缺少金鑰時仍會 POST 一份全 `missing_secret` 的 payload，寫入 `failed` sync run；4×/day 產生噪音，且無早退。 | `sidecar/index.ts:209-217,351-360,425-452` | Low |
 | M-12 | 沒有 fixture 移除／保留策略：provider 不再回傳的場次不會被刪除或標記，`fixtures` 只增不減。 | `ingest.server.ts`（全檔無刪除／過期處理） | Medium |
 
@@ -153,9 +177,9 @@ Cron (4×/day, 17 分)
 
 | ID | 問題 | 位置 | 嚴重度 |
 | --- | --- | --- | --- |
-| M-13 | 中文隊名僅 37 筆，且**沒有國家隊**（亞洲盃、世界盃資格賽、歐國盃、美洲盃全部顯示英文）。 | `lib/matches/team-names.ts:1-42` | High（產品品質） |
+| M-13 | 中文隊名實際只有 **36 筆**（不是 37），全部是俱樂部、**沒有國家隊**；亞洲盃、世界盃資格賽、歐國盃、美洲盃、歐國聯全部顯示英文。 | `lib/matches/team-names.ts:1-42` | High（產品品質） |
 | M-14 | `translation_status` 只要對到表就寫 `verified`，但沒有任何人工驗證流程；欄位名與語意不符。 | `ingest.server.ts:148-160,194-195` | Medium |
-| M-15 | 跨供應商隊名靠 `canonicalTeamKey` ＋ 16 筆 alias；football-data 優先採用 `shortName`（可能只有 "Bayern"、"Real Madrid"），會產生與 API-Football 不同的 canonical key，導致同隊兩列、連帶去重失效。 | `sidecar/index.ts:125-135`、`normalize.ts:10-60` | **High** |
+| M-15 | 跨供應商隊名靠 `canonicalTeamKey` ＋ **15 筆 alias**；football-data 優先採用 `shortName`（可能只有 "Bayern"、"Real Madrid"），會產生與 API-Football 不同的 canonical key，導致同隊兩列、連帶去重失效。 | `sidecar/index.ts:125-135`、`normalize.ts:10-60` | **High** |
 | M-16 | `canonicalTeamKey` 以 `[^a-z0-9]+` 過濾，非拉丁隊名（例如全中文、全日文、全韓文）會變成空字串；空 key 會撞 `teams_canonical_key_unique`，或讓不同球隊被視為同一隊。 | `normalize.ts:46-60`、`db/schema.ts:368` | Medium（視 provider 語言而定） |
 | M-17 | `teams` 的 canonical key 建立後不隨名稱變更重算；provider 改名或先由 shortName 建檔，之後無法收斂。 | `ingest.server.ts:144-232` | Medium |
 
@@ -172,8 +196,37 @@ Cron (4×/day, 17 分)
 | ID | 問題 | 位置 | 嚴重度 |
 | --- | --- | --- | --- |
 | M-21 | 去重完全依賴 `team_id` 相等（見 M-15），隊名不一致時同一場比賽會出現兩列；`fixtures` 也沒有 `(competition, home, away, kickoff)` 唯一鍵，只有應用層判斷。 | `reconcile.ts:12-39`、`db/schema.ts:397-416` | **High** |
-| M-22 | 36 小時容差對「同隊同賽事、短期內兩場」（補賽、兩回合）可能誤併；目前無測試覆蓋此邊界。 | `reconcile.ts:35-38` | Medium |
+| M-22 | `±36h` 目前被當成「符合即合併」的條件，但時間接近**不足以證明是同一場**。同隊同賽事 36 小時內可能有兩場（補賽、盃賽／聯賽交錯、青年或預備隊被誤抓），延期後也可能同時存在「原時間」與「新時間」的紀錄。現行邏輯沒有第二層佐證，也沒有「不確定就保留兩列」的出口。 | `reconcile.ts:35-38`、`ingest.server.ts:245-306` | **High**（誤併風險） |
 | M-23 | 併發／重試沒有 idempotency key：兩次 ingest 同時執行時，`teams`／`fixtures` 是 plain INSERT，可能 UNIQUE 失敗回 500，而不是安全 upsert。 | `ingest.server.ts:161-179,282-306` | Medium |
+
+#### 4.6.1 去重決策規則（修訂）
+
+`±36h` **只產生候選**，不得單獨作為合併依據。建議規則：
+
+| 情境 | 判定 | 必要佐證 |
+| --- | --- | --- |
+| 同一 provider 的 fixture ID 已存在 | 直接 UPDATE（kickoff/status/round） | provider ID 唯一鍵 |
+| 跨 provider、同 competition、同 home/away、kickoff ±36h | **候選**，暫不合併 | 需下列至少一項 |
+| 候選佐證 A | 可合併 | `round`／`stage` 正規化後相同 |
+| 候選佐證 B | 可合併 | 既有列已綁定另一 provider 的同對戰 ID（先前已確認） |
+| 候選佐證 C：延期 | 可合併 | 同一 provider ID 追蹤到時間變更；或主辦方公布的新時間可由既有 ID 對應 |
+| 無佐證、round 不同、或時間差 >36h 且無 ID 關聯 | **不合併** | 保留兩列，記錄 `dedup_unresolved` 供人工檢視 |
+| 同名球隊（不同國家／不同賽事） | 不合併 | canonical key 需含國家或賽事範圍，不得只靠隊名 |
+| 非拉丁隊名 | 不得產生空 key | 轉寫或 provider ID fallback；空 key 視為錯誤 |
+
+必要測試案例（離線，全部不得連 provider）：
+
+| 編號 | 案例 | 期望 |
+| --- | --- | --- |
+| T-01 | 同一 provider 重送同一 fixture ID | 1 列；欄位更新，不新增 |
+| T-02 | 兩 provider 同場、kickoff 差 5 分鐘、round 相同 | 1 列；兩個 provider ID 並存 |
+| T-03 | 同隊同賽事 36h 內兩場、round 不同 | **2 列**，不得合併 |
+| T-04 | 延期：同 provider ID、kickoff 改 3 天後 | 1 列；更新 kickoff，不新增 |
+| T-05 | 跨 provider、kickoff 差 3 天、無佐證 | **2 列**＋`dedup_unresolved`，不得強制合併 |
+| T-06 | 同名球隊、不同國家／不同賽事 | 2 個 team；canonical key 不同 |
+| T-07 | 全中文／全日文／全韓文隊名 | key 非空且互異；不撞唯一索引 |
+| T-08 | 同隊同 kickoff、competition 不同 | 不合併 |
+| T-09 | 模糊情境（round 缺失、時間差 30h） | 預設不合併，留下待處理紀錄 |
 
 ### 4.7 備援、限流、排程
 
@@ -212,39 +265,67 @@ Cron (4×/day, 17 分)
 | M-39 | `/api/matches` 無分頁（固定上限 100），回傳全部未來賽程；目前資料量小可接受。 | `app/api/matches/route.ts:35`、`public.server.ts:37` | Low |
 | M-40 | 賽程頁沒有「資料延遲」說明；football-data 免費層明載 schedules delayed，若未來以它為主要來源需揭露。 | `page.tsx:146` | Low |
 
+### 4.11 署名與再利用授權
+
+| ID | 問題 | 位置 | 嚴重度 |
+| --- | --- | --- | --- |
+| M-41 | **沒有可見署名**。football-data.org T&C §7 與 FAQ 都要求可見的 "Football data provided by the Football-Data.org API"（或 "Data provided by football-data.org"）；但 `app/` 全站找不到字串，且 `tests/matches.test.mjs:158` 反向斷言 page+api 不得出現 `football-data\.org`，直接阻擋合規寫法。 | `app/matches/*`、`tests/matches.test.mjs:158` | **High**（合規） |
+| M-42 | 隊徽是熱鏈第三方（`media.api-sports.io`、`crests.football-data.org`）。football-data T&C §9.2 明訂 logo 著作權屬原權利人，須自行取得同意；目前沒有同意紀錄或替代方案。 | `next.config.ts:6-11`、`catalog.ts`、`normalize.ts:28-35` | High（法務待確認） |
+| M-43 | 把「API 可存取」當成「可公開再利用」的風險：API-Football 條款無法以自動化取得（403），授權範圍、快取期限、署名義務未確認；football-data T&C 另有單一應用／單一網域（§2.3）與合理使用（§3）限制。 | 見 §5 | High（上線阻塞） |
+
 ---
 
 ## 5. 供應商方案與資料再利用（含來源 URL）
 
-查核日期：2026-12-08。以下只列可直接以官方頁面驗證的內容；無法取得者標「待確認」，不以第三方摘要當成已確認事實。
+查核日期：2026-12-08。方法：以自動抓取嘗試官方頁面；football-data.org 可讀，API-Football 三個頁面皆回 **HTTP 403**，內容為 Cloudflare 的 `Just a moment...` 挑戰頁（非條款本文）。因此：
+
+- API-Football 的**方案數值**（100 次/日、10 次/分鐘）依 PR #3 審查所確認，本文件據此引用；本次未獨立重驗該頁內文。
+- API-Football 的**帳戶適用條款**（再利用、署名、快取）未取得，仍標「待確認」。
+- 不以第三方摘要或部落格轉述當成已驗證條款。
+
+**核心區分：API 可存取 ≠ 可公開再利用。** 方案額度只決定「能不能抓」，署名、快取、再散布、商業使用與隊徽權利是另一層授權，必須分別確認。
 
 ### 5.1 football-data.org
 
 | 項目 | 內容 | 來源 |
 | --- | --- | --- |
-| 免費方案 | €0/月；12 個賽事；scores 延遲、fixtures、schedules 延遲、league tables；**10 calls/minute** | <https://www.football-data.org/pricing>（已抓取） |
+| 免費方案（註冊頁） | 12 competitions；Basic data（Fixtures、Results、League Tables）；**10 API calls per minute** | <https://www.football-data.org/client/register>（已抓取） |
+| 方案頁 | Free €0；scores delayed、fixtures、schedules delayed、league tables | <https://www.football-data.org/pricing>（已抓取） |
 | 免費涵蓋賽事 | Champions League、Primeira Liga、Premier League、Eredivisie、Bundesliga、Ligue 1、Serie A、La Liga、Championship、Serie A Brazil、Worldcup、European Championships | <https://www.football-data.org/coverage>（已抓取） |
-| 限流細節 | 未註冊 100 req/24h 且僅 area/competition 清單；免費註冊 10 req/min；Standard 30、其餘 60 | <https://docs.football-data.org/general/v4/policies.html>（已抓取） |
-| 商業使用 | 官方部落格明言「only free for non-commercial use；商業使用請聯絡作者」 | <https://www.football-data.org/blog>（2015-04-23 文章，已抓取） |
-| 正式 ToS | **待確認**：`/terms` 回 404，官網頁尾未見條款連結；再散布、快取、署名要求需向作者確認 | —（查無官方條款頁） |
+| 限流 | 未註冊 100 req/24h 且僅 area/competition 清單；免費註冊 10 req/min；Standard 30、其餘 60 | <https://docs.football-data.org/general/v4/policies.html>（已抓取） |
+| 正式條款 | 註冊頁內嵌 General Terms and Conditions（Last updated 2018-06-01）；重點：§2.3 API key 僅供**單一應用／單一網域**、§3 合理使用、§7 **必須可見署名**、§9.1 終止後不得再引用資料、§9.2 **隊徽須自行取得權利人同意** | <https://www.football-data.org/client/register>（已抓取） |
+| 署名文字 | T&C §7：`Football data provided by the Football-Data.org API`；FAQ：`Data provided by football-data.org`，須放在 footer／about／其他可見位置 | <https://www.football-data.org/client/register>、<https://www.football-data.org/documentation/faq>（皆已抓取） |
+| 商業使用 | 2015 部落格稱「only free for non-commercial use」；但 2018 T&C 未出現 non-commercial 字樣 → **兩者不一致，帳戶實際適用條款待確認** | <https://www.football-data.org/blog>、<https://www.football-data.org/client/register> |
 
-對本專案的意義：目錄中 6 個 code（PL/PD/BL1/SA/FL1/CL）都在免費 12 賽事內；歐國盃可用 `EC` 但目前未設。**若「台灣足球人」被認定為商業用途，免費層授權即不成立**，這是上線前的法務阻塞。
+對本專案的意義：6 個 code（PL/PD/BL1/SA/FL1/CL）都在免費 12 賽事內；歐國盃可用 `EC` 但目前未設。**目前網站沒有署名，且測試反向禁止該字串（M-41）；隊徽也沒有權利證明（M-42）。** 在補上署名與釐清商用定義前，不能宣稱合規。
 
 ### 5.2 API-Football（API-Sports）
 
 | 項目 | 內容 | 來源 |
 | --- | --- | --- |
-| 免費方案 | 宣稱 $0、100 requests/day；社群與供應商新聞頁另述 10 req/min、可使用所有 endpoints、歷史賽季受限 | <https://www.api-football.com/pricing>（自動抓取回 **403**，待確認）<br><https://api-football.com/news/post/how-to-optimize-api-sports-calls-and-quota-usage>（第三方／供應商內容，待確認） |
-| 方案與歷史範圍 | **待確認**：免費層可存取的賽季數、是否含當季，需登入 dashboard 核對 | — |
-| 資料再利用／再散布 | **待確認**：`/terms`、`/documentation-v3` 均回 403；未能確認是否允許公開轉載、快取期限、署名義務 | <https://api-football.com/terms>（403） |
-| Logo／隊徽 | 文件片段提及使用者需自行確保 logo 使用合法；未能取得完整條文 → 待確認 | <https://www.api-football.com/documentation-v3>（403） |
+| 免費方案額度 | **100 requests/day、10 requests/minute**（依 PR #3 審查確認；本次自動抓取僅取得 Cloudflare 403 挑戰頁，未取得頁面內文，故未獨立重驗） | <https://www.api-football.com/pricing/>（403 自動抓取）、<https://www.api-football.com/news/post/how-to-optimize-api-sports-calls-and-quota-usage>（403 自動抓取） |
+| 方案與歷史範圍 | **待確認**：免費層可存取賽季數、是否含當季、超額行為（需登入 dashboard 或人工閱讀 pricing 頁細節） | <https://www.api-football.com/pricing/> |
+| 條款／再利用 | **待確認**：`/terms` 自動抓取回 403（Cloudflare 挑戰頁），未能確認是否允許公開轉載、快取期限、署名義務。**API 存取權不得直接推論為發布授權**；帳戶實際適用版本仍需人工留存 | <https://www.api-football.com/terms> |
+| 隊徽／logo | **待確認**：需以人工閱讀文件與帳戶條款確認 | <https://www.api-football.com/documentation-v3>（自動抓取 403） |
 
-對本專案的意義：目前 13 項賽事全部依賴 API-Football，且每日用掉 80/100 次。方案條款與再散布權利未確認前，**不能宣稱可長期公開提供資料**。
+對本專案的意義：13 項賽事全部依賴 API-Football，排程配置已用掉每日額度的 80%。在條款與再利用權利未確認前，不能宣稱可長期公開提供資料；也不能把手動重跑當成免費選項。
 
-### 5.3 其他待確認
+### 5.3 三層授權對照
 
-- 兩個供應商的資料準確度保證、SLA、費率調整通知方式：未確認。
-- 賽事名稱／隊徽的商標授權：未審核（README 已載明第三方素材權利未完整審核）。
+| 面向 | football-data.org | API-Football | 對本專案 |
+| --- | --- | --- | --- |
+| 免費額度 | 10 次/分鐘（無每日總量明文） | 100 次/日、10 次/分鐘 | 兩者節流模型不同，需分開計量 |
+| 署名 | T&C 與 FAQ 均要求可見署名 | 待確認 | 目前未實作（M-41） |
+| 商業使用 | 部落格與 T&C 不一致，待確認 | 待確認 | 上線前必須有書面結論 |
+| 隊徽 | 須自行取得權利人同意 | 待確認 | 目前熱鏈，無同意紀錄（M-42） |
+| 再散布／快取 | 未見明文，待確認 | 待確認 | 不可預設可用 |
+| 單一應用／網域 | §2.3 有明文 | 待確認 | 多網域預覽需確認是否違反 |
+
+### 5.4 其他待確認
+
+- 兩個供應商的資料準確度保證、SLA、費率調整通知方式。
+- 賽事名稱／隊徽的商標授權（README 已載明第三方素材權利未完整審核）。
+- 實際帳戶在 dashboard 顯示的方案與條款版本（Phase 1 授權後截圖或匯出留存）。
 
 ---
 
@@ -270,13 +351,14 @@ Skip 的 1 項是 `preview build defaults to noindex…`，屬既有設計（正
 | 測試 | 型態 | 評價 |
 | --- | --- | --- |
 | 13 項路由與 football-data code | 真實 import + 斷言 | 有效 |
-| 台北時間、狀態映射、alias | 真實 import + 斷言 | 有效但樣本少（時間 2 筆、alias 4 筆） |
-| 去重候選 | 純函式 | 有效，僅 2 個案例（36h 邊界未測） |
+| 台北時間、狀態映射、alias | 真實 import + 斷言 | 有效但樣本少（時間 2 筆；15 筆 alias 只測 4 筆） |
+| 去重候選 | 純函式 | 有效，僅 2 個案例；36h 邊界、合法不同場次、延期、同名球隊皆未測 |
 | ingest payload 白名單 | 純函式 | 有效 |
 | 「public pages query…」「fixture cards…」「additional national-team…」 | **原始碼字串 regex** | 脆弱；改寫實作即失效，且不能證明行為 |
 | migration／index | 真實 `node:sqlite` | 有效（但只驗 9 筆 seed） |
-| sidecar quota | **原始碼 regex + 算術** | 只證明「目前數字 ≤100」，不證明節流器存在 |
+| sidecar quota | **原始碼 regex + 算術** | 只證明靜態 `20×4=80`；沒有每日總預算、重試、手動重跑或節流器行為 |
 | SEO 13 路由 | Worker 同進程 200 | 有效，但 DB 未注入，只走到 `unavailable` 分支 |
+| 署名／條款 | 無 | 無任何測試或頁面檢查可防止 M-41 回歸 |
 
 **完全沒有測試**：`ingestMatchSync`（團隊解析、去重合併、provider 優先權、batch 失敗）、sidecar 的 provider 回應解析（`parseApiFootballFixture`、`parseFootballDataFixture`）、`/api/matches` 回應格式與 400/503、Token 驗證的 401 路徑。這些是 Phase 1 的主要測試缺口。
 
@@ -292,36 +374,46 @@ Skip 的 1 項是 `preview build defaults to noindex…`，屬既有設計（正
 
 ## 7. Phase 1 修復順序與驗收條件
 
-### 7.1 修復順序（依阻塞程度）
+### 7.1 修復順序（離線先行，真實 API 後置）
 
 | 順序 | 工作 | 對應缺陷 | 為什麼先做 |
 | --- | --- | --- | --- |
-| 1 | 建立可重現的真實資料驗證：隔離測試 D1、授權測試 key、唯讀檢查腳本（輸出每項賽事的 requests/status/fixtures/errorClass） | M-01、M-07、M-08、M-11、全體 | 沒有真實資料，後續修正無法驗收 |
-| 2 | 隊名身分收斂：provider→canonical 對照表、national team 名稱、非拉丁 key fallback、shortName 不優先 | M-13、M-15、M-16、M-17、M-21 | 直接造成重複賽事與錯誤中文名 |
-| 3 | 額度與錯誤分類：統一節流器、`/leagues` 檢查 `errors`、429/5xx backoff、單輪預算守門、缺 key 早退 | M-09、M-10、M-24–M-27 | 免費層只剩 20% 餘裕，且錯誤會被誤標 |
-| 4 | 賽季邊界與覆蓋：跨季多 season、football-data 視窗裁切或改 season 參數、補 `EC`、決定 7 項無備援的產品策略 | M-02、M-04–M-07、M-08 | 賽季交界與非歐洲賽事會缺資料 |
-| 5 | 行為測試：以 mock fetch 測 sidecar 解析／錯誤；以 `node:sqlite` 或 D1 adapter 測 ingest 去重與 idempotency；測 `/api/matches` | M-21、M-23、M-30–M-32、測試缺口 | 讓修正可回歸 |
-| 6 | 資料治理：`fixtures` 唯一鍵、retention／下架、per-competition last sync、migration seed 13 筆、run 記錄與資料同交易 | M-12、M-19、M-31、M-34、M-35 | 長期正確性與可追溯 |
-| 7 | 文案與翻譯治理：`translation_status` 改名或加 `reviewed_by`、延遲揭露、區分未同步／無賽程／不支援 | M-14、M-18、M-20、M-33、M-40 | 對外誠實度 |
+| 1 | **離線行為測試基線**：以 mock `fetch`＋fake clock＋`node:sqlite`（或 D1 adapter）建立 sidecar／ingest／route 測試；先寫失敗測試（T-01–T-09、錯誤分類、idempotency、署名） | M-21–M-23、M-30–M-32、M-41 | 不需要 key 或真實 API，就能把風險變成可回歸的紅燈 |
+| 2 | **身分正規化與去重修正**：alias 系統化、shortName 不優先、同名球隊加國家／賽事範圍、非拉丁 key fallback、36h 僅候選＋佐證規則、`dedup_unresolved` 佇列 | M-13、M-15–M-17、M-21、M-22 | 直接造成重複賽事與錯誤中文名；測試 1 已就位 |
+| 3 | **每日額度帳與錯誤分類**：daily ledger（排程＋重試＋手動）、重試保留量、預算不足拒絕執行、`/leagues` 檢查 `errors`、429/5xx backoff、缺 key 早退 | M-09–M-11、M-24–M-27 | 排程已佔 80%，沒有總帳就一定會撞 429 |
+| 4 | **賽季邊界與覆蓋**：跨季多 season、football-data 視窗裁切或 season 參數、補 `EC`、7 項無備援的產品決策 | M-02、M-04–M-08 | 賽季交界與非歐洲賽事會缺資料 |
+| 5 | **署名與授權落地**：可見署名、移除反向斷言、隊徽替代或同意紀錄、條款快照 | M-41–M-43 | 目前直接不合規，且屬上線阻塞 |
+| 6 | **資料治理**：`fixtures` 唯一鍵、retention／下架、per-competition last sync、migration seed 13 筆、run 記錄與資料同交易 | M-12、M-19、M-31、M-34、M-35 | 長期正確性與可追溯 |
+| 7 | **授權後真實 API 驗收**（獨立關卡）：隔離測試 D1、授權測試 key、13 項賽事報告、帳戶額度與條款留存 | M-01、M-05、M-07、M-08、M-43 | 沒有授權就不能做；不應阻塞 1–6 的離線工作 |
 
-### 7.2 客觀驗收條件（Phase 1 完成定義）
+### 7.2 客觀驗收條件
+
+#### A. 離線關卡（不需要任何 provider key）
 
 1. **建置與型別**：`npm ci`（依 lockfile）→ `node scripts/check-local.mjs` exit 0；`npx tsc --noEmit --incremental false` exit 0；測試 fail 0。
-2. **測試覆蓋**：新增至少以下行為測試，且全部離線（不得連供應商）：
+2. **行為測試**：以下全部以 mock／in-memory 執行，不得連線供應商：
    - `/leagues` 回 200 但 `errors` 非空 → 標 `provider_auth`（或對應 errorClass），不得標 `provider_competition_missing`。
-   - fixtures 回 401/429/500/timeout → 該賽事 `success:false`、`errorClass` 正確，其餘賽事不受影響。
-   - 同一場比賽由兩個 provider 回報（隊名不同）→ ingest 後 `fixtures` 只有 1 列，且兩個 provider ID 都存在同一列。
+   - fixtures 回 401／429／500／timeout → 該賽事 `success:false`、`errorClass` 正確，其餘賽事不受影響。
    - 重複執行同一 payload → 列數不變（idempotent），不回 500。
    - 跨 7/1 的 42 天視窗 → 兩個賽季的場次都出現。
-3. **真實資料報告**（需授權 key 與隔離 D1，不得用正式環境）：
-   - 13 項賽事逐項輸出 `fixtures>0` 或「provider 明確回報無賽程」；不得出現「賽季判定失敗造成的靜默空清單」。
-   - 五大聯賽在賽季中至少各 1 場未來賽程；國家隊賽事於賽事窗口至少 1 場（非窗口則標 `no_fixtures_in_window`）。
-4. **去重**：以 SQL 檢查「同 competition、同 home/away、kickoff ±36h」重複 = 0；`teams.canonical_key` 無空字串、無同隊兩列（以人工抽查 + provider id 對照）。
-5. **額度**：單輪 API-Football 請求 ≤ 25、每日 4 輪 ≤ 80（保留 ≥20% 餘裕）；football-data 每分鐘 ≤ 10；以 fake clock 測試節流器。
+   - 去重案例 T-01–T-09 全部存在；其中 **T-03、T-05、T-08、T-09 必須維持 2 列或保留待處理紀錄**，不得因時間接近而合併。
+3. **每日總預算**（不是單輪上限）：以每日 ledger 計，**排程＋重試＋手動重跑合計 ≤ 90 次**（免費層 100 的 90%，保留 10% 安全邊際），且：
+   - 必須保留至少 **1 整輪（20 次）** 的重試空間與 **10 次**手動空間，等價於排程需降到 **≤60 次/日**；若維持 4 輪×20=80，就必須改排程頻率、以賽季判定減少呼叫，或改用付費層，**不得只以「單輪 ≤25」過關**。
+   - 以 fake clock 模擬「4 次排程＋1 次完整重試＋1 次手動」：系統必須維持 ≤90，或在預算不足時**拒絕執行並記錄原因**，不得先發請求再超額。
+   - 每分鐘：API-Football ≤10、football-data ≤10；超限前必須等待。
+4. **去重正確性**：SQL 檢查「已確認同一場」的重複 = 0；`dedup_unresolved` 必須可列出未合併候選；`teams.canonical_key` 不得為空、不得有同隊兩列；`±36h` 不得單獨觸發合併。
+5. **署名**：公開頁（footer 或 about）出現可見的 `Football data provided by the Football-Data.org API`（或 FAQ 版本）；新增回歸測試**要求存在**，同時不得洩漏 key／內部 header；移除 `tests/matches.test.mjs:158` 的反向斷言。
 6. **錯誤韌性**：模擬 provider 全失敗時，公開頁仍 200、顯示「暫時無法載入」、`last_synced_at` 不前進；ingest 失敗不得留下半套 `fixture_sync_runs`。
-7. **翻譯**：未來 42 天內五大聯賽出賽隊伍 `name_zh` 覆蓋 100%（或以 allowlist 明列例外）；國家隊至少 20 隊建檔。
-8. **法務**：文件化兩個供應商的免費層條款、商業使用結論與署名方式；未確認前不得對外宣稱資料授權完成。
-9. **範圍**：不改動 News V1／Meta／Instagram／Gemini 管線；migration 只新增，不修改已套用歷史；不部署、不做遠端 migration。
+7. **翻譯**：未來 42 天內五大聯賽出賽隊伍 `name_zh` 覆蓋 100%（或以 allowlist 明列例外）；國家隊至少 20 隊建檔；`translation_status` 不得再把「有對到表」稱為 verified。
+8. **範圍**：不改動 News V1／Meta／Instagram／Gemini 管線；migration 只新增，不修改已套用歷史；不部署、不做遠端 migration。
+
+#### B. 授權後關卡（A 通過後才執行）
+
+1. 使用**隔離測試 D1** 與經核准的測試 key，不得使用正式環境或正式 secret。
+2. 13 項賽事逐項輸出 `fixtures>0` 或 provider 明確回報無賽程；不得出現「賽季判定失敗造成的靜默空清單」；五大聯賽在賽季中至少各 1 場，國家隊賽事於窗口至少 1 場（非窗口標 `no_fixtures_in_window`）。
+3. 以 dashboard／回應 header 記錄**真實帳戶用量**，與 ledger 對帳；實際用量必須 ≤ 方案上限且 ≤ 本文件的每日預算。
+4. 留存當日適用的方案與條款快照（含 API-Football 條款、football-data 帳戶條款），確認署名、商業使用、再散布與隊徽權利；未確認前不得對外宣稱授權完成。
+5. API-Football league id（含 29–34、37）以 `/leagues` 回應核對並更新目錄。
 
 ---
 
@@ -329,10 +421,11 @@ Skip 的 1 項是 `preview build defaults to noindex…`，屬既有設計（正
 
 | 類型 | 內容 | 影響 |
 | --- | --- | --- |
-| 憑證 | 無 `API_FOOTBALL_KEY`、`FOOTBALL_DATA_KEY`、`MATCHES_SIDECAR_TOKEN`，且禁止使用正式 secret | 無法驗證真實資料與錯誤分類（Phase 1 第 1 項） |
-| 環境 | 無隔離測試 D1／Worker runtime；`workerd` install script 未執行（npm allowScripts） | 無法跑 `wrangler dev`／local D1，需人工核准安裝腳本 |
-| 法務 | football-data.org 免費層僅限非商業；API-Football 條款不可得（403） | 不能確認公開展示與再散布合法 |
-| 供應商核對 | API-Football league id（含 29–34、37）無法以官方目錄核對；禁止呼叫 API | ID 對照只能標「待確認」，Phase 1 需以授權帳號核對 |
+| 憑證 | 無 `API_FOOTBALL_KEY`、`FOOTBALL_DATA_KEY`、`MATCHES_SIDECAR_TOKEN`，且禁止使用正式 secret | 真實資料驗證延到授權後關卡；不阻塞離線行為測試 |
+| 環境 | 無隔離測試 D1／Worker runtime；`workerd` install script 未執行（npm allowScripts） | 離線測試可用 `node:sqlite`；若要 `wrangler dev`／local D1，需人工核准安裝腳本 |
+| 法務 | football-data.org T&C 已確認要求**可見署名**與**隊徽自行取得同意**；部落格與 T&C 的商用說法不一致；API-Football 條款頁 403 | 目前網站未署名、無隊徽同意紀錄 → 上線阻塞；帳戶實際條款待確認 |
+| 額度 | 排程配置已佔 100/日中的 80，未保留重試與手動重跑空間 | 未建立每日總預算前，任何重試都可能 429；需改排程或付費 |
+| 供應商核對 | API-Football league id（含 29–34、37）無法以官方目錄核對；禁止呼叫 API | ID 對照只能標「待確認」，於授權後以 `/leagues` 核對 |
 | 產品 | 7 項賽事無第二來源；歐國盃可用 `EC` 未設；世界盃會內賽不在清單 | 需決定是否接受單一來源風險與是否擴充賽事 |
 | 既有依賴 | npm audit 回報 37 個 vulnerabilities（3 critical） | 未逐一分析；不屬本階段範圍，但應排入依賴維護 |
 
@@ -341,7 +434,9 @@ Skip 的 1 項是 `preview build defaults to noindex…`，屬既有設計（正
 ## 9. 附錄：本次未執行的事項
 
 - 未呼叫 API-Football／football-data.org 任何端點（含無 key 的公開請求）。
+- API-Football 的 `pricing`／`terms`／quota 文章皆以自動抓取嘗試，均回 403 且內容為 Cloudflare `Just a moment...` 挑戰頁；未登入或註冊帳戶，因此方案數值引用 PR #3 審查確認的結果，**帳戶實際條款仍待人工核對**。
 - 未執行 `wrangler dev`、`wrangler d1 execute --remote`、`wrangler deploy`、cron 觸發或正式 ingest。
 - 未修改 `lib/`、`app/`、`matches-sidecar/`、`db/`、`drizzle/`、`tests/`。
 - 未新增或修改 secrets、`.env`、`.dev.vars`、`.openai/hosting.json`。
 - 未執行 `npm install-scripts approve` 或任何 postinstall。
+- 第 2 版僅修訂本文件；程式與測試未變更，第 6 節結果沿用同一 SHA 的執行紀錄。
