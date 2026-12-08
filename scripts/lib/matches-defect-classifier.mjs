@@ -98,20 +98,21 @@ function matchesExpectation(expectation, failure) {
 
   if (expectation.kind === "sqlite") {
     const expected = `CHECK constraint failed: ${expectation.constraint}`;
-    const isSqlite = (failure.code ?? "").startsWith("ERR_SQLITE") ||
-      failure.text.startsWith("CHECK constraint failed:");
-    if (!isSqlite) {
+    // Both the error code and the exact message are required: a message alone
+    // could come from a different driver or a hand-written throw, and a code
+    // alone would accept any constraint.
+    if (!(failure.code ?? "").startsWith("ERR_SQLITE")) {
       return {
         ok: false,
         reason: "failure_not_sqlite",
-        detail: `expected a SQLite constraint error, received code=${failure.code ?? "none"}`,
+        detail: `expected an ERR_SQLITE* error code, received code=${failure.code ?? "none"}`,
       };
     }
-    if (!failure.text.includes(expected)) {
+    if (failure.text.trim() !== expected) {
       return {
         ok: false,
         reason: "sqlite_mismatch",
-        detail: `expected ${expected}`,
+        detail: `expected exactly ${expected}, received ${JSON.stringify(failure.text.trim())}`,
       };
     }
     return { ok: true, reason: "expected_sqlite_constraint" };
@@ -121,7 +122,7 @@ function matchesExpectation(expectation, failure) {
 }
 
 /**
- * @param {{ exitCode: number|null, output: string, timedOut?: boolean, spawnError?: Error|null }} run
+ * @param {{ exitCode: number|null, output: string, timedOut?: boolean, spawnError?: Error|null, signal?: string|null }} run
  * @param {{ kind: "assertion", pattern: RegExp } | { kind: "sqlite", constraint: string }} expectation
  */
 export function classifyOutcome(run, expectation) {
@@ -174,6 +175,36 @@ export function classifyOutcome(run, expectation) {
       failure,
       detail: "the case passed; the defect may be fixed and the case must be promoted",
     };
+  }
+
+  // A reproduced defect must be an ordinary failing test run: exit code 1 and
+  // no signal. A killed or crashed process (signal, null exit code) can leave a
+  // TAP-looking summary behind, so it is never proof.
+  if (run.signal) {
+    return harness(
+      "terminated_by_signal",
+      summary,
+      failure,
+      `the test process was terminated by ${run.signal}`,
+    );
+  }
+
+  if (run.exitCode === null) {
+    return harness(
+      "missing_exit_code",
+      summary,
+      failure,
+      "the test process produced no exit code",
+    );
+  }
+
+  if (run.exitCode !== 1) {
+    return harness(
+      "unexpected_exit_code",
+      summary,
+      failure,
+      `expected the failing-test exit code 1, received ${run.exitCode}`,
+    );
   }
 
   if (summary.tests !== 1 || summary.fail !== 1 || summary.pass !== 0) {

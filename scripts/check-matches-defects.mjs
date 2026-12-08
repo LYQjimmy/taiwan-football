@@ -84,11 +84,11 @@ function runCase(testCase) {
     }
     child.on("error", (error) => {
       clearTimeout(timer);
-      resolve({ exitCode: null, output, timedOut, spawnError: error });
+      resolve({ exitCode: null, output, timedOut, spawnError: error, signal: null });
     });
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       clearTimeout(timer);
-      resolve({ exitCode: code, output, timedOut, spawnError: null });
+      resolve({ exitCode: code, output, timedOut, spawnError: null, signal });
     });
   });
 }

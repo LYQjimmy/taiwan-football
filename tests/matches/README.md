@@ -41,10 +41,13 @@ classifies the outcome with `scripts/lib/matches-defect-classifier.mjs`:
 
 * TAP summary must be exactly `tests=1`, `fail=1`, `pass=0`, `skip=0`,
   `cancelled=0`, `todo=0`.
+* The process must exit with the ordinary failing-test code `1`, and must not
+  have been terminated by a signal.
 * The failure must be `failureType: testCodeFailure` and match the expectation
   declared in `scripts/lib/matches-defect-cases.mjs` — either an
-  `ERR_ASSERTION` whose message matches the case's pattern, or the exact SQLite
-  CHECK constraint name.
+  `ERR_ASSERTION` whose message matches the case's pattern, or an `ERR_SQLITE*`
+  error whose message is exactly `CHECK constraint failed: <constraint>`. A
+  message alone is not enough, and a superset constraint name does not match.
 * Module-load errors, syntax errors, crashed hooks, plain thrown errors,
   node/runner timeouts, spawn failures, crashes without a TAP summary, and
   unexpected passes are reported as failures of the runner, never as

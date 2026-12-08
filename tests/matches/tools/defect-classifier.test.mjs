@@ -310,6 +310,78 @@ test("rejects a node test timeout", () => {
   assert.equal(verdict.reason, "case_timeout");
 });
 
+test("rejects a SQLite-looking message without an ERR_SQLITE code", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      output: inlineErrorTap("CHECK constraint failed: fixtures_distinct_teams_check", {
+        code: "ERR_ASSERTION",
+      }),
+    },
+    EXPECT_SQLITE,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "failure_not_sqlite");
+});
+
+test("rejects a superset constraint name", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      output: inlineErrorTap(
+        "CHECK constraint failed: fixtures_distinct_teams_check_extra",
+        { code: "ERR_SQLITE_ERROR" },
+      ),
+    },
+    EXPECT_SQLITE,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "sqlite_mismatch");
+});
+
+test("rejects a run killed by a signal even with exit code 1", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      signal: "SIGKILL",
+      output: assertionTap(
+        "cmp_premier_league reported provider_competition_missing instead of provider_auth",
+      ),
+    },
+    EXPECT_AUTH,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "terminated_by_signal");
+});
+
+test("rejects a null exit code", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: null,
+      output: assertionTap(
+        "cmp_premier_league reported provider_competition_missing instead of provider_auth",
+      ),
+    },
+    EXPECT_AUTH,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "missing_exit_code");
+});
+
+test("rejects an unexpected non-zero exit code", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 2,
+      output: assertionTap(
+        "cmp_premier_league reported provider_competition_missing instead of provider_auth",
+      ),
+    },
+    EXPECT_AUTH,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "unexpected_exit_code");
+});
+
 test("rejects a case killed by the runner timeout", () => {
   const verdict = classifyOutcome({ exitCode: null, output: "", timedOut: true }, EXPECT_AUTH);
   assert.equal(verdict.status, "TIMEOUT");
