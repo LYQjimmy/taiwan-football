@@ -14,6 +14,7 @@ const steps=[
   ['news-worker-test-bundle',['scripts/news-test-bundle.mjs']],
   ['existing-tests',['--test','tests/seo.test.mjs','tests/meta-instagram.test.mjs','tests/news-system.test.mjs','tests/sidecar.test.mjs','tests/sidecar-cycle.test.mjs','tests/matches.test.mjs']],
   ['matches-behavior-tests',['--test','tests/matches/behavior/provider-http-errors.test.mjs','tests/matches/behavior/provider-parsing.test.mjs','tests/matches/behavior/ingest-dedup.test.mjs','tests/matches/behavior/ingest-route.test.mjs','tests/matches/behavior/public-api.test.mjs','tests/matches/behavior/pipeline.test.mjs']],
+  ['matches-test-tooling',['--test','tests/matches/tools/defect-classifier.test.mjs']],
 ];
 const results=[];
 for(const [name,args] of steps){

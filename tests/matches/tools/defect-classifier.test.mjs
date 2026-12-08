@@ -1,0 +1,370 @@
+// Unit tests for the known-defect classifier.
+//
+// The classifier is the only thing standing between a genuine repro and a
+// false "REPRODUCED", so it is tested in both directions: real assertion
+// failures and the declared SQLite constraint must be accepted, while module
+// load failures, hook crashes, plain exceptions, timeouts, skipped/extra tests
+// and crashes without a TAP summary must be rejected.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { CASES } from "../../../scripts/lib/matches-defect-cases.mjs";
+import {
+  classifyOutcome,
+  extractFailure,
+  parseTapSummary,
+} from "../../../scripts/lib/matches-defect-classifier.mjs";
+
+function summaryBlock(overrides = {}) {
+  const values = {
+    tests: 1,
+    pass: 0,
+    fail: 1,
+    cancelled: 0,
+    skipped: 0,
+    todo: 0,
+    ...overrides,
+  };
+  return [
+    "1..1",
+    `# tests ${values.tests}`,
+    "# suites 0",
+    `# pass ${values.pass}`,
+    `# fail ${values.fail}`,
+    `# cancelled ${values.cancelled}`,
+    `# skipped ${values.skipped}`,
+    `# todo ${values.todo}`,
+  ].join("\n");
+}
+
+function assertionTap(message, { code = "ERR_ASSERTION", summary = {}, extra = "" } = {}) {
+  return [
+    "TAP version 13",
+    "# Subtest: sample case",
+    "not ok 1 - sample case",
+    "  ---",
+    "  duration_ms: 1",
+    "  type: 'test'",
+    "  location: 'sample.test.mjs:1:1'",
+    "  failureType: 'testCodeFailure'",
+    "  error: |-",
+    `    ${message}`,
+    "    ",
+    "    1 !== 2",
+    "    ",
+    `  code: '${code}'`,
+    "  name: 'AssertionError'",
+    "  ...",
+    extra,
+    summaryBlock(summary),
+  ].filter((line) => line !== "").join("\n");
+}
+
+function inlineErrorTap(message, { code, failureType = "testCodeFailure", summary = {}, extra = "" } = {}) {
+  return [
+    "TAP version 13",
+    "# Subtest: sample case",
+    "not ok 1 - sample case",
+    "  ---",
+    "  duration_ms: 1",
+    "  type: 'test'",
+    `  failureType: '${failureType}'`,
+    `  error: '${message}'`,
+    `  code: '${code}'`,
+    "  ...",
+    extra,
+    summaryBlock(summary),
+  ].filter((line) => line !== "").join("\n");
+}
+
+const EXPECT_AUTH = {
+  kind: "assertion",
+  pattern: /cmp_premier_league reported provider_competition_missing instead of provider_auth/,
+};
+
+const EXPECT_SQLITE = { kind: "sqlite", constraint: "fixtures_distinct_teams_check" };
+
+/* ------------------------------- positive -------------------------------- */
+
+test("accepts the declared assertion failure", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      output: assertionTap(
+        "cmp_premier_league reported provider_competition_missing instead of provider_auth",
+      ),
+    },
+    EXPECT_AUTH,
+  );
+  assert.equal(verdict.status, "REPRODUCED");
+  assert.equal(verdict.reason, "expected_assertion");
+  assert.match(verdict.detail, /reported provider_competition_missing/);
+});
+
+test("accepts the declared SQLite constraint failure", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      output: inlineErrorTap(
+        "CHECK constraint failed: fixtures_distinct_teams_check",
+        { code: "ERR_SQLITE_ERROR" },
+      ),
+    },
+    EXPECT_SQLITE,
+  );
+  assert.equal(verdict.status, "REPRODUCED");
+  assert.equal(verdict.reason, "expected_sqlite_constraint");
+});
+
+test("accepts a real TAP assertion block and ignores the diff lines", () => {
+  const output = [
+    "TAP version 13",
+    "# Subtest: sample case",
+    "not ok 1 - sample case",
+    "  ---",
+    "  failureType: 'testCodeFailure'",
+    "  error: |-",
+    "    Bayern Munich and Borussia Dortmund must each be stored once",
+    "",
+    "    4 !== 2",
+    "",
+    "  code: 'ERR_ASSERTION'",
+    "  name: 'AssertionError'",
+    "  expected: 2",
+    "  actual: 4",
+    "  operator: 'strictEqual'",
+    "  ...",
+    summaryBlock(),
+  ].join("\n");
+
+  const verdict = classifyOutcome(
+    { exitCode: 1, output },
+    { kind: "assertion", pattern: /must each be stored once/ },
+  );
+  assert.equal(verdict.status, "REPRODUCED");
+  assert.equal(verdict.detail, "Bayern Munich and Borussia Dortmund must each be stored once");
+});
+
+/* ------------------------------- negative -------------------------------- */
+
+test("rejects an unexpected pass (exit code 0)", () => {
+  const verdict = classifyOutcome(
+    { exitCode: 0, output: summaryBlock({ pass: 1, fail: 0 }) },
+    EXPECT_AUTH,
+  );
+  assert.equal(verdict.status, "UNEXPECTED_PASS");
+});
+
+test("rejects any passing test even when another one fails", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      output: assertionTap("cmp_premier_league reported provider_competition_missing instead of provider_auth", {
+        summary: { tests: 2, pass: 1, fail: 1 },
+      }),
+    },
+    EXPECT_AUTH,
+  );
+  assert.equal(verdict.status, "UNEXPECTED_PASS");
+});
+
+test("rejects a crash without a TAP summary", () => {
+  const verdict = classifyOutcome({ exitCode: 1, output: "Segmentation fault" }, EXPECT_AUTH);
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "no_test_summary");
+});
+
+test("rejects an extra test in the file", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      output: assertionTap("cmp_premier_league reported provider_competition_missing instead of provider_auth", {
+        summary: { tests: 2, pass: 0, fail: 1 },
+      }),
+    },
+    EXPECT_AUTH,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "unexpected_counts");
+});
+
+test("rejects a run that also skipped a test", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      output: assertionTap("cmp_premier_league reported provider_competition_missing instead of provider_auth", {
+        summary: { skipped: 1 },
+      }),
+    },
+    EXPECT_AUTH,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "not_clean_run");
+});
+
+test("rejects a module load failure even with fail=1, pass=0, skip=0", () => {
+  const output = [
+    "TAP version 13",
+    "# node:internal/modules/esm/resolve:272",
+    "# Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'missing-module.mjs'",
+    "# Node.js v24.0.0",
+    "# Subtest: d01.test.mjs",
+    "not ok 1 - d01.test.mjs",
+    "  ---",
+    "  failureType: 'testCodeFailure'",
+    "  exitCode: 1",
+    "  signal: ~",
+    "  error: 'test failed'",
+    "  code: 'ERR_TEST_FAILURE'",
+    "  ...",
+    summaryBlock(),
+  ].join("\n");
+
+  const verdict = classifyOutcome({ exitCode: 1, output }, EXPECT_AUTH);
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "module_or_syntax_error");
+});
+
+test("rejects a syntax error in the test file", () => {
+  const output = [
+    "TAP version 13",
+    "# SyntaxError: Unexpected token '='",
+    "# Subtest: d01.test.mjs",
+    "not ok 1 - d01.test.mjs",
+    "  ---",
+    "  failureType: 'testCodeFailure'",
+    "  error: 'test failed'",
+    "  code: 'ERR_TEST_FAILURE'",
+    "  ...",
+    summaryBlock(),
+  ].join("\n");
+
+  const verdict = classifyOutcome({ exitCode: 1, output }, EXPECT_AUTH);
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "module_or_syntax_error");
+});
+
+test("rejects a crashed before hook", () => {
+  const output = inlineErrorTap("hook blew up", {
+    code: "ERR_TEST_FAILURE",
+    failureType: "hookFailed",
+  });
+  const verdict = classifyOutcome({ exitCode: 1, output }, EXPECT_AUTH);
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "failure_not_assertion");
+});
+
+test("rejects a plain thrown Error", () => {
+  const output = inlineErrorTap("plain boom", { code: "ERR_TEST_FAILURE" });
+  const verdict = classifyOutcome({ exitCode: 1, output }, EXPECT_AUTH);
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "failure_not_assertion");
+});
+
+test("rejects an assertion whose message does not match the declared defect", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      output: assertionTap("some other assertion failed"),
+    },
+    EXPECT_AUTH,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "assertion_mismatch");
+});
+
+test("rejects a different SQLite constraint", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      output: inlineErrorTap("CHECK constraint failed: some_other_check", {
+        code: "ERR_SQLITE_ERROR",
+      }),
+    },
+    EXPECT_SQLITE,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "sqlite_mismatch");
+});
+
+test("rejects a non-SQLite failure for a SQLite expectation", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: 1,
+      output: inlineErrorTap("database is locked", { code: "ERR_SQLITE_BUSY" }),
+    },
+    EXPECT_SQLITE,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "sqlite_mismatch");
+});
+
+test("rejects a node test timeout", () => {
+  const output = inlineErrorTap("test timed out after 300ms", {
+    code: "ERR_TEST_FAILURE",
+    failureType: "testTimeoutFailure",
+    summary: { pass: 0, fail: 0, cancelled: 1 },
+  });
+  const verdict = classifyOutcome({ exitCode: 1, output }, EXPECT_AUTH);
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "case_timeout");
+});
+
+test("rejects a case killed by the runner timeout", () => {
+  const verdict = classifyOutcome({ exitCode: null, output: "", timedOut: true }, EXPECT_AUTH);
+  assert.equal(verdict.status, "TIMEOUT");
+  assert.equal(verdict.reason, "case_timeout");
+});
+
+test("rejects a spawn failure", () => {
+  const verdict = classifyOutcome(
+    {
+      exitCode: null,
+      output: "",
+      spawnError: new Error("spawn EACCES"),
+    },
+    EXPECT_AUTH,
+  );
+  assert.equal(verdict.status, "HARNESS_ERROR");
+  assert.equal(verdict.reason, "spawn_error");
+});
+
+/* ------------------------------ utilities -------------------------------- */
+
+test("parses and extracts TAP fields", () => {
+  const output = assertionTap(
+    "cmp_premier_league reported provider_competition_missing instead of provider_auth",
+  );
+  assert.deepEqual(parseTapSummary(output), {
+    tests: 1,
+    suites: 0,
+    pass: 0,
+    fail: 1,
+    cancelled: 0,
+    skipped: 0,
+    todo: 0,
+  });
+  const failure = extractFailure(output);
+  assert.equal(failure.code, "ERR_ASSERTION");
+  assert.equal(failure.failureType, "testCodeFailure");
+  assert.match(failure.text, /reported provider_competition_missing/);
+});
+
+test("every declared case has a well-formed expectation", () => {
+  assert.equal(CASES.length, 10);
+  assert.equal(new Set(CASES.map((item) => item.id)).size, CASES.length);
+  for (const item of CASES) {
+    assert.match(item.id, /^D-\d{2}$/);
+    assert.ok(item.file.startsWith("tests/matches/defects/"), item.id);
+    assert.ok(item.expect, `${item.id} has no expectation`);
+    if (item.expect.kind === "assertion") {
+      assert.ok(item.expect.pattern instanceof RegExp, `${item.id} pattern`);
+    } else {
+      assert.equal(item.expect.kind, "sqlite", item.id);
+      assert.equal(typeof item.expect.constraint, "string", item.id);
+    }
+  }
+  const d05 = CASES.find((item) => item.id === "D-05");
+  assert.equal(d05.expect.kind, "sqlite");
+  assert.equal(d05.expect.constraint, "fixtures_distinct_teams_check");
+});

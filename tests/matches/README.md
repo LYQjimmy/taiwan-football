@@ -17,11 +17,13 @@ Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audi
 | `support/server-only-stub.mjs` | Alias for Next.js' `server-only` marker so worker modules load in plain Node. |
 | `behavior/*.test.mjs` | Green tests. These describe behaviour the product already has and run in CI. |
 | `defects/*.test.mjs` | Known defects. Each file asserts the **correct** behaviour, so it is expected to be **red** today. |
+| `tools/*.test.mjs` | Tests for the reproduction tooling itself (green, runs in CI). |
 
 ## Running
 
 ```sh
 npm run test:matches:behavior   # green expectations, also part of scripts/check-local.mjs
+npm run test:matches:tooling    # classifier unit tests, also part of scripts/check-local.mjs
 npm run test:matches:defects    # red expectations, reports REPRODUCED per case
 ```
 
@@ -29,13 +31,41 @@ A single case can always be run on its own:
 
 ```sh
 node --test tests/matches/defects/d03-dedup-36h-distinct-rounds.test.mjs
-node scripts/check-matches-defects.mjs D-03
+node scripts/check-matches-defects.mjs D-03   # or --list
 ```
 
-`scripts/check-matches-defects.mjs` treats a case as reproduced only when the
-file runs exactly one test, that test fails, and nothing passes or is skipped.
-An unexpected pass, a crash, or an empty run is reported as an error and exits
-non-zero — it never counts as "reproduced".
+## How a defect counts as reproduced
+
+`scripts/check-matches-defects.mjs` runs one `node --test` process per case and
+classifies the outcome with `scripts/lib/matches-defect-classifier.mjs`:
+
+* TAP summary must be exactly `tests=1`, `fail=1`, `pass=0`, `skip=0`,
+  `cancelled=0`, `todo=0`.
+* The failure must be `failureType: testCodeFailure` and match the expectation
+  declared in `scripts/lib/matches-defect-cases.mjs` — either an
+  `ERR_ASSERTION` whose message matches the case's pattern, or the exact SQLite
+  CHECK constraint name.
+* Module-load errors, syntax errors, crashed hooks, plain thrown errors,
+  node/runner timeouts, spawn failures, crashes without a TAP summary, and
+  unexpected passes are reported as failures of the runner, never as
+  `REPRODUCED`.
+
+The classifier has its own positive/negative unit tests in
+`tools/defect-classifier.test.mjs`; they run in CI.
+
+## Known coverage gaps
+
+* **D-09 is ingest-only (R-03).** The World Cup qualifying case exercises the
+  ingest status derivation, not the sidecar → ingest → public API path. M-30
+  still needs an end-to-end case.
+* The D1 shim is not real D1: it covers the SQL used by ingest, not network
+  errors, throttling or a real remote migration.
+* No workerd/Wrangler coverage: `cron`, Cloudflare bindings and `wrangler dev`
+  are not exercised.
+* No page/UI coverage: only `/api/matches`, not `app/matches/**` rendering,
+  empty states or M-41 provider attribution.
+* Provider payloads are fixtures; real API field drift and rate limiting are
+  out of scope.
 
 ## Conventions
 
@@ -46,7 +76,7 @@ non-zero — it never counts as "reproduced".
 * When a defect is fixed, move its file from `defects/` to `behavior/`, keep the
   assertion, add it to the `matches-behavior-tests` step in
   `scripts/check-local.mjs`, and remove the entry from
-  `scripts/check-matches-defects.mjs`.
+  `scripts/lib/matches-defect-cases.mjs`.
 * The D1 shim mirrors D1 closely enough for ingest paths (foreign keys on,
   atomic batches, `prepare/bind/all/first/run/batch/exec`). It is not a
   substitute for a real D1 run.

@@ -3,6 +3,12 @@
 // failures marks the whole competition as succeeded, so the run status is
 // reported as "succeeded" and `competitions_failed` is 0 even though most of
 // the competition is missing.
+//
+// Coverage note (R-03): this case covers the ingest status derivation ONLY.
+// It does not exercise the sidecar -> ingest -> public API path for a
+// multi-league competition, so M-30 still needs an end-to-end case in a later
+// phase (see tests/matches/README.md). Until then this file must not be cited
+// as proof that the end-to-end reporting is correct.
 import assert from "node:assert/strict";
 import test, { after, before } from "node:test";
 import {
