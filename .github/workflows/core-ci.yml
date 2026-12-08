@@ -1,0 +1,69 @@
+name: Core CI
+
+on:
+  pull_request:
+    branches:
+      - development
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+    paths:
+      - ".github/workflows/core-ci.yml"
+      - "app/**"
+      - "build/**"
+      - "config/**"
+      - "db/**"
+      - "docs/phase0/dependency-security.md"
+      - "drizzle/**"
+      - "lib/**"
+      - "matches-sidecar/**"
+      - "package.json"
+      - "package-lock.json"
+      - "public/**"
+      - "scripts/**"
+      - "sidecar/**"
+      - "tests/**"
+      - "types/**"
+      - "worker/**"
+      - "next.config.ts"
+      - "tsconfig.json"
+      - "vite.config.ts"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-ci-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Build, tests, and typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Run portable builds and existing tests
+        run: node scripts/check-local.mjs
+
+      - name: Typecheck
+        run: npx tsc --noEmit --incremental false
+
+      - name: Test preview SEO behavior
+        run: node --test tests/seo.test.mjs
+        env:
+          SEO_TEST_MODE: preview
+          VERCEL: "1"
