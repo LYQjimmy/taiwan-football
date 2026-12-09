@@ -43,8 +43,9 @@ Their cases moved to `behavior/` and now run in CI:
   boundary all stay separate, and an unresolved team identity never forces a
   fixture merge. Round compatibility uses a controlled stage map, so Final,
   Semi-final and Quarter-final never conflate. League and group rounds need a
-  round number (and a group letter), while Final and Round of 16 may merge
-  without one.
+  round number (and a group letter), generic play-off, qualification,
+  preliminary and knockout stages also need a number, while Final, Semi-final
+  and Round of 16 may merge without one.
 * `behavior/fixture-identity-postponement.test.mjs` — fixture identity and
   kickoff authority are separate (D-04): a match postponed beyond 36h still
   merges when season/round evidence agrees, the primary provider keeps kickoff

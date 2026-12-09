@@ -171,6 +171,13 @@ test("round compatibility uses a controlled stage map, not substring matching", 
   assert.equal(compatible("Round of 16", "Round of 16"), true);
   assert.equal(compatible("Final - 1", "Final"), false);
 
+  // Generic stages are not complete without a number, so two providers
+  // agreeing on the generic name is still ambiguous.
+  assert.equal(compatible("Play-off", "Play-off"), false);
+  assert.equal(compatible("Qualification", "Qualification"), false);
+  assert.equal(compatible("Preliminary round", "Preliminary round"), false);
+  assert.equal(compatible("Knockout stage", "Knockout stage"), false);
+
   // Unrecognised stages are not compared by text similarity at all.
   assert.equal(reconcile.roundIdentity("Championship Round 3"), null);
   assert.equal(reconcile.roundIdentity("Championship Final"), null);

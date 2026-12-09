@@ -480,3 +480,42 @@ test("knockout stages that are complete without a number still merge", async () 
     });
   }
 });
+
+test("generic stages without a number never merge, even when both sides agree", async () => {
+  for (const round of ["Play-off", "Qualification", "Preliminary round", "Knockout stage"]) {
+    await withDatabase(async ({ sqlite }) => {
+      await harness.modules.ingest.ingestMatchSync(syncPayload({
+        results: [
+          syncResult({
+            competitionId: "cmp_champions_league",
+            provider: "api_football",
+            fixtures: [fixture({
+              provider: "api_football",
+              id: "841",
+              competitionId: "cmp_champions_league",
+              kickoffAt: "2026-07-01T18:00:00.000Z",
+              round,
+            })],
+          }),
+          syncResult({
+            competitionId: "cmp_champions_league",
+            provider: "football_data",
+            fixtures: [fixture({
+              provider: "football_data",
+              id: "842",
+              competitionId: "cmp_champions_league",
+              kickoffAt: "2026-07-01T18:05:00.000Z",
+              round,
+            })],
+          }),
+        ],
+      }));
+
+      assert.equal(
+        countRows(sqlite, "fixtures"),
+        2,
+        `${round} without a number does not say which stage the match is`,
+      );
+    });
+  }
+});

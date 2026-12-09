@@ -225,7 +225,8 @@ D-03（M-22）與 D-04（M-21/M-22）已修復，測試移至
 佐證時才放寬。輪次相容改用受控階段映射（Final、Semi-final、Quarter-final、
 Round of 16/32 各自獨立；聯賽與小組輪次必須有輪次號，小組輪次另需明確
 小組代號；`Matchday`、無號碼的 `Group A`、通用 `Group Stage` 均不合併；
-Final、Round of 16 等可合法無編號）。同一批資料先做雙向候選檢查，只有
+Final、Round of 16 等可合法無編號；通用 play-off／qualification／
+preliminary／knockout 缺號碼亦不合併）。同一批資料先做雙向候選檢查，只有
 一對一配對可合併，一對多／多對一／多對多一律保留新列，結果不隨輸入順序
 改變；若既有列在同批被精確 provider ID 更新輪次或時間，跨供應商候選必須
 同時符合更新後的證據，不得只依舊 snapshot 綁定。開賽時間權威仍屬

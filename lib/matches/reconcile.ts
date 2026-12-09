@@ -131,7 +131,9 @@ export function roundIdentity(round: string | null): RoundIdentity | null {
 /**
  * Kinds that are legitimate without a round number. "Final", "Round of 16"
  * and similar stages name the whole round, so two providers agreeing on the
- * kind is enough evidence.
+ * kind is enough evidence. Generic stages ("play-off", "qualification",
+ * "preliminary", "knockout") are not complete without a number and are
+ * deliberately excluded.
  */
 const ROUND_KINDS_WITHOUT_NUMBER = new Set([
   "final",
@@ -142,10 +144,6 @@ const ROUND_KINDS_WITHOUT_NUMBER = new Set([
   "round_of_64",
   "round_of_128",
   "third_place",
-  "playoff",
-  "qualification",
-  "preliminary",
-  "knockout",
 ]);
 
 /**
@@ -155,8 +153,10 @@ const ROUND_KINDS_WITHOUT_NUMBER = new Set([
  *   * league rounds ("Matchday") need a round number on both sides;
  *   * group rounds need an explicit, equal group letter and a round number;
  *   * a generic "Group Stage" without a group letter never merges;
- *   * knockout stages (Final, Round of 16, ...) may omit a number, but if one
- *     side numbers it the other must match.
+ *   * complete knockout stages (Final, Semi-final, Round of 16, ...) may omit
+ *     a number, but if one side numbers it the other must match;
+ *   * generic stages (play-off, qualification, preliminary, knockout) are not
+ *     complete without a number and require one on both sides.
  *
  * Anything missing is treated as insufficient evidence and keeps the
  * fixtures apart.
@@ -173,7 +173,7 @@ export function roundsAreCompatible(left: RoundIdentity, right: RoundIdentity) {
     if (left.number === null || right.number === null) return false;
     return left.number === right.number;
   }
-  // League rounds and any other numbered kind require both numbers.
+  // League rounds and generic stages require a number on both sides.
   if (left.number === null || right.number === null) return false;
   return left.number === right.number;
 }
