@@ -1,7 +1,8 @@
 # Matches offline behaviour tests
 
 Phase 1A-1 test foundation for the matches pipeline, extended in Phase 1A-2
-when D-02 and D-05 were fixed. Everything here runs offline: Vite's SSR module
+when D-02 and D-05 were fixed, and in Phase 1A-2b when D-03 and D-04 were
+fixed. Everything here runs offline: Vite's SSR module
 runner loads the real TypeScript modules, `node:sqlite` backs a minimal D1 shim
 through the same `__SITES_D1_TEST_DATABASE__` hook that `db/index.ts` already
 exposes, and `fetch` is replaced with an in-process router. No provider, Sites,
@@ -21,8 +22,8 @@ Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audi
 
 ## Fixed defects
 
-D-02 (M-15/M-21) and D-05 (M-16) were fixed in Phase 1A-2. Their cases moved to
-`behavior/` and now run in CI:
+D-02 (M-15/M-21), D-03 (M-22), D-04 (M-21/M-22) and D-05 (M-16) are fixed.
+Their cases moved to `behavior/` and now run in CI:
 
 * `behavior/team-identity-shortname.test.mjs` — full name beats short name,
   Unicode/umlauts/affixes normalise, provider IDs and Chinese translations are
@@ -37,8 +38,23 @@ D-02 (M-15/M-21) and D-05 (M-16) were fixed in Phase 1A-2. Their cases moved to
   several same-name teams is stored separately instead of being bound
   arbitrarily (R-01); scoped duplicates never inherit another team's verified
   Chinese name (R-02); known single-candidate mappings and replays still hold.
+* `behavior/fixture-identity-rounds.test.mjs` — kickoff proximity is only a
+  candidate window (D-03): different rounds, different stages and a season
+  boundary all stay separate, and an unresolved team identity never forces a
+  fixture merge.
+* `behavior/fixture-identity-postponement.test.mjs` — fixture identity and
+  kickoff authority are separate (D-04): a match postponed beyond 36h still
+  merges when season/round evidence agrees, the primary provider keeps kickoff
+  authority, provider arrival order does not matter, an older run cannot revert
+  a confirmed reschedule, and several candidates are ambiguous.
 
-Eight defects (D-01, D-03, D-04, D-06…D-10) remain open and expected red.
+Six defects (D-01, D-06…D-10) remain open and expected red.
+
+The remaining fixture-identity limits (no explicit season column, no
+provider-supplied update time, no unresolved queue) and the proposed schema are
+documented in
+[`docs/phase0/matches-fixture-identity-proposal.md`](../../docs/phase0/matches-fixture-identity-proposal.md).
+No migration is implemented here.
 
 The remaining cross-provider ambiguity (same display name, no shared provider
 ID, no country evidence) is documented together with the proposed
@@ -58,8 +74,8 @@ npm run test:matches:defects    # red expectations, reports REPRODUCED per case
 A single case can always be run on its own:
 
 ```sh
-node --test tests/matches/defects/d03-dedup-36h-distinct-rounds.test.mjs
-node scripts/check-matches-defects.mjs D-03   # or --list
+node --test tests/matches/defects/d01-leagues-errors-auth.test.mjs
+node scripts/check-matches-defects.mjs D-01   # or --list
 ```
 
 ## How a defect counts as reproduced
@@ -100,6 +116,12 @@ The classifier has its own positive/negative unit tests in
   `Munchen` agree, but Japanese voiced sound marks (が ≠ か), Greek
   tonos/diaeresis and Arabic harakat are preserved because they change the
   name.
+* **Fixture identity has no explicit season or provider update time.** Season
+  is derived from the kickoff (1 July boundary for clubs), and
+  `provider_updated_at` records the ingest run, not a provider-supplied
+  timestamp. A round/season conflict or an ambiguous candidate set keeps the
+  rows separate but is not queued for review; see
+  [`docs/phase0/matches-fixture-identity-proposal.md`](../../docs/phase0/matches-fixture-identity-proposal.md).
 * **D-09 is ingest-only (R-03).** The World Cup qualifying case exercises the
   ingest status derivation, not the sidecar → ingest → public API path. M-30
   still needs an end-to-end case.

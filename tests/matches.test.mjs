@@ -97,6 +97,8 @@ test("same cross-provider fixture is deduplicated while separate fixtures remain
     home_team_id: "team_real_madrid",
     away_team_id: "team_barcelona",
     kickoff_at: "2026-08-23T19:30:00.000Z",
+    status: "scheduled",
+    round: "Matchday 2",
     api_football_fixture_id: "123",
     football_data_match_id: null,
   };
@@ -106,6 +108,8 @@ test("same cross-provider fixture is deduplicated while separate fixtures remain
     homeTeamId: "team_real_madrid",
     awayTeamId: "team_barcelona",
     kickoffAt: "2026-08-23T19:30:00.000Z",
+    status: "scheduled",
+    round: "Regular Season - 2",
   }), true);
   assert.equal(reconcile.isFixtureDeduplicationCandidate(existing, {
     provider: "football_data",
@@ -113,6 +117,18 @@ test("same cross-provider fixture is deduplicated while separate fixtures remain
     homeTeamId: "team_real_madrid",
     awayTeamId: "team_barcelona",
     kickoffAt: "2026-08-30T19:30:00.000Z",
+    status: "scheduled",
+    round: "Regular Season - 2",
+  }), false);
+  // Proximity alone is not enough: a different round stays a different match.
+  assert.equal(reconcile.isFixtureDeduplicationCandidate(existing, {
+    provider: "football_data",
+    competitionId: "cmp_laliga",
+    homeTeamId: "team_real_madrid",
+    awayTeamId: "team_barcelona",
+    kickoffAt: "2026-08-24T19:30:00.000Z",
+    status: "scheduled",
+    round: "Regular Season - 3",
   }), false);
 });
 

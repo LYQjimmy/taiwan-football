@@ -35,6 +35,7 @@ type FixtureRow = {
   status: FixtureStatus;
   round: string | null;
   primary_provider: FixtureProvider;
+  provider_updated_at: string | null;
 };
 
 function providerKey(provider: FixtureProvider, providerId: string) {
@@ -115,7 +116,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
   const fixtureRows = (await database.prepare(`
     SELECT fixture_id, api_football_fixture_id, football_data_match_id,
       competition_id, home_team_id, away_team_id, kickoff_at, status, round,
-      primary_provider
+      primary_provider, provider_updated_at
     FROM fixtures
     WHERE kickoff_at >= ? OR (status IN ('postponed','cancelled','suspended') AND kickoff_at >= ?)
   `).bind(
@@ -291,18 +292,19 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
 
     if (!fixture) {
       const pair = fixturePairKey(incoming.competitionId, homeTeam.team_id, awayTeam.team_id);
-      fixture = (fixturesByPair.get(pair) ?? [])
+      const candidates = (fixturesByPair.get(pair) ?? [])
         .filter((candidate) => isFixtureDeduplicationCandidate(candidate, {
           provider: incoming.provider,
           competitionId: incoming.competitionId,
           homeTeamId: homeTeam.team_id,
           awayTeamId: awayTeam.team_id,
           kickoffAt: incoming.kickoffAt,
-        }))
-        .sort((left, right) =>
-          Math.abs(Date.parse(left.kickoff_at) - Date.parse(incoming.kickoffAt)) -
-          Math.abs(Date.parse(right.kickoff_at) - Date.parse(incoming.kickoffAt)),
-        )[0];
+          status: incoming.status,
+          round: incoming.round,
+        }));
+      // Exactly one candidate is safe. Several candidates are ambiguous, so
+      // keep a new row instead of choosing one by kickoff proximity.
+      fixture = candidates.length === 1 ? candidates[0] : undefined;
     }
 
     if (!fixture) {
@@ -319,6 +321,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
         status: incoming.status,
         round: incoming.round,
         primary_provider: incoming.provider,
+        provider_updated_at: now,
       };
       statements.push(
         database.prepare(`
@@ -359,16 +362,27 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       const nextFootballDataId = incoming.provider === "football_data"
         ? fixture.football_data_match_id ?? incoming.providerFixtureId
         : fixture.football_data_match_id;
-      const applySchedule =
+      // A run that is older than the last schedule update must not revert a
+      // confirmed reschedule. This is the best ordering available without a
+      // provider-supplied update timestamp; see the fixture identity proposal.
+      const staleUpdate = fixture.provider_updated_at !== null &&
+        Date.parse(now) < Date.parse(fixture.provider_updated_at);
+      const applySchedule = !staleUpdate && (
         incoming.provider === "api_football" ||
         fixture.primary_provider === "football_data" ||
-        !apiSuccess.has(incoming.competitionId);
+        !apiSuccess.has(incoming.competitionId)
+      );
       const nextKickoff = applySchedule ? incoming.kickoffAt : fixture.kickoff_at;
       const nextStatus = applySchedule ? incoming.status : fixture.status;
       const nextRound = applySchedule ? incoming.round : fixture.round;
       const nextPrimaryProvider = incoming.provider === "api_football"
         ? "api_football"
         : fixture.primary_provider;
+      // Only an applied schedule update advances the authority timestamp, so a
+      // non-primary or stale message cannot make future updates look old.
+      const nextProviderUpdatedAt = applySchedule
+        ? now
+        : fixture.provider_updated_at;
       statements.push(
         database.prepare(`
           UPDATE fixtures
@@ -383,7 +397,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
           nextStatus,
           nextRound,
           nextPrimaryProvider,
-          now,
+          nextProviderUpdatedAt,
           now,
           now,
           fixture.fixture_id,
@@ -395,6 +409,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       fixture.status = nextStatus;
       fixture.round = nextRound;
       fixture.primary_provider = nextPrimaryProvider;
+      fixture.provider_updated_at = nextProviderUpdatedAt;
     }
 
     fixturesByProvider.set(externalKey, fixture);

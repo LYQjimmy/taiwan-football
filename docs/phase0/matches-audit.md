@@ -214,6 +214,19 @@ Cron (4×/day, 17 分)
 | 同名球隊（不同國家／不同賽事） | 不合併 | canonical key 需含國家或賽事範圍，不得只靠隊名 |
 | 非拉丁隊名 | 不得產生空 key | 轉寫或 provider ID fallback；空 key 視為錯誤 |
 
+#### 4.6.2 修復狀態（Phase 1A-2b）
+
+D-03（M-22）與 D-04（M-21/M-22）已修復，測試移至
+`tests/matches/behavior/fixture-identity-rounds.test.mjs` 與
+`tests/matches/behavior/fixture-identity-postponement.test.mjs`。
+`reconcile.ts` 現在要求賽事、已確認隊伍身分、推導賽季與相容輪次；
+±36h 只是候選搜尋視窗，延期只在 14 天內且有 `postponed`／`suspended`
+佐證時才放寬；多個候選一律保留新列。開賽時間權威仍屬 primary provider，
+且 `provider_updated_at` 只由實際套用的排程更新推進，避免舊訊息覆寫已確認
+改期。Schema 仍缺明確賽季欄位、provider 提供的更新時間與待人工檢視佇列，
+提案見 [`matches-fixture-identity-proposal.md`](./matches-fixture-identity-proposal.md)，
+本次未執行 migration。
+
 必要測試案例（離線，全部不得連 provider）：
 
 | 編號 | 案例 | 期望 |
