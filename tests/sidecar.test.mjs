@@ -468,3 +468,86 @@ test("R-02 stale unsupported opposite label is not evidence against a completed 
   assert.equal(db.prepare("SELECT count(*) n FROM event_sources").get().n, 1);
   await visibility(db, true);
 });
+
+// R-02.b: exercise the publication gate through the authenticated ingestion path.
+async function acceptedBid(t, round = "second") {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 4, "pending", { status: "bid", bid: "accepted",
+    wording: `Club B's ${round} bid for Player A was accepted.` });
+  assert.equal(current(db).bid_status, "accepted");
+  await visibility(db, true);
+  return db;
+}
+
+for (const [label, wording] of [
+  ["unsupported", "Club B is interested in Player A."],
+  ["negated", "Club B's second bid for Player A was not rejected."],
+  ["different earlier round", "Club B's first bid for Player A was rejected."],
+]) {
+  test("R-02.b stale " + label + " rejection leaves the accepted article visible", async t => {
+    const db = await acceptedBid(t);
+    const before = current(db);
+    await report(db, 2, "pending", { status: "bid", bid: "rejected", decision: "needs_review", wording });
+    assert.deepEqual(current(db), before);
+    assert.equal(versions(db), 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM event_sources").get().n, 1);
+    assert.equal(conflicts(db), 0);
+    await visibility(db, true);
+  });
+}
+
+for (const day of [2, 5]) {
+  test("R-02.b evidenced same-round contradiction blocks even when late, day " + day, async t => {
+    const db = await acceptedBid(t);
+    await report(db, day, "pending", { status: "bid", bid: "rejected",
+      wording: "Club B's second bid for Player A was rejected.", feed: "433" });
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(current(db).bid_status, "accepted");
+    assert.equal(conflicts(db), 1);
+    assert.equal(versions(db), 1);
+    await visibility(db, false);
+  });
+}
+
+test("R-02.b unknown bid round requires review without a contradiction label", async t => {
+  const db = await acceptedBid(t);
+  await report(db, 2, "pending", { status: "bid", bid: "rejected",
+    wording: "Club B's bid for Player A was rejected." });
+  assert.equal(current(db).review_state, "needs_review");
+  assert.equal(current(db).bid_status, "accepted");
+  assert.equal(conflicts(db), 0);
+  await visibility(db, false);
+});
+
+test("R-02.b a documented subsequent round can advance without contradicting the first", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 2, "pending", { status: "bid", bid: "rejected",
+    wording: "Club B's first bid for Player A was rejected." });
+  await report(db, 4, "pending", { status: "bid", bid: "accepted",
+    wording: "Club B's second bid for Player A was accepted." });
+  assert.equal(current(db).bid_status, "accepted");
+  assert.equal(current(db).review_state, "auto_approved");
+  assert.equal(conflicts(db), 0);
+  assert.equal(versions(db), 2);
+  await visibility(db, true);
+});
+
+test("R-02.b mixed bid outcomes in one excerpt do not establish a same-round conflict", async t => {
+  const db = await acceptedBid(t);
+  await report(db, 2, "pending", { status: "bid", bid: "rejected",
+    wording: "Club B's second bid for Player A was accepted after a previous offer was rejected." });
+  assert.equal(current(db).review_state, "needs_review");
+  assert.equal(conflicts(db), 0);
+  await visibility(db, false);
+});
+
+test("R-02.b an unnumbered prior bid cannot be matched by timestamp alone", async t => {
+  const db = await acceptedBid(t, "reported");
+  await report(db, 5, "pending", { status: "bid", bid: "rejected",
+    wording: "Club B's second bid for Player A was rejected." });
+  assert.equal(current(db).review_state, "needs_review");
+  assert.equal(conflicts(db), 0);
+  await visibility(db, false);
+});

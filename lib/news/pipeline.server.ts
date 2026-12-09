@@ -1,6 +1,6 @@
 import "server-only";
 
-import { PUBLIC_EVENT, retainedProgress, assessPublication, type ExistingEvent } from "./publication";
+import { PUBLIC_EVENT, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
 import { getD1 } from "../../db";
 import { AIProviderError, GeminiProvider } from "../ai/gemini.server";
 import {
@@ -175,6 +175,22 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
     .bind(eventKey, window).first<ExistingEvent>();
   const now = new Date().toISOString();
   const eventId = existing?.event_id ?? crypto.randomUUID();
+  if (existing && differingFinalBids(existing.bid_status, event.bid_status)) {
+    // Compare against evidence actually cited by the current version, never an
+    // arbitrary past bid or the newly submitted assertion.
+    const prior = await database.prepare(`SELECT s.assertion_id, s.source, s.subject_text, s.predicate,
+      s.object_text, s.modality, s.evidence_excerpt, raw.caption_raw
+      FROM news_articles a
+      JOIN article_revisions r ON r.article_id = a.article_id AND r.revision_number = a.current_revision_number
+      JOIN article_evidence ae ON ae.article_revision_id = r.article_revision_id
+      JOIN event_sources es ON es.event_id = a.event_id AND es.assertion_id = ae.assertion_id
+      JOIN source_assertions s ON s.assertion_id = es.assertion_id AND s.assertion_status = 'active'
+      JOIN raw_post_revisions raw ON raw.revision_id = s.revision_id
+      JOIN raw_posts post ON post.raw_post_id = raw.raw_post_id AND post.current_revision_id = raw.revision_id
+      WHERE a.event_id = ? AND raw.caption_raw IS NOT NULL AND post.unavailable_at IS NULL AND raw.unavailable_at IS NULL`)
+      .bind(existing.event_id).all<AssertionForArticle & { caption_raw: string }>();
+    existing.bidEvidence = prior.results ?? [];
+  }
   const candidates = [...new Set(event.assertion_indexes)].flatMap(i => assertions[i] ? [assertions[i]] : []);
   const { action, selected, conflicts } = assessPublication(existing, event, row.source_published_at, candidates, row.caption_raw ?? "");
   // Even a link to a needs_review assertion closes PUBLIC_EVENT. Leave ignored

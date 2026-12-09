@@ -18,6 +18,7 @@ export type ExistingEvent = Pick<EventCandidateProposal,
   event_id: string;
   last_source_published_at: string;
   publishable: number;
+  bidEvidence?: (AssertionForArticle & { caption_raw: string })[];
 };
 
 const progress = ["rumour", "interest", "contact", "negotiations", "bid", "agreement", "here_we_go", "official"];
@@ -75,6 +76,53 @@ function scopedEvidence(event: EventCandidateProposal, evidence: AssertionForArt
   });
 }
 
+const finalBids = new Set(["accepted", "rejected", "withdrawn"]);
+
+export function differingFinalBids(current: ExistingEvent["bid_status"], incoming: EventCandidateProposal["bid_status"]) {
+  return current !== incoming && finalBids.has(current ?? "") && finalBids.has(incoming ?? "");
+}
+
+// A status label is not evidence. Require a contextualized statement about
+// these parties. A supported result can still have an unknown round.
+function bidReports(event: EventCandidateProposal, status: EventCandidateProposal["bid_status"],
+  scoped: ReturnType<typeof scopedEvidence>) {
+  const player = normalize(event.players[0] ?? "");
+  const club = normalize(event.to_club ?? "");
+  const ordinals: Record<string, number> = { opening: 1, initial: 1, first: 1, second: 2, third: 3, fourth: 4 };
+  return scoped.flatMap(({ local, context }) => {
+    const quote = local.evidence_excerpt;
+    if (!player || !club || !quote.includes(player) || !quote.includes(club) ||
+        !["reported", "official"].includes(local.modality) || uncertain.test(context)) return [];
+    const mentions = context.match(/\b(?:bid|offer)\b|報價/gu) ?? [];
+    const results = context.match(/\b(?:accepted|rejected|withdrawn)\b|接受|拒絕|撤回/gu) ?? [];
+    const terms: Record<string, string> = { accepted: "接受", rejected: "拒絕", withdrawn: "撤回" };
+    if (!mentions.length || !status || !results.some(word =>
+      (word === status || word === terms[status]) && quote.includes(word))) return [];
+    // Several bids or decisions in the same context cannot be paired by position.
+    const ordinal = mentions.length === 1 && results.length === 1
+      ? /\b(opening|initial|first|second|third|fourth|\d+(?:st|nd|rd|th))\s+(?:bid|offer)\b/u.exec(quote)?.[1] ?? ""
+      : "";
+    const round = ordinals[ordinal] ?? (Number.parseInt(ordinal, 10) || null);
+    return [{ id: local.assertion_id, round }];
+  });
+}
+
+function compareBids(previous: ExistingEvent, event: EventCandidateProposal,
+  scoped: ReturnType<typeof scopedEvidence>, conflicts: Set<string>) {
+  const incoming = bidReports(event, event.bid_status, scoped);
+  if (!incoming.length) return "unsupported";
+  const prior = (previous.bidEvidence ?? []).flatMap(item =>
+    bidReports(event, previous.bid_status, scopedEvidence(event, [item], item.caption_raw)));
+  const round = prior[0]?.round;
+  const next = incoming[0].round;
+  if (!round || !next || prior.some(item => item.round !== round) || incoming.some(item => item.round !== next)) {
+    return "unknown";
+  }
+  if (round !== next) return next > round ? "later" : "earlier";
+  for (const item of incoming) conflicts.add(item.id);
+  return "same";
+}
+
 const denial = /\b(?:denies|denied|denial|no agreement|no deal|talks? (?:are )?off|not agreed|not true)\b|否認|未達成協議/u;
 const pendingTalks = /\bno (?:deal|agreement) yet\b/u;
 
@@ -116,27 +164,29 @@ export function assessPublication(previous: ExistingEvent | null, event: EventCa
       conflicts.add(local.assertion_id);
     }
   }
+  const bidRound = previous && differingFinalBids(previous.bid_status, event.bid_status)
+    ? compareBids(previous, event, scoped, conflicts) : null;
   const action = conflicts.size ? "conflict" : scopedTransition(previous, event, publishedAt,
-    scoped.map(item => item.local), scoped.map(item => item.context).join(" "));
+    scoped.map(item => item.local), scoped.map(item => item.context).join(" "), bidRound);
   return { action, selected: evidence, conflicts };
 }
 
 function scopedTransition(previous: ExistingEvent | null, event: EventCandidateProposal,
-  publishedAt: string, evidence: AssertionForArticle[], caption: string) {
+  publishedAt: string, evidence: AssertionForArticle[], caption: string, bidRound: ReturnType<typeof compareBids> | null) {
   const old = previous?.transfer_outcome;
   const next = event.transfer_outcome;
   const oldFinal = old && old !== "pending";
   const nextFinal = next && next !== "pending";
   const bid = previous?.bid_status;
   const incoming = event.bid_status;
-  const finalBids = ["accepted", "rejected", "withdrawn"];
-
-  // Incompatible proposals alone warrant review, not a claim of contradictory evidence.
-  if (bid && incoming && bid !== incoming && finalBids.includes(bid) && finalBids.includes(incoming)) return "review";
   if (previous && !previous.publishable) return "review";
   if (!Number.isFinite(Date.parse(publishedAt))) return "review";
   if (previous && !Number.isFinite(Date.parse(previous.last_source_published_at))) return "review";
-  if (previous && Date.parse(publishedAt) < Date.parse(previous.last_source_published_at)) {
+  const order = previous ? Date.parse(publishedAt) - Date.parse(previous.last_source_published_at) : 0;
+  // Do not infer a round from arrival time. Only advance when both the
+  // explicit sequence and the source timestamps agree.
+  if (bidRound === "unknown" || (bidRound === "later" && order <= 0) || (bidRound === "earlier" && order >= 0)) return "review";
+  if (order < 0) {
     // A denial that names the same parties but cannot be classified safely
     // still requires review. An older "no deal yet" describes the earlier stage.
     if (event.players[0] && caption.includes(normalize(event.players[0])) &&
@@ -156,7 +206,7 @@ function scopedTransition(previous: ExistingEvent | null, event: EventCandidateP
       !supportsOutcome(event, evidence, caption)) return "review";
   if (!previous) return "publish";
   if (oldFinal && next !== old) return next === "pending" ? "review" : "ignore";
-  if (bid && bid !== "none" && incoming && incoming !== "none" && bid !== incoming &&
+  if (bidRound !== "later" && bid && bid !== "none" && incoming && incoming !== "none" && bid !== incoming &&
       !bids[bid]?.includes(incoming)) return "review";
   const scope = previous.agreement_scope;
   if (scope && scope !== "unknown" && event.agreement_scope && event.agreement_scope !== "unknown" &&
