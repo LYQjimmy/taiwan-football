@@ -158,6 +158,19 @@ test("round compatibility uses a controlled stage map, not substring matching", 
   assert.equal(compatible("Matchday 5", "Regular Season - 5"), true);
   assert.equal(compatible("Group Stage - 2", "Group A - 2"), false);
 
+  // Numberless league and group rounds are not a stage: they do not say which
+  // round it is, so two providers agreeing on "Matchday" is still ambiguous.
+  assert.equal(compatible("Matchday", "Matchday"), false);
+  assert.equal(compatible("Group A", "Group A"), false);
+  assert.equal(compatible("Group Stage - 2", "Group Stage - 2"), false);
+  assert.equal(compatible("Group Stage", "Group Stage"), false);
+
+  // Knockout stages are complete without a number and may merge.
+  assert.equal(compatible("Final", "Final"), true);
+  assert.equal(compatible("Semi-final", "Semi-final"), true);
+  assert.equal(compatible("Round of 16", "Round of 16"), true);
+  assert.equal(compatible("Final - 1", "Final"), false);
+
   // Unrecognised stages are not compared by text similarity at all.
   assert.equal(reconcile.roundIdentity("Championship Round 3"), null);
   assert.equal(reconcile.roundIdentity("Championship Final"), null);

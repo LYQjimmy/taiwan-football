@@ -42,8 +42,9 @@ Their cases moved to `behavior/` and now run in CI:
   candidate window (D-03): different rounds, different stages and a season
   boundary all stay separate, and an unresolved team identity never forces a
   fixture merge. Round compatibility uses a controlled stage map, so Final,
-  Semi-final and Quarter-final never conflate and a missing round number or
-  group letter never merges.
+  Semi-final and Quarter-final never conflate. League and group rounds need a
+  round number (and a group letter), while Final and Round of 16 may merge
+  without one.
 * `behavior/fixture-identity-postponement.test.mjs` — fixture identity and
   kickoff authority are separate (D-04): a match postponed beyond 36h still
   merges when season/round evidence agrees, the primary provider keeps kickoff
@@ -52,7 +53,10 @@ Their cases moved to `behavior/` and now run in CI:
 * `behavior/fixture-identity-batch-ambiguity.test.mjs` — a batch is checked in
   both directions before binding (R-02): one-to-many, many-to-one and
   many-to-many candidate sets stay separate regardless of input order, while
-  unambiguous one-to-one pairs still merge and replays stay idempotent.
+  unambiguous one-to-one pairs still merge and replays stay idempotent. A
+  stored row that is updated by an exact provider-ID hit in the same batch is
+  re-checked with its updated round and kickoff, so a stale snapshot alone
+  cannot bind a conflicting candidate.
 
 Six defects (D-01, D-06…D-10) remain open and expected red.
 

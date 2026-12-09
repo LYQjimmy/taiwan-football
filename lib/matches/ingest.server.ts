@@ -302,7 +302,20 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
   for (const result of successfulResults) {
     for (const incoming of result.fixtures) {
       const externalKey = providerKey(incoming.provider, incoming.providerFixtureId);
-      if (pendingByKey.has(externalKey)) continue;
+      const existing = pendingByKey.get(externalKey);
+      if (existing) {
+        // The same provider ID again in this batch: the last occurrence is
+        // what the row will carry, so use it as the candidate evidence.
+        existing.identity = {
+          competitionId: incoming.competitionId,
+          homeTeamId: existing.homeTeamId,
+          awayTeamId: existing.awayTeamId,
+          kickoffAt: incoming.kickoffAt,
+          status: incoming.status,
+          round: incoming.round,
+        };
+        continue;
+      }
       const homeTeam = resolveTeam(incoming.provider, incoming.homeTeam);
       const awayTeam = resolveTeam(incoming.provider, incoming.awayTeam);
       pendingByKey.set(externalKey, {
@@ -323,6 +336,15 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
   }
   const pendingFixtures = [...pendingByKey.values()];
 
+  // A stored row may also be updated by an exact provider-ID hit in this same
+  // batch. Its snapshot is then stale, so a cross-provider candidate must
+  // agree with the updated identity as well.
+  const updatedStoredIdentities = new Map<string, MatchIdentity>();
+  for (const pending of pendingFixtures) {
+    const stored = fixturesByProvider.get(pending.externalKey);
+    if (stored) updatedStoredIdentities.set(stored.fixture_id, pending.identity);
+  }
+
   // Candidates already in the database, grouped by the incoming fixture that
   // could bind to them.
   const storedCandidatesByKey = new Map<string, FixtureRow[]>();
@@ -335,16 +357,23 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
     );
     storedCandidatesByKey.set(
       pending.externalKey,
-      (fixturesByPair.get(pair) ?? []).filter((candidate) =>
-        isFixtureDeduplicationCandidate(candidate, {
+      (fixturesByPair.get(pair) ?? []).filter((candidate) => {
+        if (!isFixtureDeduplicationCandidate(candidate, {
           provider: pending.incoming.provider,
-          competitionId: pending.incoming.competitionId,
-          homeTeamId: pending.homeTeamId,
-          awayTeamId: pending.awayTeamId,
-          kickoffAt: pending.incoming.kickoffAt,
-          status: pending.incoming.status,
-          round: pending.incoming.round,
-        })),
+          competitionId: pending.identity.competitionId,
+          homeTeamId: pending.identity.homeTeamId,
+          awayTeamId: pending.identity.awayTeamId,
+          kickoffAt: pending.identity.kickoffAt,
+          status: pending.identity.status,
+          round: pending.identity.round,
+        })) {
+          return false;
+        }
+        // Evidence conflicts with a same-batch update mean the snapshot alone
+        // is not sufficient to bind.
+        const updated = updatedStoredIdentities.get(candidate.fixture_id);
+        return !updated || fixturesDescribeSameMatch(updated, pending.identity);
+      }),
     );
   }
 

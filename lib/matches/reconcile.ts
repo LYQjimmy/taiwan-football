@@ -129,19 +129,52 @@ export function roundIdentity(round: string | null): RoundIdentity | null {
 }
 
 /**
- * Compatibility is exact on the controlled kind. A different stage kind
- * (Final vs Semi-final vs Quarter-final) is never compatible, a group letter
- * must be explicit on both sides, and a round number must agree — a missing
- * number on either side is not enough evidence to merge.
+ * Kinds that are legitimate without a round number. "Final", "Round of 16"
+ * and similar stages name the whole round, so two providers agreeing on the
+ * kind is enough evidence.
+ */
+const ROUND_KINDS_WITHOUT_NUMBER = new Set([
+  "final",
+  "semi_final",
+  "quarter_final",
+  "round_of_16",
+  "round_of_32",
+  "round_of_64",
+  "round_of_128",
+  "third_place",
+  "playoff",
+  "qualification",
+  "preliminary",
+  "knockout",
+]);
+
+/**
+ * Compatibility is exact on the controlled kind, and each kind must carry the
+ * evidence it needs:
+ *
+ *   * league rounds ("Matchday") need a round number on both sides;
+ *   * group rounds need an explicit, equal group letter and a round number;
+ *   * a generic "Group Stage" without a group letter never merges;
+ *   * knockout stages (Final, Round of 16, ...) may omit a number, but if one
+ *     side numbers it the other must match.
+ *
+ * Anything missing is treated as insufficient evidence and keeps the
+ * fixtures apart.
  */
 export function roundsAreCompatible(left: RoundIdentity, right: RoundIdentity) {
   if (left.kind !== right.kind) return false;
-  if (left.kind === "group") {
+  if (left.kind === "group" || left.kind === "group_stage") {
     if (!left.group || !right.group || left.group !== right.group) return false;
+    if (left.number === null || right.number === null) return false;
+    return left.number === right.number;
   }
-  if (left.number === null || right.number === null) {
-    return left.number === null && right.number === null;
+  if (ROUND_KINDS_WITHOUT_NUMBER.has(left.kind)) {
+    if (left.number === null && right.number === null) return true;
+    if (left.number === null || right.number === null) return false;
+    return left.number === right.number;
   }
+  // League rounds and any other numbered kind require both numbers.
+  if (left.number === null || right.number === null) return false;
   return left.number === right.number;
 }
 

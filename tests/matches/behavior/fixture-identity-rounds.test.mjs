@@ -330,3 +330,153 @@ test("a generic group stage is not merged with a named group", async () => {
     );
   });
 });
+test("a numberless league round is not enough to merge", async () => {
+  await withDatabase(async ({ sqlite }) => {
+    await harness.modules.ingest.ingestMatchSync(syncPayload({
+      results: [
+        syncResult({
+          competitionId: "cmp_laliga",
+          provider: "api_football",
+          fixtures: [fixture({
+            provider: "api_football",
+            id: "801",
+            kickoffAt: "2026-09-20T18:00:00.000Z",
+            round: "Matchday",
+          })],
+        }),
+        syncResult({
+          competitionId: "cmp_laliga",
+          provider: "football_data",
+          fixtures: [fixture({
+            provider: "football_data",
+            id: "802",
+            kickoffAt: "2026-09-20T18:05:00.000Z",
+            round: "Matchday",
+          })],
+        }),
+      ],
+    }));
+
+    assert.equal(
+      countRows(sqlite, "fixtures"),
+      2,
+      "a league round without a number does not say which matchday it is",
+    );
+  });
+});
+
+test("a group round without a number is not enough to merge", async () => {
+  await withDatabase(async ({ sqlite }) => {
+    await harness.modules.ingest.ingestMatchSync(syncPayload({
+      results: [
+        syncResult({
+          competitionId: "cmp_champions_league",
+          provider: "api_football",
+          fixtures: [fixture({
+            provider: "api_football",
+            id: "811",
+            competitionId: "cmp_champions_league",
+            kickoffAt: "2026-09-20T18:00:00.000Z",
+            round: "Group A",
+          })],
+        }),
+        syncResult({
+          competitionId: "cmp_champions_league",
+          provider: "football_data",
+          fixtures: [fixture({
+            provider: "football_data",
+            id: "812",
+            competitionId: "cmp_champions_league",
+            kickoffAt: "2026-09-20T18:05:00.000Z",
+            round: "Group A",
+          })],
+        }),
+      ],
+    }));
+
+    assert.equal(
+      countRows(sqlite, "fixtures"),
+      2,
+      "group A without a matchday number could be any of the group rounds",
+    );
+  });
+});
+
+test("a generic group stage never merges, even when both sides agree", async () => {
+  await withDatabase(async ({ sqlite }) => {
+    await harness.modules.ingest.ingestMatchSync(syncPayload({
+      results: [
+        syncResult({
+          competitionId: "cmp_champions_league",
+          provider: "api_football",
+          fixtures: [fixture({
+            provider: "api_football",
+            id: "821",
+            competitionId: "cmp_champions_league",
+            kickoffAt: "2026-09-20T18:00:00.000Z",
+            round: "Group Stage - 2",
+          })],
+        }),
+        syncResult({
+          competitionId: "cmp_champions_league",
+          provider: "football_data",
+          fixtures: [fixture({
+            provider: "football_data",
+            id: "822",
+            competitionId: "cmp_champions_league",
+            kickoffAt: "2026-09-20T18:05:00.000Z",
+            round: "Group Stage - 2",
+          })],
+        }),
+      ],
+    }));
+
+    assert.equal(
+      countRows(sqlite, "fixtures"),
+      2,
+      "a generic group stage does not prove which group the match belongs to",
+    );
+  });
+});
+
+test("knockout stages that are complete without a number still merge", async () => {
+  for (const round of ["Final", "Round of 16"]) {
+    await withDatabase(async ({ sqlite }) => {
+      await harness.modules.ingest.ingestMatchSync(syncPayload({
+        results: [
+          syncResult({
+            competitionId: "cmp_champions_league",
+            provider: "api_football",
+            fixtures: [fixture({
+              provider: "api_football",
+              id: "831",
+              competitionId: "cmp_champions_league",
+              kickoffAt: "2026-05-30T18:00:00.000Z",
+              round,
+            })],
+          }),
+          syncResult({
+            competitionId: "cmp_champions_league",
+            provider: "football_data",
+            fixtures: [fixture({
+              provider: "football_data",
+              id: "832",
+              competitionId: "cmp_champions_league",
+              kickoffAt: "2026-05-30T18:05:00.000Z",
+              round,
+            })],
+          }),
+        ],
+      }));
+
+      assert.equal(
+        countRows(sqlite, "fixtures"),
+        1,
+        `${round} names the whole round and must merge`,
+      );
+      const row = sqlite.prepare("SELECT * FROM fixtures").get();
+      assert.equal(row.api_football_fixture_id, "831");
+      assert.equal(row.football_data_match_id, "832");
+    });
+  }
+});
