@@ -59,11 +59,30 @@ test("non-Latin team names keep distinct, non-empty canonical keys", async () =>
   assert.equal(canonicalTeamKey("韓國"), "韓國");
   assert.notEqual(canonicalTeamKey("日本"), canonicalTeamKey("韓國"));
 
-  // Other scripts and accents must also survive.
-  assert.equal(canonicalTeamKey("Παναθηναϊκός"), "παναθηναικος");
+  // Other scripts survive.
   assert.equal(canonicalTeamKey("Зенит"), "зенит");
+  assert.equal(canonicalTeamKey("한국"), "한국");
+
+  // Latin accents are still folded for matching (regression: D-02).
   assert.equal(canonicalTeamKey("München"), "munchen");
   assert.equal(canonicalTeamKey("Mönchengladbach"), "monchengladbach");
+
+  // Greek marks are semantic, so they are preserved rather than folded.
+  const nfc = (value) => value.normalize("NFC");
+  assert.equal(canonicalTeamKey("Παναθηναϊκός"), nfc("παναθηναϊκός"));
+  assert.notEqual(canonicalTeamKey("Παναθηναϊκός"), canonicalTeamKey("Παναθηναικος"));
+
+  // Japanese voiced-sound marks are part of the letter. Stripping them would
+  // merge が with か, ガ with カ, パ with ハ and ヴ with ウ.
+  assert.equal(canonicalTeamKey("が"), nfc("が"));
+  assert.equal(canonicalTeamKey("ガ"), nfc("ガ"));
+  assert.notEqual(canonicalTeamKey("が"), canonicalTeamKey("か"));
+  assert.notEqual(canonicalTeamKey("ガ"), canonicalTeamKey("カ"));
+  assert.notEqual(canonicalTeamKey("パ"), canonicalTeamKey("ハ"));
+  assert.notEqual(canonicalTeamKey("ヴ"), canonicalTeamKey("ウ"));
+
+  // Precomposed and decomposed input for the same kana agree.
+  assert.equal(canonicalTeamKey("が"), canonicalTeamKey("か\u3099"));
 
   // Never empty, even when the name has no letters or digits at all.
   for (const name of ["---", "!!!", "   "]) {

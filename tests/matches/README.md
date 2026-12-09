@@ -33,8 +33,19 @@ D-02 (M-15/M-21) and D-05 (M-16) were fixed in Phase 1A-2. Their cases moved to
 * `behavior/team-identity-edge-cases.test.mjs` — same name with different
   provider IDs, youth/reserve/women's sides, Latin vs CJK names, and provider
   IDs as the identity anchor.
+* `behavior/team-identity-ambiguity.test.mjs` — a cross-provider name with
+  several same-name teams is stored separately instead of being bound
+  arbitrarily (R-01); scoped duplicates never inherit another team's verified
+  Chinese name (R-02); known single-candidate mappings and replays still hold.
 
 Eight defects (D-01, D-03, D-04, D-06…D-10) remain open and expected red.
+
+The remaining cross-provider ambiguity (same display name, no shared provider
+ID, no country evidence) is documented together with the proposed
+`team_provider_identities` / `teams.country_code` schema and the existing
+duplicate repair plan in
+[`docs/phase0/matches-team-identity-proposal.md`](../../docs/phase0/matches-team-identity-proposal.md).
+No migration is implemented here.
 
 ## Running
 
@@ -78,11 +89,17 @@ The classifier has its own positive/negative unit tests in
 * **Cross-script identity is not transliterated.** A club reported as both
   "Japan" and "日本" is only one team when the provider ID (or a controlled
   alias) links the rows; name normalisation alone never merges scripts.
-* **Same name across providers is not scoped by country.** Two different clubs
-  with the same display name from different providers can still merge; the
-  audit's fix needs a country/competition scope on `teams`, i.e. a schema
-  change. The current fix only guarantees separation when the *same provider*
-  reports different IDs, or when the names differ after normalisation.
+* **Same name across providers is not scoped by country.** A cross-provider
+  name-only match merges only when exactly one same-name team is known. If
+  several same-name teams exist, the incoming team is stored separately rather
+  than guessing. The remaining merge/repair work needs a country scope and an
+  explicit provider identity map; see the proposal document above. A
+  provider-scoped duplicate also never inherits the base team's verified
+  Chinese translation.
+* **Latin accents are folded, other scripts' marks are not.** `München` and
+  `Munchen` agree, but Japanese voiced sound marks (が ≠ か), Greek
+  tonos/diaeresis and Arabic harakat are preserved because they change the
+  name.
 * **D-09 is ingest-only (R-03).** The World Cup qualifying case exercises the
   ingest status derivation, not the sidecar → ingest → public API path. M-30
   still needs an end-to-end case.

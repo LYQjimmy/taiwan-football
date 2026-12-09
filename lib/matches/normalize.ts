@@ -81,12 +81,19 @@ function nameHash(value: string) {
 export function canonicalTeamKey(name: string) {
   const normalized = name
     .normalize("NFKD")
-    // Strip combining marks so "München" and "Munchen" agree, while keeping
-    // letters from every script (CJK, Greek, Cyrillic, Arabic, ...).
-    .replace(/\p{M}+/gu, "")
+    // Fold accents only after a Latin base letter, so "München" and "Munchen"
+    // agree while marks that carry meaning in other scripts survive:
+    // Japanese か + ゙ = が, Greek tonos/diaeresis, Arabic harakat, ...
+    .replace(/(?<=\p{Script=Latin})\p{M}+/gu, "")
     .toLowerCase()
     .replace(/&/g, " and ")
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    // Keep combining marks in the key. Dropping them here would turn が back
+    // into か even though the mark was deliberately preserved above.
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")
+    .normalize("NFC")
+    // Drop marks that are not attached to a letter or digit (for example a
+    // stray accent in malformed input) so they cannot start a key.
+    .replace(/(?<![\p{L}\p{N}])\p{M}+/gu, "")
     .trim()
     .replace(/\s+/g, " ");
 
@@ -98,14 +105,23 @@ export function canonicalTeamKey(name: string) {
 }
 
 // Provider-scoped disambiguator for two different clubs that share a display
-// name. It is only used when the same provider reports a different ID for a
-// name that is already bound to another team.
+// name. It is used when the same provider reports a different ID for a name
+// that is already bound to another team, and when several same-name teams
+// exist across providers so a name-only match would be arbitrary.
 export function scopedTeamKey(
   baseKey: string,
   provider: FixtureProvider,
   providerId: string,
 ) {
   return `${baseKey}#${provider}:${providerId}`;
+}
+
+// Canonical key without the provider scope, used to find every team that
+// shares a display name. canonicalTeamKey strips "#", so a scoped key always
+// has exactly one scope separator.
+export function baseTeamKey(canonicalKey: string) {
+  const separator = canonicalKey.indexOf("#");
+  return separator === -1 ? canonicalKey : canonicalKey.slice(0, separator);
 }
 
 export function mapApiFootballStatus(status: string): FixtureStatus {
