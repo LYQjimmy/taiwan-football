@@ -21,26 +21,6 @@ export const CASES = [
     },
   },
   {
-    id: "D-03",
-    audit: "M-22",
-    title: "36h window merges two distinct matches with different rounds",
-    file: "tests/matches/defects/d03-dedup-36h-distinct-rounds.test.mjs",
-    expect: {
-      kind: "assertion",
-      pattern: /matches with different rounds must never be merged by kickoff proximity alone/,
-    },
-  },
-  {
-    id: "D-04",
-    audit: "M-21, M-22",
-    title: "cross-provider postponement becomes a duplicate fixture",
-    file: "tests/matches/defects/d04-postponement-cross-provider.test.mjs",
-    expect: {
-      kind: "assertion",
-      pattern: /must resolve to one fixture, not a duplicate/,
-    },
-  },
-  {
     id: "D-06",
     audit: "M-11",
     title: "missing provider keys still POST an all-failed payload and report ok",

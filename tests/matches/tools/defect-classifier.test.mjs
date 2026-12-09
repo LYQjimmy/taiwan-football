@@ -423,10 +423,10 @@ test("parses and extracts TAP fields", () => {
 });
 
 test("every declared case has a well-formed expectation", () => {
-  assert.equal(CASES.length, 8);
+  assert.equal(CASES.length, 6);
   assert.deepEqual(
     CASES.map((item) => item.id),
-    ["D-01", "D-03", "D-04", "D-06", "D-07", "D-08", "D-09", "D-10"],
+    ["D-01", "D-06", "D-07", "D-08", "D-09", "D-10"],
   );
   assert.equal(new Set(CASES.map((item) => item.id)).size, CASES.length);
   for (const item of CASES) {
@@ -440,7 +440,8 @@ test("every declared case has a well-formed expectation", () => {
       assert.equal(typeof item.expect.constraint, "string", item.id);
     }
   }
-  // D-02 and D-05 are fixed and now live in tests/matches/behavior/.
-  assert.equal(CASES.some((item) => item.id === "D-02"), false);
-  assert.equal(CASES.some((item) => item.id === "D-05"), false);
+  // Fixed defects now live in tests/matches/behavior/.
+  for (const id of ["D-02", "D-03", "D-04", "D-05"]) {
+    assert.equal(CASES.some((item) => item.id === id), false, id);
+  }
 });

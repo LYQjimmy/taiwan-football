@@ -146,7 +146,7 @@ test("football-data.org fixtures prefer parsed stage and fall back to matchday",
 
   const result = findResult(payload, "cmp_premier_league", "football_data");
   assert.equal(result.fixtures.length, 2);
-  assert.equal(result.fixtures[0].round, "GROUP_STAGE");
+  assert.equal(result.fixtures[0].round, "GROUP_STAGE - 2");
   assert.equal(result.fixtures[1].round, "Matchday 5");
   assert.equal(result.fixtures[1].status, "postponed");
 });

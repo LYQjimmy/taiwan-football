@@ -3,7 +3,11 @@ import "server-only";
 import { getD1 } from "../../db";
 import { COMPETITIONS } from "./catalog";
 import { baseTeamKey, canonicalTeamKey, scopedTeamKey } from "./normalize";
-import { isFixtureDeduplicationCandidate } from "./reconcile";
+import {
+  fixturesDescribeSameMatch,
+  isFixtureDeduplicationCandidate,
+} from "./reconcile";
+import type { MatchIdentity } from "./reconcile";
 import { controlledChineseTeamName } from "./team-names";
 import type {
   FixtureProvider,
@@ -35,6 +39,7 @@ type FixtureRow = {
   status: FixtureStatus;
   round: string | null;
   primary_provider: FixtureProvider;
+  provider_updated_at: string | null;
 };
 
 function providerKey(provider: FixtureProvider, providerId: string) {
@@ -115,7 +120,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
   const fixtureRows = (await database.prepare(`
     SELECT fixture_id, api_football_fixture_id, football_data_match_id,
       competition_id, home_team_id, away_team_id, kickoff_at, status, round,
-      primary_provider
+      primary_provider, provider_updated_at
     FROM fixtures
     WHERE kickoff_at >= ? OR (status IN ('postponed','cancelled','suspended') AND kickoff_at >= ?)
   `).bind(
@@ -283,26 +288,177 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       left.provider === right.provider ? 0 : left.provider === "api_football" ? -1 : 1,
     );
 
-  function ingestFixture(incoming: NormalizedFixture) {
-    const homeTeam = resolveTeam(incoming.provider, incoming.homeTeam);
-    const awayTeam = resolveTeam(incoming.provider, incoming.awayTeam);
-    const externalKey = providerKey(incoming.provider, incoming.providerFixtureId);
-    let fixture = fixturesByProvider.get(externalKey);
+  type PendingFixture = {
+    incoming: NormalizedFixture;
+    externalKey: string;
+    homeTeamId: string;
+    awayTeamId: string;
+    identity: MatchIdentity;
+  };
 
-    if (!fixture) {
-      const pair = fixturePairKey(incoming.competitionId, homeTeam.team_id, awayTeam.team_id);
-      fixture = (fixturesByPair.get(pair) ?? [])
-        .filter((candidate) => isFixtureDeduplicationCandidate(candidate, {
-          provider: incoming.provider,
+  // Resolve each incoming fixture once. Replays of the same provider ID inside
+  // one batch stay the same fixture instead of being counted twice.
+  const pendingByKey = new Map<string, PendingFixture>();
+  for (const result of successfulResults) {
+    for (const incoming of result.fixtures) {
+      const externalKey = providerKey(incoming.provider, incoming.providerFixtureId);
+      const existing = pendingByKey.get(externalKey);
+      if (existing) {
+        // The same provider ID again in this batch: the last occurrence is
+        // what the row will carry, so use it as the candidate evidence.
+        existing.identity = {
+          competitionId: incoming.competitionId,
+          homeTeamId: existing.homeTeamId,
+          awayTeamId: existing.awayTeamId,
+          kickoffAt: incoming.kickoffAt,
+          status: incoming.status,
+          round: incoming.round,
+        };
+        continue;
+      }
+      const homeTeam = resolveTeam(incoming.provider, incoming.homeTeam);
+      const awayTeam = resolveTeam(incoming.provider, incoming.awayTeam);
+      pendingByKey.set(externalKey, {
+        incoming,
+        externalKey,
+        homeTeamId: homeTeam.team_id,
+        awayTeamId: awayTeam.team_id,
+        identity: {
           competitionId: incoming.competitionId,
           homeTeamId: homeTeam.team_id,
           awayTeamId: awayTeam.team_id,
           kickoffAt: incoming.kickoffAt,
-        }))
-        .sort((left, right) =>
-          Math.abs(Date.parse(left.kickoff_at) - Date.parse(incoming.kickoffAt)) -
-          Math.abs(Date.parse(right.kickoff_at) - Date.parse(incoming.kickoffAt)),
-        )[0];
+          status: incoming.status,
+          round: incoming.round,
+        },
+      });
+    }
+  }
+  const pendingFixtures = [...pendingByKey.values()];
+
+  // A stored row may also be updated by an exact provider-ID hit in this same
+  // batch. Its snapshot is then stale, so a cross-provider candidate must
+  // agree with the updated identity as well.
+  const updatedStoredIdentities = new Map<string, MatchIdentity>();
+  for (const pending of pendingFixtures) {
+    const stored = fixturesByProvider.get(pending.externalKey);
+    if (stored) updatedStoredIdentities.set(stored.fixture_id, pending.identity);
+  }
+
+  // Candidates already in the database, grouped by the incoming fixture that
+  // could bind to them.
+  const storedCandidatesByKey = new Map<string, FixtureRow[]>();
+  for (const pending of pendingFixtures) {
+    if (fixturesByProvider.has(pending.externalKey)) continue;
+    const pair = fixturePairKey(
+      pending.incoming.competitionId,
+      pending.homeTeamId,
+      pending.awayTeamId,
+    );
+    storedCandidatesByKey.set(
+      pending.externalKey,
+      (fixturesByPair.get(pair) ?? []).filter((candidate) => {
+        if (!isFixtureDeduplicationCandidate(candidate, {
+          provider: pending.incoming.provider,
+          competitionId: pending.identity.competitionId,
+          homeTeamId: pending.identity.homeTeamId,
+          awayTeamId: pending.identity.awayTeamId,
+          kickoffAt: pending.identity.kickoffAt,
+          status: pending.identity.status,
+          round: pending.identity.round,
+        })) {
+          return false;
+        }
+        // Evidence conflicts with a same-batch update mean the snapshot alone
+        // is not sufficient to bind.
+        const updated = updatedStoredIdentities.get(candidate.fixture_id);
+        return !updated || fixturesDescribeSameMatch(updated, pending.identity);
+      }),
+    );
+  }
+
+  // Candidates inside this batch (two providers describing the same match in
+  // one run), grouped the same way.
+  const pendingGroups = new Map<string, PendingFixture[]>();
+  for (const pending of pendingFixtures) {
+    if (fixturesByProvider.has(pending.externalKey)) continue;
+    const groupKey = [
+      pending.incoming.competitionId,
+      pending.homeTeamId,
+      pending.awayTeamId,
+    ].join("|");
+    pendingGroups.set(groupKey, [...(pendingGroups.get(groupKey) ?? []), pending]);
+  }
+  const pendingPartnersByKey = new Map<string, PendingFixture[]>();
+  for (const group of pendingGroups.values()) {
+    for (const left of group) {
+      for (const right of group) {
+        if (left === right || left.incoming.provider === right.incoming.provider) continue;
+        if (!fixturesDescribeSameMatch(left.identity, right.identity)) continue;
+        pendingPartnersByKey.set(
+          left.externalKey,
+          [...(pendingPartnersByKey.get(left.externalKey) ?? []), right],
+        );
+      }
+    }
+  }
+
+  const partnerIdsByKey = new Map<string, string[]>();
+  for (const pending of pendingFixtures) {
+    const targets = [
+      ...(storedCandidatesByKey.get(pending.externalKey) ?? [])
+        .map((row) => `stored:${row.fixture_id}`),
+      ...(pendingPartnersByKey.get(pending.externalKey) ?? [])
+        .map((partner) => `pending:${partner.externalKey}`),
+    ];
+    partnerIdsByKey.set(pending.externalKey, targets);
+  }
+  // How many incoming fixtures claim each candidate. More than one means the
+  // candidate is ambiguous and must not be bound.
+  const partnerUsage = new Map<string, number>();
+  for (const targets of partnerIdsByKey.values()) {
+    for (const target of new Set(targets)) {
+      partnerUsage.set(target, (partnerUsage.get(target) ?? 0) + 1);
+    }
+  }
+
+  // Only a one-to-one pairing may merge. Both sides must name exactly one
+  // candidate, and no other incoming fixture may claim the same candidate, so
+  // the outcome cannot depend on processing order.
+  const mergeTargetByKey = new Map<string, string>();
+  for (const pending of pendingFixtures) {
+    if (fixturesByProvider.has(pending.externalKey)) continue;
+    const targets = partnerIdsByKey.get(pending.externalKey) ?? [];
+    if (targets.length !== 1) continue;
+    const target = targets[0];
+    if (partnerUsage.get(target) !== 1) continue;
+    if (target.startsWith("pending:")) {
+      const partnerKey = target.slice("pending:".length);
+      const partnerTargets = partnerIdsByKey.get(partnerKey) ?? [];
+      if (
+        partnerTargets.length !== 1 ||
+        partnerTargets[0] !== `pending:${pending.externalKey}`
+      ) {
+        continue;
+      }
+    }
+    mergeTargetByKey.set(pending.externalKey, target);
+  }
+
+  function ingestFixture(incoming: NormalizedFixture) {
+    const externalKey = providerKey(incoming.provider, incoming.providerFixtureId);
+    const pending = pendingByKey.get(externalKey);
+    const homeTeam = pending?.homeTeamId ?? resolveTeam(incoming.provider, incoming.homeTeam).team_id;
+    const awayTeam = pending?.awayTeamId ?? resolveTeam(incoming.provider, incoming.awayTeam).team_id;
+    let fixture = fixturesByProvider.get(externalKey);
+
+    if (!fixture) {
+      const target = mergeTargetByKey.get(externalKey);
+      if (target) {
+        fixture = target.startsWith("stored:")
+          ? fixturesById.get(target.slice("stored:".length))
+          : fixturesByProvider.get(target.slice("pending:".length));
+      }
     }
 
     if (!fixture) {
@@ -313,12 +469,13 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
         football_data_match_id:
           incoming.provider === "football_data" ? incoming.providerFixtureId : null,
         competition_id: incoming.competitionId,
-        home_team_id: homeTeam.team_id,
-        away_team_id: awayTeam.team_id,
+        home_team_id: homeTeam,
+        away_team_id: awayTeam,
         kickoff_at: incoming.kickoffAt,
         status: incoming.status,
         round: incoming.round,
         primary_provider: incoming.provider,
+        provider_updated_at: now,
       };
       statements.push(
         database.prepare(`
@@ -359,16 +516,27 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       const nextFootballDataId = incoming.provider === "football_data"
         ? fixture.football_data_match_id ?? incoming.providerFixtureId
         : fixture.football_data_match_id;
-      const applySchedule =
+      // A run that is older than the last schedule update must not revert a
+      // confirmed reschedule. This is the best ordering available without a
+      // provider-supplied update timestamp; see the fixture identity proposal.
+      const staleUpdate = fixture.provider_updated_at !== null &&
+        Date.parse(now) < Date.parse(fixture.provider_updated_at);
+      const applySchedule = !staleUpdate && (
         incoming.provider === "api_football" ||
         fixture.primary_provider === "football_data" ||
-        !apiSuccess.has(incoming.competitionId);
+        !apiSuccess.has(incoming.competitionId)
+      );
       const nextKickoff = applySchedule ? incoming.kickoffAt : fixture.kickoff_at;
       const nextStatus = applySchedule ? incoming.status : fixture.status;
       const nextRound = applySchedule ? incoming.round : fixture.round;
       const nextPrimaryProvider = incoming.provider === "api_football"
         ? "api_football"
         : fixture.primary_provider;
+      // Only an applied schedule update advances the authority timestamp, so a
+      // non-primary or stale message cannot make future updates look old.
+      const nextProviderUpdatedAt = applySchedule
+        ? now
+        : fixture.provider_updated_at;
       statements.push(
         database.prepare(`
           UPDATE fixtures
@@ -383,7 +551,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
           nextStatus,
           nextRound,
           nextPrimaryProvider,
-          now,
+          nextProviderUpdatedAt,
           now,
           now,
           fixture.fixture_id,
@@ -395,6 +563,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       fixture.status = nextStatus;
       fixture.round = nextRound;
       fixture.primary_provider = nextPrimaryProvider;
+      fixture.provider_updated_at = nextProviderUpdatedAt;
     }
 
     fixturesByProvider.set(externalKey, fixture);

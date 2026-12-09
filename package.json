@@ -15,7 +15,7 @@
     "test:news": "node --test tests/news-system.test.mjs",
     "test:sidecar": "node --test tests/sidecar.test.mjs",
     "test:matches": "node --test tests/matches.test.mjs",
-    "test:matches:behavior": "node --test tests/matches/behavior/provider-http-errors.test.mjs tests/matches/behavior/provider-parsing.test.mjs tests/matches/behavior/ingest-dedup.test.mjs tests/matches/behavior/ingest-route.test.mjs tests/matches/behavior/public-api.test.mjs tests/matches/behavior/pipeline.test.mjs tests/matches/behavior/team-identity-shortname.test.mjs tests/matches/behavior/team-identity-non-latin.test.mjs tests/matches/behavior/team-identity-edge-cases.test.mjs tests/matches/behavior/team-identity-ambiguity.test.mjs",
+    "test:matches:behavior": "node --test tests/matches/behavior/provider-http-errors.test.mjs tests/matches/behavior/provider-parsing.test.mjs tests/matches/behavior/ingest-dedup.test.mjs tests/matches/behavior/ingest-route.test.mjs tests/matches/behavior/public-api.test.mjs tests/matches/behavior/pipeline.test.mjs tests/matches/behavior/team-identity-shortname.test.mjs tests/matches/behavior/team-identity-non-latin.test.mjs tests/matches/behavior/team-identity-edge-cases.test.mjs tests/matches/behavior/team-identity-ambiguity.test.mjs tests/matches/behavior/fixture-identity-rounds.test.mjs tests/matches/behavior/fixture-identity-postponement.test.mjs tests/matches/behavior/fixture-identity-batch-ambiguity.test.mjs",
     "test:matches:tooling": "node --test tests/matches/tools/defect-classifier.test.mjs",
     "test:matches:defects": "node scripts/check-matches-defects.mjs",
     "build:matches-sidecar": "vite build --config matches-sidecar/vite.config.ts",

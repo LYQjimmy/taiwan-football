@@ -214,6 +214,29 @@ Cron (4×/day, 17 分)
 | 同名球隊（不同國家／不同賽事） | 不合併 | canonical key 需含國家或賽事範圍，不得只靠隊名 |
 | 非拉丁隊名 | 不得產生空 key | 轉寫或 provider ID fallback；空 key 視為錯誤 |
 
+#### 4.6.2 修復狀態（Phase 1A-2b）
+
+D-03（M-22）與 D-04（M-21/M-22）已修復，測試移至
+`tests/matches/behavior/fixture-identity-rounds.test.mjs`、
+`tests/matches/behavior/fixture-identity-postponement.test.mjs` 與
+`tests/matches/behavior/fixture-identity-batch-ambiguity.test.mjs`。
+`reconcile.ts` 現在要求賽事、已確認隊伍身分、推導賽季與相容輪次；
+±36h 只是候選搜尋視窗，延期只在 14 天內且有 `postponed`／`suspended`
+佐證時才放寬。輪次相容改用受控階段映射（Final、Semi-final、Quarter-final、
+Round of 16/32 各自獨立；聯賽與小組輪次必須有輪次號，小組輪次另需明確
+小組代號；`Matchday`、無號碼的 `Group A`、通用 `Group Stage` 均不合併；
+Final、Round of 16 等可合法無編號；通用 play-off／qualification／
+preliminary／knockout 缺號碼亦不合併）。同一批資料先做雙向候選檢查，只有
+一對一配對可合併，一對多／多對一／多對多一律保留新列，結果不隨輸入順序
+改變；若既有列在同批被精確 provider ID 更新輪次或時間，跨供應商候選必須
+同時符合更新後的證據，不得只依舊 snapshot 綁定。開賽時間權威仍屬
+primary provider，`provider_updated_at` 只由實際套用的排程更新推進，
+避免舊訊息覆寫已確認改期；`last_synced_at`／`updated_at` 仍可能被舊批次
+回退，留待 D-08。
+Schema 仍缺明確賽季欄位、provider 提供的更新時間與待人工檢視佇列，
+提案見 [`matches-fixture-identity-proposal.md`](./matches-fixture-identity-proposal.md)，
+本次未執行 migration。
+
 必要測試案例（離線，全部不得連 provider）：
 
 | 編號 | 案例 | 期望 |

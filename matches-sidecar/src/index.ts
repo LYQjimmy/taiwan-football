@@ -150,8 +150,14 @@ function parseFootballDataFixture(
   if (!fixtureId || !date || Number.isNaN(Date.parse(date)) || !status || !homeTeam || !awayTeam) {
     return null;
   }
-  const round = cleanString(value.stage, 100) ??
-    (typeof value.matchday === "number" ? `Matchday ${value.matchday}` : null);
+  // Keep both parts: stage alone ("REGULAR_SEASON") loses the matchday and
+  // makes round identity weaker when merging with API-Football's
+  // "Regular Season - 4".
+  const stage = cleanString(value.stage, 100);
+  const matchday = typeof value.matchday === "number" ? value.matchday : null;
+  const round = stage && matchday !== null
+    ? `${stage} - ${matchday}`
+    : stage ?? (matchday !== null ? `Matchday ${matchday}` : null);
   return {
     provider: "football_data",
     providerFixtureId: fixtureId,
