@@ -21,16 +21,6 @@ export const CASES = [
     },
   },
   {
-    id: "D-02",
-    audit: "M-15, M-21",
-    title: "football-data shortName diverges from API-Football name, forking teams and fixtures",
-    file: "tests/matches/defects/d02-shortname-identity.test.mjs",
-    expect: {
-      kind: "assertion",
-      pattern: /Bayern Munich and Borussia Dortmund must each be stored once/,
-    },
-  },
-  {
     id: "D-03",
     audit: "M-22",
     title: "36h window merges two distinct matches with different rounds",
@@ -48,16 +38,6 @@ export const CASES = [
     expect: {
       kind: "assertion",
       pattern: /must resolve to one fixture, not a duplicate/,
-    },
-  },
-  {
-    id: "D-05",
-    audit: "M-16",
-    title: "non-Latin team names collapse to one canonical key and abort the batch",
-    file: "tests/matches/defects/d05-non-latin-identity.test.mjs",
-    expect: {
-      kind: "sqlite",
-      constraint: "fixtures_distinct_teams_check",
     },
   },
   {

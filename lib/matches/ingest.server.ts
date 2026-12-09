@@ -2,7 +2,7 @@ import "server-only";
 
 import { getD1 } from "../../db";
 import { COMPETITIONS } from "./catalog";
-import { canonicalTeamKey } from "./normalize";
+import { baseTeamKey, canonicalTeamKey, scopedTeamKey } from "./normalize";
 import { isFixtureDeduplicationCandidate } from "./reconcile";
 import { controlledChineseTeamName } from "./team-names";
 import type {
@@ -98,6 +98,9 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
   const teamsById = new Map(teamRows.map((team) => [team.team_id, team]));
   const teamsByCanonicalKey = new Map(teamRows.map((team) => [team.canonical_key, team]));
   const teamsByProvider = new Map<string, TeamRow>();
+  // Every team that shares a display name, including provider-scoped ones.
+  // A name-only match is only safe when this list has exactly one entry.
+  const teamsByBaseKey = new Map<string, TeamRow[]>();
   for (const team of teamRows) {
     if (team.api_football_id) {
       teamsByProvider.set(providerKey("api_football", team.api_football_id), team);
@@ -105,6 +108,8 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
     if (team.football_data_id) {
       teamsByProvider.set(providerKey("football_data", team.football_data_id), team);
     }
+    const base = baseTeamKey(team.canonical_key);
+    teamsByBaseKey.set(base, [...(teamsByBaseKey.get(base) ?? []), team]);
   }
 
   const fixtureRows = (await database.prepare(`
@@ -141,11 +146,46 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
     fixturesByPair.set(pair, [...(fixturesByPair.get(pair) ?? []), fixture]);
   }
 
+  function providerIdConflict(team: TeamRow, provider: FixtureProvider, providerId: string) {
+    const existingId = provider === "api_football"
+      ? team.api_football_id
+      : team.football_data_id;
+    return existingId != null && existingId !== providerId;
+  }
+
   function resolveTeam(provider: FixtureProvider, incoming: NormalizedTeam) {
     const externalKey = providerKey(provider, incoming.providerId);
-    const key = canonicalTeamKey(incoming.name);
-    let team = teamsByProvider.get(externalKey) ?? teamsByCanonicalKey.get(key);
-    const nameZh = controlledChineseTeamName(key);
+    const baseKey = canonicalTeamKey(incoming.name);
+    let key = baseKey;
+    let team = teamsByProvider.get(externalKey);
+
+    if (!team) {
+      const candidates = teamsByBaseKey.get(baseKey) ?? [];
+      if (candidates.length === 1 &&
+        !providerIdConflict(candidates[0], provider, incoming.providerId)) {
+        // Exactly one known team with this name and no conflicting ID for this
+        // provider: the known cross-provider mapping (D-02).
+        team = candidates[0];
+      } else if (candidates.length > 0) {
+        // Either this provider already has a different ID for the name, or
+        // several same-name teams exist across providers. Without identity
+        // evidence, never bind by name alone: store a provider-scoped team.
+        key = scopedTeamKey(baseKey, provider, incoming.providerId);
+        team = teamsByCanonicalKey.get(key);
+      }
+      // With no candidate, the base key is unambiguous and stays as-is.
+    }
+
+    // A confirmed identity is either an exact provider-ID match or the single
+    // unambiguous base team. Only those may inherit the controlled Chinese
+    // name; a provider-scoped duplicate must not borrow another team's
+    // verified translation.
+    const translationKey = team?.canonical_key ?? key;
+    const inheritTranslation = team
+      ? !translationKey.includes("#")
+      : key === baseKey;
+    const nameZh = team?.name_zh ??
+      (inheritTranslation ? controlledChineseTeamName(translationKey) : null);
 
     if (!team) {
       team = {
@@ -179,6 +219,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       );
       teamsById.set(team.team_id, team);
       teamsByCanonicalKey.set(key, team);
+      teamsByBaseKey.set(baseKey, [...(teamsByBaseKey.get(baseKey) ?? []), team]);
     } else {
       const nextApiId = provider === "api_football"
         ? team.api_football_id ?? incoming.providerId

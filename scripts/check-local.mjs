@@ -13,7 +13,7 @@ const steps=[
   ['match-worker-build',['node_modules/vite/bin/vite.js','build','--config','matches-sidecar/vite.config.ts']],
   ['news-worker-test-bundle',['scripts/news-test-bundle.mjs']],
   ['existing-tests',['--test','tests/seo.test.mjs','tests/meta-instagram.test.mjs','tests/news-system.test.mjs','tests/sidecar.test.mjs','tests/sidecar-cycle.test.mjs','tests/matches.test.mjs']],
-  ['matches-behavior-tests',['--test','tests/matches/behavior/provider-http-errors.test.mjs','tests/matches/behavior/provider-parsing.test.mjs','tests/matches/behavior/ingest-dedup.test.mjs','tests/matches/behavior/ingest-route.test.mjs','tests/matches/behavior/public-api.test.mjs','tests/matches/behavior/pipeline.test.mjs']],
+  ['matches-behavior-tests',['--test','tests/matches/behavior/provider-http-errors.test.mjs','tests/matches/behavior/provider-parsing.test.mjs','tests/matches/behavior/ingest-dedup.test.mjs','tests/matches/behavior/ingest-route.test.mjs','tests/matches/behavior/public-api.test.mjs','tests/matches/behavior/pipeline.test.mjs','tests/matches/behavior/team-identity-shortname.test.mjs','tests/matches/behavior/team-identity-non-latin.test.mjs','tests/matches/behavior/team-identity-edge-cases.test.mjs','tests/matches/behavior/team-identity-ambiguity.test.mjs']],
   ['matches-test-tooling',['--test','tests/matches/tools/defect-classifier.test.mjs']],
 ];
 const results=[];

@@ -125,7 +125,10 @@ function parseApiFootballFixture(
 function parseFootballDataTeam(value: unknown): NormalizedTeam | null {
   if (!isRecord(value)) return null;
   const providerId = cleanProviderId(value.id);
-  const name = cleanString(value.shortName, 200) ?? cleanString(value.name, 200);
+  // Prefer the full name ("FC Bayern München"), which lines up with
+  // API-Football after normalisation. shortName ("Bayern") is only a fallback:
+  // using it first forks the team and every fixture it appears in.
+  const name = cleanString(value.name, 200) ?? cleanString(value.shortName, 200);
   if (!providerId || !name) return null;
   return {
     providerId,

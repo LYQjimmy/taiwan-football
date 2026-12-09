@@ -423,7 +423,11 @@ test("parses and extracts TAP fields", () => {
 });
 
 test("every declared case has a well-formed expectation", () => {
-  assert.equal(CASES.length, 10);
+  assert.equal(CASES.length, 8);
+  assert.deepEqual(
+    CASES.map((item) => item.id),
+    ["D-01", "D-03", "D-04", "D-06", "D-07", "D-08", "D-09", "D-10"],
+  );
   assert.equal(new Set(CASES.map((item) => item.id)).size, CASES.length);
   for (const item of CASES) {
     assert.match(item.id, /^D-\d{2}$/);
@@ -436,7 +440,7 @@ test("every declared case has a well-formed expectation", () => {
       assert.equal(typeof item.expect.constraint, "string", item.id);
     }
   }
-  const d05 = CASES.find((item) => item.id === "D-05");
-  assert.equal(d05.expect.kind, "sqlite");
-  assert.equal(d05.expect.constraint, "fixtures_distinct_teams_check");
+  // D-02 and D-05 are fixed and now live in tests/matches/behavior/.
+  assert.equal(CASES.some((item) => item.id === "D-02"), false);
+  assert.equal(CASES.some((item) => item.id === "D-05"), false);
 });

@@ -1,11 +1,11 @@
 # Matches offline behaviour tests
 
-Phase 1A-1 test foundation for the matches pipeline. Everything here runs
-offline: Vite's SSR module runner loads the real TypeScript modules,
-`node:sqlite` backs a minimal D1 shim through the same
-`__SITES_D1_TEST_DATABASE__` hook that `db/index.ts` already exposes, and
-`fetch` is replaced with an in-process router. No provider, Sites, Cloudflare or
-database request ever leaves the machine.
+Phase 1A-1 test foundation for the matches pipeline, extended in Phase 1A-2
+when D-02 and D-05 were fixed. Everything here runs offline: Vite's SSR module
+runner loads the real TypeScript modules, `node:sqlite` backs a minimal D1 shim
+through the same `__SITES_D1_TEST_DATABASE__` hook that `db/index.ts` already
+exposes, and `fetch` is replaced with an in-process router. No provider, Sites,
+Cloudflare or database request ever leaves the machine.
 
 Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audit.md).
 
@@ -16,8 +16,36 @@ Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audi
 | `support/harness.mjs` | Vite module loader, D1 shim, migrations, `fetch` mock, payload builders. |
 | `support/server-only-stub.mjs` | Alias for Next.js' `server-only` marker so worker modules load in plain Node. |
 | `behavior/*.test.mjs` | Green tests. These describe behaviour the product already has and run in CI. |
-| `defects/*.test.mjs` | Known defects. Each file asserts the **correct** behaviour, so it is expected to be **red** today. |
+| `defects/*.test.mjs` | Known defects that are still open. Each file asserts the **correct** behaviour, so it is expected to be **red**. |
 | `tools/*.test.mjs` | Tests for the reproduction tooling itself (green, runs in CI). |
+
+## Fixed defects
+
+D-02 (M-15/M-21) and D-05 (M-16) were fixed in Phase 1A-2. Their cases moved to
+`behavior/` and now run in CI:
+
+* `behavior/team-identity-shortname.test.mjs` — full name beats short name,
+  Unicode/umlauts/affixes normalise, provider IDs and Chinese translations are
+  preserved, replay is idempotent.
+* `behavior/team-identity-non-latin.test.mjs` — CJK, Greek, Cyrillic and
+  accent-only names produce distinct non-empty keys, and fixtures store two
+  teams.
+* `behavior/team-identity-edge-cases.test.mjs` — same name with different
+  provider IDs, youth/reserve/women's sides, Latin vs CJK names, and provider
+  IDs as the identity anchor.
+* `behavior/team-identity-ambiguity.test.mjs` — a cross-provider name with
+  several same-name teams is stored separately instead of being bound
+  arbitrarily (R-01); scoped duplicates never inherit another team's verified
+  Chinese name (R-02); known single-candidate mappings and replays still hold.
+
+Eight defects (D-01, D-03, D-04, D-06…D-10) remain open and expected red.
+
+The remaining cross-provider ambiguity (same display name, no shared provider
+ID, no country evidence) is documented together with the proposed
+`team_provider_identities` / `teams.country_code` schema and the existing
+duplicate repair plan in
+[`docs/phase0/matches-team-identity-proposal.md`](../../docs/phase0/matches-team-identity-proposal.md).
+No migration is implemented here.
 
 ## Running
 
@@ -58,6 +86,20 @@ The classifier has its own positive/negative unit tests in
 
 ## Known coverage gaps
 
+* **Cross-script identity is not transliterated.** A club reported as both
+  "Japan" and "日本" is only one team when the provider ID (or a controlled
+  alias) links the rows; name normalisation alone never merges scripts.
+* **Same name across providers is not scoped by country.** A cross-provider
+  name-only match merges only when exactly one same-name team is known. If
+  several same-name teams exist, the incoming team is stored separately rather
+  than guessing. The remaining merge/repair work needs a country scope and an
+  explicit provider identity map; see the proposal document above. A
+  provider-scoped duplicate also never inherits the base team's verified
+  Chinese translation.
+* **Latin accents are folded, other scripts' marks are not.** `München` and
+  `Munchen` agree, but Japanese voiced sound marks (が ≠ か), Greek
+  tonos/diaeresis and Arabic harakat are preserved because they change the
+  name.
 * **D-09 is ingest-only (R-03).** The World Cup qualifying case exercises the
   ingest status derivation, not the sidecar → ingest → public API path. M-30
   still needs an end-to-end case.
