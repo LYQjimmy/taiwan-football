@@ -132,6 +132,38 @@ test("same cross-provider fixture is deduplicated while separate fixtures remain
   }), false);
 });
 
+test("round compatibility uses a controlled stage map, not substring matching", () => {
+  const compatible = (left, right) =>
+    reconcile.roundsAreCompatible(
+      reconcile.roundIdentity(left),
+      reconcile.roundIdentity(right),
+    );
+
+  // "Final" is a substring of "Semi-final" and "Quarter-final", but the
+  // stages are genuinely different matches.
+  assert.equal(compatible("Final", "Semi-final"), false);
+  assert.equal(compatible("Semi-finals - 1", "Quarter-finals - 1"), false);
+  assert.equal(compatible("Quarter-final 1", "Quarter-final 2"), false);
+  assert.equal(compatible("Final", "Final"), true);
+
+  // Round numbers and knockout sizes must agree exactly.
+  assert.equal(compatible("Round of 16", "Round of 32"), false);
+  assert.equal(compatible("Round of 16", "Round of 16"), true);
+
+  // Missing round or group information is never enough evidence.
+  assert.equal(compatible("Matchday 5", "Matchday"), false);
+  assert.equal(compatible("Group A", "Group Stage"), false);
+  assert.equal(compatible("Group A - 2", "Group B - 2"), false);
+  assert.equal(compatible("Group A - 2", "Group A - 2"), true);
+  assert.equal(compatible("Matchday 5", "Regular Season - 5"), true);
+  assert.equal(compatible("Group Stage - 2", "Group A - 2"), false);
+
+  // Unrecognised stages are not compared by text similarity at all.
+  assert.equal(reconcile.roundIdentity("Championship Round 3"), null);
+  assert.equal(reconcile.roundIdentity("Championship Final"), null);
+  assert.equal(reconcile.roundIdentity(""), null);
+});
+
 test("ingest validation refuses paid-only secondary coverage and unknown competitions", () => {
   const base = {
     startedAt: "2026-08-17T00:00:00.000Z",

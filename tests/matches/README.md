@@ -41,12 +41,18 @@ Their cases moved to `behavior/` and now run in CI:
 * `behavior/fixture-identity-rounds.test.mjs` — kickoff proximity is only a
   candidate window (D-03): different rounds, different stages and a season
   boundary all stay separate, and an unresolved team identity never forces a
-  fixture merge.
+  fixture merge. Round compatibility uses a controlled stage map, so Final,
+  Semi-final and Quarter-final never conflate and a missing round number or
+  group letter never merges.
 * `behavior/fixture-identity-postponement.test.mjs` — fixture identity and
   kickoff authority are separate (D-04): a match postponed beyond 36h still
   merges when season/round evidence agrees, the primary provider keeps kickoff
   authority, provider arrival order does not matter, an older run cannot revert
   a confirmed reschedule, and several candidates are ambiguous.
+* `behavior/fixture-identity-batch-ambiguity.test.mjs` — a batch is checked in
+  both directions before binding (R-02): one-to-many, many-to-one and
+  many-to-many candidate sets stay separate regardless of input order, while
+  unambiguous one-to-one pairs still merge and replays stay idempotent.
 
 Six defects (D-01, D-06…D-10) remain open and expected red.
 
@@ -122,6 +128,11 @@ The classifier has its own positive/negative unit tests in
   timestamp. A round/season conflict or an ambiguous candidate set keeps the
   rows separate but is not queued for review; see
   [`docs/phase0/matches-fixture-identity-proposal.md`](../../docs/phase0/matches-fixture-identity-proposal.md).
+* **An older batch can move `last_synced_at` / `updated_at` backwards.** Both
+  are written from the run's `completedAt`, so replaying a stale payload after
+  a newer run lowers them even though the fixture row is not otherwise
+  damaged. This is a display/observability concern tracked with D-08
+  (per-competition last sync), not fixed here.
 * **D-09 is ingest-only (R-03).** The World Cup qualifying case exercises the
   ingest status derivation, not the sidecar → ingest → public API path. M-30
   still needs an end-to-end case.

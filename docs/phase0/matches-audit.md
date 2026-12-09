@@ -217,13 +217,18 @@ Cron (4×/day, 17 分)
 #### 4.6.2 修復狀態（Phase 1A-2b）
 
 D-03（M-22）與 D-04（M-21/M-22）已修復，測試移至
-`tests/matches/behavior/fixture-identity-rounds.test.mjs` 與
-`tests/matches/behavior/fixture-identity-postponement.test.mjs`。
+`tests/matches/behavior/fixture-identity-rounds.test.mjs`、
+`tests/matches/behavior/fixture-identity-postponement.test.mjs` 與
+`tests/matches/behavior/fixture-identity-batch-ambiguity.test.mjs`。
 `reconcile.ts` 現在要求賽事、已確認隊伍身分、推導賽季與相容輪次；
 ±36h 只是候選搜尋視窗，延期只在 14 天內且有 `postponed`／`suspended`
-佐證時才放寬；多個候選一律保留新列。開賽時間權威仍屬 primary provider，
-且 `provider_updated_at` 只由實際套用的排程更新推進，避免舊訊息覆寫已確認
-改期。Schema 仍缺明確賽季欄位、provider 提供的更新時間與待人工檢視佇列，
+佐證時才放寬。輪次相容改用受控階段映射（Final、Semi-final、Quarter-final、
+Round of 16/32 各自獨立；缺輪次號或小組代號不合併）。同一批資料先做
+雙向候選檢查，只有一對一配對可合併，一對多／多對一／多對多一律保留新列，
+結果不隨輸入順序改變。開賽時間權威仍屬 primary provider，
+`provider_updated_at` 只由實際套用的排程更新推進，避免舊訊息覆寫已確認
+改期；`last_synced_at`／`updated_at` 仍可能被舊批次回退，留待 D-08。
+Schema 仍缺明確賽季欄位、provider 提供的更新時間與待人工檢視佇列，
 提案見 [`matches-fixture-identity-proposal.md`](./matches-fixture-identity-proposal.md)，
 本次未執行 migration。
 

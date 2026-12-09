@@ -14,9 +14,9 @@ window**, never as proof:
 | provider fixture ID (`api_football_fixture_id`, `football_data_match_id`) | primary identity. A hit on the same provider ID always updates that row. |
 | competition + confirmed home/away `team_id` | required. An unresolved team (provider-scoped duplicate) never forces a merge. |
 | derived season (`fixtureSeasonKey`: 1 July for clubs, calendar year for national teams) | required. There is no `season` column, so this is inferred from the kickoff. |
-| normalised round (`roundIdentity`/`roundsAreCompatible`) | required and compatible. `Matchday 5`, `Regular Season - 5` and `REGULAR_SEASON - 5` compare equal; different stages or numbers do not. |
+| normalised round (`roundIdentity`/`roundsAreCompatible`) | required and compatible through a **controlled stage map**. `Matchday 5`, `Regular Season - 5` and `REGULAR_SEASON - 5` compare equal; Final, Semi-final, Quarter-final, Round of 16/32 and named groups are distinct. A missing round number, group letter or unrecognised stage never merges. |
 | kickoff distance | ≤36h is only the search window; ≤14 days is allowed **only** with `postponed`/`suspended` evidence on either side. |
-| candidate count | the merge is applied only when **exactly one** candidate remains. Several candidates are ambiguous and stay separate. |
+| candidate count | the merge is applied only to a **one-to-one** pairing: the incoming fixture names exactly one candidate and no other fixture in the batch claims that candidate. One-to-many, many-to-one and many-to-many sets stay separate, in any input order. |
 | `fixtures.provider_updated_at` | kickoff/status/round authority. Only an applied schedule update advances it, so an older run cannot revert a confirmed reschedule. |
 
 Kickoff authority is unchanged: API-Football wins when it reports the
@@ -27,6 +27,12 @@ fixture whose primary provider is football-data keeps it.
 The bound on this approach: `provider_updated_at` records the **run** time, not
 a provider-reported update time, and the season is inferred. Both are
 conservative but not exact.
+
+`last_synced_at` and `updated_at` are also written from the run's `completedAt`,
+so replaying a stale batch after a newer run moves them backwards. That is a
+sync-observability concern tracked with D-08; this phase deliberately does not
+add a timestamp guard for it, because the schema has no provider-supplied
+update time to compare against.
 
 ## Gaps the current schema cannot express
 
