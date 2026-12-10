@@ -31,16 +31,26 @@ Their cases moved to `behavior/` and now run in CI:
   `errors` payload is classified instead of being treated as success (D-01):
   authentication, quota, permission, competition-not-found and unknown errors
   are distinct. A legitimate `errors: []` / `response: []` stays successful
-  empty data, and one failed league does not mark the rest as failed.
+  empty data, and one failed league does not mark the rest as failed. `/leagues`
+  and `/fixtures` share one decision order (HTTP status, then body, then
+  application errors), so a non-empty `errors` value of any shape — a bare
+  number, `[null]`, `[{}]`, a non-string value — is a failure, and an explicit
+  `errors` object is still classified when the normal `response` array is
+  missing.
 * `behavior/sidecar-credentials.test.mjs` — a run without any usable provider
   key makes no provider or ingest request and reports `ok: false` (D-06).
-  One missing provider still keeps the other source and posts its fixtures.
+  One missing provider still keeps the other source and posts its fixtures. The
+  same preflight rejects a missing/blank `MATCHES_SIDECAR_TOKEN` or a
+  non-HTTPS/malformed `SITES_INTERNAL_BASE_URL` before the first provider
+  request, returning `missing_internal_secret` or `invalid_internal_url`.
 * `behavior/wcq-partial-end-to-end.test.mjs` — World Cup qualifying fans out
   into seven league requests; one success plus six failures is `partial`, not
   `succeeded` (D-09). The successful fixture survives into `fixtures`, the six
   failure reasons reach `fixture_sync_runs.error_summary`, and `/api/matches`
-  serves the stored fixture. All-succeeded (including legitimate empty data)
-  and all-failed runs are covered too.
+  serves the stored fixture while never exposing that internal summary.
+  All-succeeded (including legitimate empty data) and all-failed runs are
+  covered too. The case pins the clock and the season dates, so it no longer
+  depends on the year the suite runs in.
 * `behavior/team-identity-shortname.test.mjs` — full name beats short name,
   Unicode/umlauts/affixes normalise, provider IDs and Chinese translations are
   preserved, replay is idempotent.
@@ -154,6 +164,14 @@ The classifier has its own positive/negative unit tests in
   a newer run lowers them even though the fixture row is not otherwise
   damaged. This is a display/observability concern tracked with D-08
   (per-competition last sync), not fixed here.
+* **A partial-only batch may leave the public `last_synced_at` unchanged.**
+  A `partial` run still stores its successful fixtures and failure reasons, but
+  the public "last synced" value is derived from fully successful sync records;
+  a competition that never fully succeeds keeps its previous timestamp. This is
+  tracked with D-08 (per-competition last sync) and is not changed here.
+* **The internal error summary is never public.** `fixture_sync_runs.error_summary`
+  is read by operators only; `/api/matches` exposes fixtures and availability,
+  not the provider/competition error strings.
 * **D-09 is now covered end to end.** The World Cup qualifying case exercises
   the sidecar fan-out, ingest status derivation and `/api/matches`. The schema
   still has only `competitions_succeeded` and `competitions_failed`, so

@@ -283,9 +283,16 @@ D-01（M-27）、D-06（M-11）與 D-09（M-30）已修復，測試移至
   `provider_competition_not_found` 或 `provider_application_error`；
   空 `errors` 與空 `response` 仍屬合法空資料。`/leagues` 失敗時不再產生
   fixtures 請求，也不會把錯誤標成 `provider_competition_missing`。
+- 兩個端點共用同一個判定順序：先看 HTTP 狀態，再看 body 是否為物件，最後
+  才判應用層錯誤。任何**非空**的 `errors`（包含文件未描述的結構，例如裸數字、
+  `[null]`、`[{}]`、非字串值）都算失敗，不會因缺少正常 `response` 而變成
+  成功或 `provider_invalid_response`。
 - 兩個供應商 key 都缺失（含只有空白）時，sidecar 在發出任何請求前停止，
   回傳 `ok: false`／`missing_provider_credentials`；只缺一個 key 時仍使用
-  另一個來源並照常 ingest。
+  另一個來源並照常 ingest。同一段預檢也檢查 `MATCHES_SIDECAR_TOKEN` 與
+  `SITES_INTERNAL_BASE_URL`：缺少／空白 token 回傳 `missing_internal_secret`，
+  非 HTTPS 或無法解析的 URL 回傳 `invalid_internal_url`，兩者都在零供應商
+  請求下結束。
 - 賽事狀態以該賽事的所有 supported 結果計算：全部成功才是
   `succeeded`，部分成功是 `partial`，全部失敗才是 `failed`。世界盃資格賽
   七個 league 中一個成功、六個失敗現在是 `partial`；成功的場次仍寫入
@@ -293,6 +300,10 @@ D-01（M-27）、D-06（M-11）與 D-09（M-30）已修復，測試移至
   `/api/matches?competition=world-cup-qualifiers` 讀到成功場次。因為 schema
   沒有 partial 計數欄位，`competitions_failed` 記錄「未完全成功」
   （partial＋failed），回傳摘要另含 `competitionsPartial`。
+- 端到端測試已固定時鐘與賽季日期，不再依賴執行年份；`error_summary` 只在
+  `fixture_sync_runs` 內，公開 API 不輸出內部錯誤字串。
+- 僅 `partial` 的批次可能不更新公開 `last_synced_at`（成功場次照常寫入），
+  此顯示層問題留待 D-08（per-competition last sync）處理。
 - D-07（M-33）、D-08（M-19）、D-10（M-04）仍維持可重現。
 
 ### 4.9 D1 schema 與 migration

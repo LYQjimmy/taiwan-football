@@ -62,6 +62,52 @@ test("whitespace-only provider keys count as missing", async () => {
   assert.equal(result.reason, "missing_provider_credentials");
 });
 
+// R-02: the internal delivery target is validated before any provider call.
+// Spending 19 provider requests and only then failing to POST is not a run.
+test("a missing internal sidecar token makes no request", async () => {
+  const { result, calls } = await runSidecar(harness, {
+    now: NOW,
+    env: { MATCHES_SIDECAR_TOKEN: undefined },
+  });
+
+  assert.equal(calls.length, 0);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "missing_internal_secret");
+});
+
+test("a whitespace-only internal sidecar token makes no request", async () => {
+  const { result, calls } = await runSidecar(harness, {
+    now: NOW,
+    env: { MATCHES_SIDECAR_TOKEN: "   " },
+  });
+
+  assert.equal(calls.length, 0);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "missing_internal_secret");
+});
+
+test("a non-HTTPS ingest URL makes no request", async () => {
+  const { result, calls } = await runSidecar(harness, {
+    now: NOW,
+    env: { SITES_INTERNAL_BASE_URL: "http://sites.test" },
+  });
+
+  assert.equal(calls.length, 0);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "invalid_internal_url");
+});
+
+test("a malformed ingest URL makes no request", async () => {
+  const { result, calls } = await runSidecar(harness, {
+    now: NOW,
+    env: { SITES_INTERNAL_BASE_URL: "not a url" },
+  });
+
+  assert.equal(calls.length, 0);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "invalid_internal_url");
+});
+
 test("a missing API-Football key keeps the football-data source and still ingests", async () => {
   const { result, payload, calls } = await runSidecar(harness, {
     now: NOW,

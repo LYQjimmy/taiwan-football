@@ -175,3 +175,92 @@ test("one failed league leaves the other competitions successful", async () => {
   assert.equal(failures[0].errorClass, "provider_quota");
   assert.equal(successes.length, catalogueLeagueIds().length - 1);
 });
+
+// R-01: an `errors` value that is non-empty but not in the documented shape
+// must still fail the request. Treating it as success would silently hide an
+// outage behind an empty fixture list.
+const UNKNOWN_ERROR_SHAPES = [
+  ["a bare number", 42],
+  ["an array with a null entry", [null]],
+  ["an array with an empty object", [{}]],
+  ["an object with a non-string value", { unexpected: 123 }],
+];
+
+for (const [label, errors] of UNKNOWN_ERROR_SHAPES) {
+  test(`${label} in /leagues errors is an application error, not success`, async () => {
+    const { payload } = await runSidecar(harness, {
+      now: NOW,
+      overrides: {
+        leagues: () => ({ body: { errors } }),
+      },
+    });
+
+    const results = apiResults(payload);
+    assert.equal(results.length, harness.modules.catalog.COMPETITIONS.length);
+    for (const result of results) {
+      assert.equal(result.success, false);
+      assert.equal(result.errorClass, "provider_application_error");
+    }
+  });
+
+  test(`${label} in /fixtures errors is an application error, not success`, async () => {
+    const entries = catalogueLeagueEntries((leagueId) =>
+      leagueId === 39 ? CURRENT_SEASON : PAST_SEASON);
+    const { payload } = await runSidecar(harness, {
+      now: NOW,
+      overrides: {
+        leagues: () => ({ body: apiFootballLeagues(entries) }),
+        fixtures: () => ({ body: { errors } }),
+      },
+    });
+
+    const premierLeague = findResult(payload, "cmp_premier_league", "api_football");
+    assert.equal(premierLeague.success, false);
+    assert.equal(premierLeague.errorClass, "provider_application_error");
+  });
+}
+
+test("explicit provider errors are classified even when response is missing", async () => {
+  const leaguesRun = await runSidecar(harness, {
+    now: NOW,
+    overrides: {
+      leagues: () => ({ body: { errors: { token: "Invalid API key" } } }),
+    },
+  });
+  for (const result of apiResults(leaguesRun.payload)) {
+    assert.equal(result.success, false);
+    assert.equal(result.errorClass, "provider_auth");
+  }
+
+  const entries = catalogueLeagueEntries((leagueId) =>
+    leagueId === 39 ? CURRENT_SEASON : PAST_SEASON);
+  const fixturesRun = await runSidecar(harness, {
+    now: NOW,
+    overrides: {
+      leagues: () => ({ body: apiFootballLeagues(entries) }),
+      fixtures: () => ({ body: { errors: { access: "Not subscribed" } } }),
+    },
+  });
+  const premierLeague = findResult(
+    fixturesRun.payload,
+    "cmp_premier_league",
+    "api_football",
+  );
+  assert.equal(premierLeague.success, false);
+  assert.equal(premierLeague.errorClass, "provider_permission");
+});
+
+test("empty errors containers remain successful empty data", async () => {
+  const entries = catalogueLeagueEntries();
+  const { payload } = await runSidecar(harness, {
+    now: NOW,
+    overrides: {
+      leagues: () => ({ body: apiFootballLeagues(entries, { errors: {} }) }),
+    },
+  });
+
+  for (const result of apiResults(payload)) {
+    assert.equal(result.success, true);
+    assert.deepEqual(result.fixtures, []);
+  }
+});

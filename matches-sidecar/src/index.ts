@@ -62,8 +62,20 @@ function safeErrorClass(response: Response) {
  */
 type ProviderErrorDetails = { keys: string[]; message: string };
 
-function providerErrorDetails(errors: unknown): ProviderErrorDetails | null {
-  if (errors == null) return null;
+/**
+ * Any non-empty `errors` value is an application failure, even when its shape
+ * is not one of the documented ones. Only a missing value, an empty object, an
+ * empty array or blank text mean "no provider error".
+ */
+function hasProviderErrors(errors: unknown): boolean {
+  if (errors == null) return false;
+  if (typeof errors === "string") return errors.trim().length > 0;
+  if (Array.isArray(errors)) return errors.length > 0;
+  if (isRecord(errors)) return Object.keys(errors).length > 0;
+  return true;
+}
+
+function providerErrorDetails(errors: unknown): ProviderErrorDetails {
   const keys: string[] = [];
   const messages: string[] = [];
 
@@ -87,14 +99,12 @@ function providerErrorDetails(errors: unknown): ProviderErrorDetails | null {
     messages.push(errors);
   }
 
-  if (keys.length === 0 && messages.length === 0) return null;
   return { keys, message: messages.join(" ").trim().toLowerCase() };
 }
 
 function providerApplicationErrorClass(errors: unknown): string | null {
-  const details = providerErrorDetails(errors);
-  if (!details) return null;
-  const { keys, message } = details;
+  if (!hasProviderErrors(errors)) return null;
+  const { keys, message } = providerErrorDetails(errors);
 
   if (
     keys.includes("token") ||
@@ -140,6 +150,18 @@ function providerApplicationErrorClass(errors: unknown): string | null {
     return "provider_competition_not_found";
   }
   return "provider_application_error";
+}
+
+/**
+ * One order for both endpoints: explicit HTTP failures first, then a body that
+ * is not even an object, then provider application errors. A provider error is
+ * still detected when the normal `response` array is missing, so a bad key is
+ * never reported as an invalid response or as success.
+ */
+function providerFailureClass(response: Response, body: unknown): string | null {
+  if (!response.ok) return safeErrorClass(response);
+  if (!isRecord(body)) return "provider_invalid_response";
+  return providerApplicationErrorClass(body.errors);
 }
 
 async function fetchJson(
@@ -318,24 +340,16 @@ async function apiFootballResults(
   try {
     const catalogUrl = new URL("https://v3.football.api-sports.io/leagues");
     const catalog = await fetchJson(catalogUrl, headers);
-    if (!catalog.response.ok || !isRecord(catalog.body)) {
+    const catalogFailure = providerFailureClass(catalog.response, catalog.body);
+    if (catalogFailure) {
       return {
         requests: 1,
         results: COMPETITIONS.map((competition) =>
-          failure(competition.id, "api_football", safeErrorClass(catalog.response)),
+          failure(competition.id, "api_football", catalogFailure),
         ),
       };
     }
-    const catalogError = providerApplicationErrorClass(catalog.body.errors);
-    if (catalogError) {
-      return {
-        requests: 1,
-        results: COMPETITIONS.map((competition) =>
-          failure(competition.id, "api_football", catalogError),
-        ),
-      };
-    }
-    if (!Array.isArray(catalog.body.response)) {
+    if (!isRecord(catalog.body) || !Array.isArray(catalog.body.response)) {
       return {
         requests: 1,
         results: COMPETITIONS.map((competition) =>
@@ -404,20 +418,20 @@ async function apiFootballResults(
       url.searchParams.set("to", to);
       url.searchParams.set("timezone", "UTC");
       const result = await fetchJson(url, headers);
-      if (!result.response.ok || !isRecord(result.body) || !Array.isArray(result.body.response)) {
+      const responseFailure = providerFailureClass(result.response, result.body);
+      if (responseFailure) {
         results.push(failure(
           task.competitionId,
           "api_football",
-          safeErrorClass(result.response),
+          responseFailure,
         ));
         continue;
       }
-      const applicationError = providerApplicationErrorClass(result.body.errors);
-      if (applicationError) {
+      if (!isRecord(result.body) || !Array.isArray(result.body.response)) {
         results.push(failure(
           task.competitionId,
           "api_football",
-          applicationError,
+          "provider_invalid_response",
         ));
         continue;
       }
@@ -544,6 +558,18 @@ type RunOptions = {
   requestIntervalMs?: number;
 };
 
+function unsuccessfulRun(reason: string, from: string, to: string) {
+  return {
+    ok: false,
+    reason,
+    windowFrom: from,
+    windowTo: to,
+    apiFootballRequests: 0,
+    footballDataRequests: 0,
+    sitesStatus: null,
+  };
+}
+
 export async function runScheduledMatchSync(
   env: Env,
   now = new Date(),
@@ -551,21 +577,30 @@ export async function runScheduledMatchSync(
 ) {
   const startedAt = new Date().toISOString();
   const { from, to } = syncWindow(now, 42);
+
+  // Preflight every configuration needed to deliver a run before touching a
+  // provider. A missing internal token or a non-HTTPS ingest URL used to fail
+  // only after all provider requests had already been spent.
+  const internalToken = env.MATCHES_SIDECAR_TOKEN?.trim();
+  if (!internalToken) {
+    return unsuccessfulRun("missing_internal_secret", from, to);
+  }
+  try {
+    const ingestBase = new URL(env.SITES_INTERNAL_BASE_URL);
+    if (ingestBase.protocol !== "https:") {
+      return unsuccessfulRun("invalid_internal_url", from, to);
+    }
+  } catch {
+    return unsuccessfulRun("invalid_internal_url", from, to);
+  }
+
   const hasApiFootballKey = Boolean(env.API_FOOTBALL_KEY?.trim());
   const hasFootballDataKey = Boolean(env.FOOTBALL_DATA_KEY?.trim());
   // Without any provider credential there is nothing legitimate to fetch or
   // ingest. Stop before the first request instead of writing an all-failed run
   // four times a day; a single missing provider is still a usable run.
   if (!hasApiFootballKey && !hasFootballDataKey) {
-    return {
-      ok: false,
-      reason: "missing_provider_credentials",
-      windowFrom: from,
-      windowTo: to,
-      apiFootballRequests: 0,
-      footballDataRequests: 0,
-      sitesStatus: null,
-    };
+    return unsuccessfulRun("missing_provider_credentials", from, to);
   }
   const requestIntervalMs =
     options.requestIntervalMs ?? API_FOOTBALL_REQUEST_INTERVAL_MS;
