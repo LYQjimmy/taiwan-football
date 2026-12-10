@@ -376,12 +376,19 @@ export function providerRouter(overrides = {}) {
 }
 
 export async function runSidecar(harness, options = {}) {
-  const { env = {}, now = new Date(), overrides = {}, handler } = options;
+  const {
+    env = {},
+    now = new Date(),
+    overrides = {},
+    handler,
+    requestIntervalMs,
+  } = options;
   const mock = installFetchMock(handler ?? providerRouter(overrides));
   try {
     const result = await harness.modules.sidecar.runScheduledMatchSync(
       { ...TEST_ENV, ...env },
       now,
+      requestIntervalMs === undefined ? undefined : { requestIntervalMs },
     );
     const ingestCall = mock.calls.find((call) => call.method === "POST");
     const payload = ingestCall?.body ? JSON.parse(ingestCall.body) : null;

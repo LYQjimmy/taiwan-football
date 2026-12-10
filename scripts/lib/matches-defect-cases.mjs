@@ -11,26 +11,6 @@
 
 export const CASES = [
   {
-    id: "D-01",
-    audit: "M-27",
-    title: "API-Football /leagues HTTP 200 + errors mislabelled as competition_missing",
-    file: "tests/matches/defects/d01-leagues-errors-auth.test.mjs",
-    expect: {
-      kind: "assertion",
-      pattern: /reported provider_competition_missing instead of provider_auth/,
-    },
-  },
-  {
-    id: "D-06",
-    audit: "M-11",
-    title: "missing provider keys still POST an all-failed payload and report ok",
-    file: "tests/matches/defects/d06-missing-secret-no-post.test.mjs",
-    expect: {
-      kind: "assertion",
-      pattern: /a run without provider credentials must not reach the ingest endpoint/,
-    },
-  },
-  {
     id: "D-07",
     audit: "M-33",
     title: "503 degradation response keeps public cache headers",
@@ -48,18 +28,6 @@ export const CASES = [
     expect: {
       kind: "assertion",
       pattern: /LaLiga must report its own last sync/,
-    },
-  },
-  {
-    id: "D-09",
-    audit: "M-30",
-    title: "partially failed multi-league competition is reported as succeeded",
-    // Coverage note (R-03): ingest-only. The sidecar -> ingest -> API path for a
-    // multi-league competition is not exercised here yet; see README.
-    file: "tests/matches/defects/d09-wcq-partial-status.test.mjs",
-    expect: {
-      kind: "assertion",
-      pattern: /six of seven qualifying leagues failed, so the run is not fully succeeded/,
     },
   },
   {
