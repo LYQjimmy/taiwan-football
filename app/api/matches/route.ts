@@ -6,6 +6,13 @@ const headers = {
   "content-type": "application/json; charset=utf-8",
 };
 
+// An outage must never be cached: a CDN or browser that stores the 503 would
+// keep serving it long after the database recovers.
+const unavailableHeaders = {
+  "cache-control": "no-store",
+  "content-type": "application/json; charset=utf-8",
+};
+
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const slug = url.searchParams.get("competition")?.trim();
@@ -46,7 +53,7 @@ export async function GET(request: Request) {
       last_synced_at: result.lastSyncedAt,
       unavailable: result.unavailable,
     },
-    { status: result.unavailable ? 503 : 200, headers },
+    { status: result.unavailable ? 503 : 200, headers: result.unavailable ? unavailableHeaders : headers },
   );
 }
 
