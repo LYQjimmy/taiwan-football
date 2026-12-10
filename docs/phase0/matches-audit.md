@@ -271,6 +271,30 @@ Schema 仍缺明確賽季欄位、provider 提供的更新時間與待人工檢�
 | M-32 | ingest 500 只回 `{error:"ingest_failed"}`，不記錄 `run_id`；sidecar 也不重試，失敗只能靠 Cloudflare 日誌追。 | `ingest/route.ts:24-33` | Medium |
 | M-33 | 公開 DB 失敗時一律 `unavailable: true`，與「從未同步」無法區分；UI 文案相同。 | `public.server.ts:94-96`、`page.tsx:153-157` | Low |
 
+#### 4.8.1 修復狀態（Phase 1A-3）
+
+D-01（M-27）、D-06（M-11）與 D-09（M-30）已修復，測試移至
+`tests/matches/behavior/provider-application-errors.test.mjs`、
+`tests/matches/behavior/sidecar-credentials.test.mjs` 與
+`tests/matches/behavior/wcq-partial-end-to-end.test.mjs`。
+
+- `/leagues` 與 `/fixtures` 的 HTTP 200 `errors` 會分類為
+  `provider_auth`、`provider_quota`、`provider_permission`、
+  `provider_competition_not_found` 或 `provider_application_error`；
+  空 `errors` 與空 `response` 仍屬合法空資料。`/leagues` 失敗時不再產生
+  fixtures 請求，也不會把錯誤標成 `provider_competition_missing`。
+- 兩個供應商 key 都缺失（含只有空白）時，sidecar 在發出任何請求前停止，
+  回傳 `ok: false`／`missing_provider_credentials`；只缺一個 key 時仍使用
+  另一個來源並照常 ingest。
+- 賽事狀態以該賽事的所有 supported 結果計算：全部成功才是
+  `succeeded`，部分成功是 `partial`，全部失敗才是 `failed`。世界盃資格賽
+  七個 league 中一個成功、六個失敗現在是 `partial`；成功的場次仍寫入
+  `fixtures`，六個失敗原因寫入 `fixture_sync_runs.error_summary`，並可從
+  `/api/matches?competition=world-cup-qualifiers` 讀到成功場次。因為 schema
+  沒有 partial 計數欄位，`competitions_failed` 記錄「未完全成功」
+  （partial＋failed），回傳摘要另含 `competitionsPartial`。
+- D-07（M-33）、D-08（M-19）、D-10（M-04）仍維持可重現。
+
 ### 4.9 D1 schema 與 migration
 
 | ID | 問題 | 位置 | 嚴重度 |

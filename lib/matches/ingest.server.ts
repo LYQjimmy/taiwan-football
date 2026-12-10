@@ -573,15 +573,39 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
     for (const fixture of result.fixtures) ingestFixture(fixture);
   }
 
-  const competitionSucceeded = COMPETITIONS.filter((competition) =>
-    payload.results.some(
-      (result) => result.competitionId === competition.id && result.supported && result.success,
-    ),
+  // A competition only counts as fully succeeded when every supported provider
+  // result for it succeeded. World Cup qualifying fans out into seven league
+  // requests: one success plus six failures is `partial`, not `succeeded`.
+  const supportedResultsByCompetition = new Map<string, typeof payload.results>();
+  for (const result of payload.results) {
+    if (!result.supported) continue;
+    supportedResultsByCompetition.set(result.competitionId, [
+      ...(supportedResultsByCompetition.get(result.competitionId) ?? []),
+      result,
+    ]);
+  }
+  const competitionStatuses = COMPETITIONS.map((competition) => {
+    const results = supportedResultsByCompetition.get(competition.id) ?? [];
+    if (results.length === 0) return "failed" as const;
+    const succeeded = results.filter((result) => result.success).length;
+    if (succeeded === results.length) return "succeeded" as const;
+    return succeeded > 0 ? "partial" as const : "failed" as const;
+  });
+  const competitionSucceeded = competitionStatuses.filter(
+    (item) => item === "succeeded",
   ).length;
-  const competitionFailed = COMPETITIONS.length - competitionSucceeded;
+  const competitionPartial = competitionStatuses.filter(
+    (item) => item === "partial",
+  ).length;
+  const competitionFailed = competitionStatuses.filter(
+    (item) => item === "failed",
+  ).length;
+  // The schema has only succeeded/failed counters, so competitions_failed
+  // records every competition that did not fully succeed (partial + failed).
+  const competitionNotSucceeded = competitionPartial + competitionFailed;
   const status = competitionSucceeded === COMPETITIONS.length
     ? "succeeded"
-    : competitionSucceeded > 0
+    : competitionSucceeded + competitionPartial > 0
       ? "partial"
       : "failed";
   const errors = payload.results
@@ -606,7 +630,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       payload.requestCounts.apiFootball,
       payload.requestCounts.footballData,
       competitionSucceeded,
-      competitionFailed,
+      competitionNotSucceeded,
       successfulResults.reduce((total, result) => total + result.fixtures.length, 0),
       errors.length ? JSON.stringify(errors) : null,
       now,
@@ -622,7 +646,8 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
     runId,
     status,
     competitionsSucceeded: competitionSucceeded,
-    competitionsFailed: competitionFailed,
+    competitionsPartial: competitionPartial,
+    competitionsFailed: competitionNotSucceeded,
     fixturesReceived: successfulResults.reduce(
       (total, result) => total + result.fixtures.length,
       0,

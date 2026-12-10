@@ -1,8 +1,9 @@
 # Matches offline behaviour tests
 
 Phase 1A-1 test foundation for the matches pipeline, extended in Phase 1A-2
-when D-02 and D-05 were fixed, and in Phase 1A-2b when D-03 and D-04 were
-fixed. Everything here runs offline: Vite's SSR module
+when D-02 and D-05 were fixed, in Phase 1A-2b when D-03 and D-04 were fixed,
+and in Phase 1A-3 when D-01, D-06 and D-09 were fixed. Everything here runs
+offline: Vite's SSR module
 runner loads the real TypeScript modules, `node:sqlite` backs a minimal D1 shim
 through the same `__SITES_D1_TEST_DATABASE__` hook that `db/index.ts` already
 exposes, and `fetch` is replaced with an in-process router. No provider, Sites,
@@ -22,9 +23,24 @@ Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audi
 
 ## Fixed defects
 
-D-02 (M-15/M-21), D-03 (M-22), D-04 (M-21/M-22) and D-05 (M-16) are fixed.
+D-02 (M-15/M-21), D-03 (M-22), D-04 (M-21/M-22), D-05 (M-16),
+D-01 (M-27), D-06 (M-11) and D-09 (M-30) are fixed.
 Their cases moved to `behavior/` and now run in CI:
 
+* `behavior/provider-application-errors.test.mjs` — API-Football's HTTP 200
+  `errors` payload is classified instead of being treated as success (D-01):
+  authentication, quota, permission, competition-not-found and unknown errors
+  are distinct. A legitimate `errors: []` / `response: []` stays successful
+  empty data, and one failed league does not mark the rest as failed.
+* `behavior/sidecar-credentials.test.mjs` — a run without any usable provider
+  key makes no provider or ingest request and reports `ok: false` (D-06).
+  One missing provider still keeps the other source and posts its fixtures.
+* `behavior/wcq-partial-end-to-end.test.mjs` — World Cup qualifying fans out
+  into seven league requests; one success plus six failures is `partial`, not
+  `succeeded` (D-09). The successful fixture survives into `fixtures`, the six
+  failure reasons reach `fixture_sync_runs.error_summary`, and `/api/matches`
+  serves the stored fixture. All-succeeded (including legitimate empty data)
+  and all-failed runs are covered too.
 * `behavior/team-identity-shortname.test.mjs` — full name beats short name,
   Unicode/umlauts/affixes normalise, provider IDs and Chinese translations are
   preserved, replay is idempotent.
@@ -59,7 +75,7 @@ Their cases moved to `behavior/` and now run in CI:
   re-checked with its updated round and kickoff, so a stale snapshot alone
   cannot bind a conflicting candidate.
 
-Six defects (D-01, D-06…D-10) remain open and expected red.
+Three defects (D-07, D-08, D-10) remain open and expected red.
 
 The remaining fixture-identity limits (no explicit season column, no
 provider-supplied update time, no unresolved queue) and the proposed schema are
@@ -85,8 +101,8 @@ npm run test:matches:defects    # red expectations, reports REPRODUCED per case
 A single case can always be run on its own:
 
 ```sh
-node --test tests/matches/defects/d01-leagues-errors-auth.test.mjs
-node scripts/check-matches-defects.mjs D-01   # or --list
+node --test tests/matches/defects/d07-public-503-cache.test.mjs
+node scripts/check-matches-defects.mjs D-07   # or --list
 ```
 
 ## How a defect counts as reproduced
@@ -138,9 +154,16 @@ The classifier has its own positive/negative unit tests in
   a newer run lowers them even though the fixture row is not otherwise
   damaged. This is a display/observability concern tracked with D-08
   (per-competition last sync), not fixed here.
-* **D-09 is ingest-only (R-03).** The World Cup qualifying case exercises the
-  ingest status derivation, not the sidecar → ingest → public API path. M-30
-  still needs an end-to-end case.
+* **D-09 is now covered end to end.** The World Cup qualifying case exercises
+  the sidecar fan-out, ingest status derivation and `/api/matches`. The schema
+  still has only `competitions_succeeded` and `competitions_failed`, so
+  `competitions_failed` counts every competition that did not fully succeed
+  (partial + failed); the partial count is returned by `ingestMatchSync` and
+  the run status is `partial`.
+* **The provider request interval is injectable only for tests.** The scheduled
+  worker always uses the production 7 s gap. `runScheduledMatchSync` accepts an
+  optional third argument so the offline end-to-end case can fan out to seven
+  mocked leagues without waiting; no production caller passes it.
 * The D1 shim is not real D1: it covers the SQL used by ingest, not network
   errors, throttling or a real remote migration.
 * No workerd/Wrangler coverage: `cron`, Cloudflare bindings and `wrangler dev`

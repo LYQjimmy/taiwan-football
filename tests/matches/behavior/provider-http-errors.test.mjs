@@ -83,7 +83,7 @@ test("API-Football /leagues timeout is classified as provider_timeout", async ()
   }
 });
 
-test("API-Football /fixtures 200 with provider errors fails only that competition", async () => {
+test("API-Football /fixtures 200 with a quota error fails only that competition", async () => {
   const { payload, calls } = await runSidecar(harness, {
     now: NOW,
     overrides: {
@@ -96,7 +96,7 @@ test("API-Football /fixtures 200 with provider errors fails only that competitio
 
   const premierLeague = findResult(payload, "cmp_premier_league", "api_football");
   assert.equal(premierLeague.success, false);
-  assert.equal(premierLeague.errorClass, "provider_application_error");
+  assert.equal(premierLeague.errorClass, "provider_quota");
 
   const laliga = findResult(payload, "cmp_laliga", "api_football");
   assert.equal(laliga.success, false);

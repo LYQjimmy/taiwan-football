@@ -54,6 +54,94 @@ function safeErrorClass(response: Response) {
   return "provider_invalid_response";
 }
 
+/**
+ * API-Football reports failures as HTTP 200 with a non-empty `errors` object
+ * (or array). Only the HTTP status is not enough: an invalid key, an exhausted
+ * quota, a plan restriction and an unknown league all arrive this way. The
+ * class decides whether the whole catalogue is unusable or just one request.
+ */
+type ProviderErrorDetails = { keys: string[]; message: string };
+
+function providerErrorDetails(errors: unknown): ProviderErrorDetails | null {
+  if (errors == null) return null;
+  const keys: string[] = [];
+  const messages: string[] = [];
+
+  if (Array.isArray(errors)) {
+    for (const entry of errors) {
+      if (typeof entry === "string") {
+        messages.push(entry);
+      } else if (isRecord(entry)) {
+        for (const [key, value] of Object.entries(entry)) {
+          keys.push(key.toLowerCase());
+          if (typeof value === "string") messages.push(value);
+        }
+      }
+    }
+  } else if (isRecord(errors)) {
+    for (const [key, value] of Object.entries(errors)) {
+      keys.push(key.toLowerCase());
+      if (typeof value === "string") messages.push(value);
+    }
+  } else if (typeof errors === "string") {
+    messages.push(errors);
+  }
+
+  if (keys.length === 0 && messages.length === 0) return null;
+  return { keys, message: messages.join(" ").trim().toLowerCase() };
+}
+
+function providerApplicationErrorClass(errors: unknown): string | null {
+  const details = providerErrorDetails(errors);
+  if (!details) return null;
+  const { keys, message } = details;
+
+  if (
+    keys.includes("token") ||
+    keys.includes("key") ||
+    /api[ -]?key|invalid key|authenticat|unauthori[sz]ed/.test(message)
+  ) {
+    return "provider_auth";
+  }
+  if (
+    keys.includes("requests") ||
+    keys.includes("rate") ||
+    keys.includes("quota") ||
+    /rate limit|quota|request limit|too many requests/.test(message)
+  ) {
+    return "provider_quota";
+  }
+  if (
+    keys.some((key) => ["access", "plan", "subscription", "account"].includes(key)) ||
+    /subscri|not available (in|on) your plan|permission|upgrade/.test(message)
+  ) {
+    return "provider_permission";
+  }
+  if (
+    keys.some((key) =>
+      [
+        "league",
+        "season",
+        "fixture",
+        "team",
+        "player",
+        "id",
+        "country",
+        "venue",
+        "date",
+        "timezone",
+        "status",
+        "search",
+        "parameter",
+      ].includes(key),
+    ) ||
+    /not found|does not exist|invalid (league|season|fixture|team)|no result|required/.test(message)
+  ) {
+    return "provider_competition_not_found";
+  }
+  return "provider_application_error";
+}
+
 async function fetchJson(
   url: URL,
   headers: HeadersInit,
@@ -214,6 +302,7 @@ async function apiFootballResults(
   env: Env,
   from: string,
   to: string,
+  requestIntervalMs: number,
 ) {
   const key = env.API_FOOTBALL_KEY?.trim();
   if (!key) {
@@ -229,11 +318,28 @@ async function apiFootballResults(
   try {
     const catalogUrl = new URL("https://v3.football.api-sports.io/leagues");
     const catalog = await fetchJson(catalogUrl, headers);
-    if (!catalog.response.ok || !isRecord(catalog.body) || !Array.isArray(catalog.body.response)) {
+    if (!catalog.response.ok || !isRecord(catalog.body)) {
       return {
         requests: 1,
         results: COMPETITIONS.map((competition) =>
           failure(competition.id, "api_football", safeErrorClass(catalog.response)),
+        ),
+      };
+    }
+    const catalogError = providerApplicationErrorClass(catalog.body.errors);
+    if (catalogError) {
+      return {
+        requests: 1,
+        results: COMPETITIONS.map((competition) =>
+          failure(competition.id, "api_football", catalogError),
+        ),
+      };
+    }
+    if (!Array.isArray(catalog.body.response)) {
+      return {
+        requests: 1,
+        results: COMPETITIONS.map((competition) =>
+          failure(competition.id, "api_football", "provider_invalid_response"),
         ),
       };
     }
@@ -288,7 +394,7 @@ async function apiFootballResults(
   }
 
   for (let index = 0; index < tasks.length; index += 1) {
-    if (index > 0) await pause(API_FOOTBALL_REQUEST_INTERVAL_MS);
+    if (index > 0) await pause(requestIntervalMs);
     const task = tasks[index];
     try {
       const url = new URL("https://v3.football.api-sports.io/fixtures");
@@ -306,14 +412,12 @@ async function apiFootballResults(
         ));
         continue;
       }
-      const hasProviderErrors = Array.isArray(result.body.errors)
-        ? result.body.errors.length > 0
-        : isRecord(result.body.errors) && Object.keys(result.body.errors).length > 0;
-      if (hasProviderErrors) {
+      const applicationError = providerApplicationErrorClass(result.body.errors);
+      if (applicationError) {
         results.push(failure(
           task.competitionId,
           "api_football",
-          "provider_application_error",
+          applicationError,
         ));
         continue;
       }
@@ -431,11 +535,42 @@ async function postToSites(env: Env, payload: MatchSyncPayload) {
   }
 }
 
-export async function runScheduledMatchSync(env: Env, now = new Date()) {
+type RunOptions = {
+  /**
+   * Delay between API-Football fixture requests. The scheduled worker always
+   * uses the production interval; offline tests pass 0 so a multi-league run
+   * does not spend minutes waiting between mocked requests.
+   */
+  requestIntervalMs?: number;
+};
+
+export async function runScheduledMatchSync(
+  env: Env,
+  now = new Date(),
+  options: RunOptions = {},
+) {
   const startedAt = new Date().toISOString();
   const { from, to } = syncWindow(now, 42);
+  const hasApiFootballKey = Boolean(env.API_FOOTBALL_KEY?.trim());
+  const hasFootballDataKey = Boolean(env.FOOTBALL_DATA_KEY?.trim());
+  // Without any provider credential there is nothing legitimate to fetch or
+  // ingest. Stop before the first request instead of writing an all-failed run
+  // four times a day; a single missing provider is still a usable run.
+  if (!hasApiFootballKey && !hasFootballDataKey) {
+    return {
+      ok: false,
+      reason: "missing_provider_credentials",
+      windowFrom: from,
+      windowTo: to,
+      apiFootballRequests: 0,
+      footballDataRequests: 0,
+      sitesStatus: null,
+    };
+  }
+  const requestIntervalMs =
+    options.requestIntervalMs ?? API_FOOTBALL_REQUEST_INTERVAL_MS;
   const [apiFootball, footballData] = await Promise.all([
-    apiFootballResults(env, from, to),
+    apiFootballResults(env, from, to, requestIntervalMs),
     footballDataResults(env, from, to),
   ]);
   const payload: MatchSyncPayload = {
