@@ -46,11 +46,14 @@ Their cases moved to `behavior/` and now run in CI:
   move or borrow it, legitimate empty data counts as a full success, and an
   older replay cannot lower it.
 * `behavior/per-competition-sync-state.test.mjs` — `competition_sync_state`
-  semantics (D-08): attempt, data and success timestamps; partial success
-  advances data but not the full success time; failures only update the attempt;
-  older and equal timestamps never flip the stored outcome; replays are
-  idempotent; a failed batch rolls back both fixtures and state; the state
-  statement is committed after the data statements.
+  semantics (D-08): attempt, data and success timestamps compared
+  independently; a newer failure/partial does not block a later-arriving older
+  full success; reverse order and equal timestamps never flip the attempt or
+  regress a field; partial success advances data but not the full success time;
+  replays are idempotent; a single failed batch rolls back fixtures and state,
+  and a failure in the second 75-statement chunk leaves the first chunk
+  committed while a replay recovers; the state statement is committed after
+  the data statements.
 * `behavior/migration-competition-sync-state.test.mjs` — additive migration
   `0003`: a fresh database and an existing 0000–0002 database both get the
   table with the expected columns, CHECK and FK, existing rows survive

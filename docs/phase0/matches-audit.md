@@ -341,8 +341,13 @@ D-08（M-19）分成兩部分：
   `last_error_summary`、`updated_at`）。公開頁面與 API 的 `last_synced_at`
   改為本賽事最後一次完整成功（含合法空資料），另回傳
   `last_data_received_at`；部分成功只推進資料時間，全部失敗只更新嘗試與結果。
-  未曾同步維持 `NULL`，不回填歷史。寫入以 `julianday()` 原子條件更新，
-  舊批次、重送與相同時間衝突不會讓狀態回退或翻轉。內部
+  未曾同步維持 `NULL`，不回填歷史。寫入以 `julianday()` 條件更新，
+  `last_attempted_at`、`last_succeeded_at`、`last_data_received_at` 各自與
+  本身歷史獨立比較並單調前進：較晚抵達但較早完成的完整成功可補上成功與
+  資料時間，不會覆寫較新的嘗試狀態或錯誤摘要；相同時間則保留既有嘗試結果，
+  只有仍為 `NULL` 的成功／資料欄位可補值。重送不會回退。分批寫入每批 75
+  句，狀態句排在所有資料句之後，但整次 ingest 並非全域交易；測試涵蓋第二批
+  失敗時前批已提交、狀態未寫入及重送恢復。內部
   `last_attempt_status`／`last_error_summary` 不出現在公開 API 或頁面。
   測試見 `tests/matches/behavior/per-competition-sync-state.test.mjs`、
   `per-competition-last-synced.test.mjs`、`migration-competition-sync-state.test.mjs`

@@ -98,22 +98,35 @@ synced.
 
 Write rules (implemented as one atomic `INSERT ... ON CONFLICT DO UPDATE`):
 
-* Only a **strictly newer** `completedAt` may change the row. An older batch,
-  a replay and an equal-timestamp conflict keep the first committed outcome,
-  so the status and its timestamps never flip or regress.
+* Each timestamp is monotonic against **its own** previous value:
+  `last_attempted_at` against the previous attempt, `last_succeeded_at`
+  against the previous success and `last_data_received_at` against the previous
+  data observation. A valid full success that completed earlier than the latest
+  attempt but arrives later may fill the success time without replacing the
+  newer attempt status or error summary.
 * A newer attempt always updates `last_attempted_at`, `last_attempt_status`,
   `last_error_summary` and `updated_at`.
-* `last_succeeded_at` advances only when the newer attempt is a full success.
-  A newer partial or failed attempt keeps the previous success time.
-* `last_data_received_at` advances on a newer full or partial success; a newer
-  failure keeps the previous data time.
+* `last_succeeded_at` advances when the incoming full success is newer than the
+  previous success (including filling a `NULL`). An older or equal success
+  cannot lower or replace an existing value.
+* `last_data_received_at` advances when the incoming full or partial success is
+  newer than the previous data time (including filling a `NULL`). A failed-only
+  batch never touches it.
+* At equal timestamps the stored attempt status/error summary are kept, while a
+  `NULL` success/data field may still be filled because it is a real
+  observation at that instant. A non-`NULL` field never changes at an equal
+  timestamp.
 * Comparisons use `julianday()` so SQLite `CURRENT_TIMESTAMP` and ISO 8601
   strings are normalised (R-01).
 * The state statement is appended after every fixture and run statement, so a
   state row is never committed before the data it describes. `runBatches`
   sends statements in chunks of 75 in order, and the state statements trail the
-  data statements, so a failed chunk before them prevents the state update; the
-  batch containing data plus its state statements is atomic.
+  data statements, so a failed chunk before them prevents the state update.
+* Ingest is intentionally **not** one global transaction: an earlier chunk can
+  commit while a later chunk rolls back. The R-02 test injects a failure in the
+  second chunk, verifies the first chunk stays committed and the state stays
+  absent, then replays the batch and checks that both fixtures and state recover.
+  This is a rollback/replay guarantee, not a claim of global atomicity.
 
 This matches the D-08 rules in
 `tests/matches/behavior/per-competition-last-synced.test.mjs` and the extended
@@ -185,8 +198,10 @@ These are covered by
   D-08 regression (per-competition success, partial, empty data, never synced,
   replay).
 * `tests/matches/behavior/per-competition-sync-state.test.mjs` — attempt,
-  data and success fields; cross-competition isolation; older/equal timestamps;
-  replay; batch failure rollback; statement ordering.
+  data and success fields compared independently (newer failure/partial →
+  older full success, reverse order, equal timestamps); cross-competition
+  isolation; replay; single-batch rollback and a failure in the second
+  75-statement chunk with replay recovery; statement ordering.
 * `tests/matches/behavior/migration-competition-sync-state.test.mjs` — fresh
   database and 0000–0002 upgrade, table shape, CHECK, FK, no backfill.
 * `tests/matches/behavior/sync-state-page.test.mjs` — page labels, never-synced

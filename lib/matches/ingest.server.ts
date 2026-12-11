@@ -676,12 +676,15 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
   );
 
   // Per-competition sync state. Written after the fixture/run statements and
-  // guarded atomically, so an older or replayed batch can never move a
-  // timestamp backwards or relabel a newer attempt. `last_succeeded_at` only
-  // advances on a strictly newer full success (legitimate empty data counts);
-  // `last_data_received_at` also advances on a partial result. A newer failed
-  // attempt updates the attempt and its result but leaves the previous success
-  // and last data time intact.
+  // guarded atomically per field, so an older or replayed batch can never move
+  // a timestamp backwards or relabel a newer attempt. Each timestamp advances
+  // against its own history: `last_attempted_at` against the previous attempt,
+  // `last_succeeded_at` against the previous success and
+  // `last_data_received_at` against the previous data observation. A full
+  // success that completed before a newer attempt but arrives later still fills
+  // the success record (legitimate empty data counts) without replacing the
+  // newer attempt status or error summary. Equal timestamps keep the stored
+  // value when one exists; a NULL success/data field may be filled.
   for (const competitionId of supportedResultsByCompetition.keys()) {
     const competitionStatus = competitionStatusById.get(competitionId) ?? "failed";
     const competitionErrors = errorsByCompetition.get(competitionId) ?? [];
@@ -703,9 +706,9 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
           last_succeeded_at = CASE
             WHEN excluded.last_succeeded_at IS NOT NULL
               AND (
-                competition_sync_state.last_attempted_at IS NULL
-                OR julianday(excluded.last_attempted_at)
-                  > julianday(competition_sync_state.last_attempted_at)
+                competition_sync_state.last_succeeded_at IS NULL
+                OR julianday(excluded.last_succeeded_at)
+                  > julianday(competition_sync_state.last_succeeded_at)
               )
               THEN excluded.last_succeeded_at
             ELSE competition_sync_state.last_succeeded_at
@@ -713,9 +716,9 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
           last_data_received_at = CASE
             WHEN excluded.last_data_received_at IS NOT NULL
               AND (
-                competition_sync_state.last_attempted_at IS NULL
-                OR julianday(excluded.last_attempted_at)
-                  > julianday(competition_sync_state.last_attempted_at)
+                competition_sync_state.last_data_received_at IS NULL
+                OR julianday(excluded.last_data_received_at)
+                  > julianday(competition_sync_state.last_data_received_at)
               )
               THEN excluded.last_data_received_at
             ELSE competition_sync_state.last_data_received_at
