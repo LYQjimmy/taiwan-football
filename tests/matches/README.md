@@ -1,0 +1,206 @@
+# Matches offline behaviour tests
+
+Phase 1A-1 test foundation for the matches pipeline, extended in Phase 1A-2
+when D-02 and D-05 were fixed, in Phase 1A-2b when D-03 and D-04 were fixed,
+and in Phase 1A-3 when D-01, D-06 and D-09 were fixed. Everything here runs
+offline: Vite's SSR module
+runner loads the real TypeScript modules, `node:sqlite` backs a minimal D1 shim
+through the same `__SITES_D1_TEST_DATABASE__` hook that `db/index.ts` already
+exposes, and `fetch` is replaced with an in-process router. No provider, Sites,
+Cloudflare or database request ever leaves the machine.
+
+Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audit.md).
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `support/harness.mjs` | Vite module loader, D1 shim, migrations, `fetch` mock, payload builders. |
+| `support/server-only-stub.mjs` | Alias for Next.js' `server-only` marker so worker modules load in plain Node. |
+| `behavior/*.test.mjs` | Green tests. These describe behaviour the product already has and run in CI. |
+| `defects/*.test.mjs` | Known defects that are still open. Each file asserts the **correct** behaviour, so it is expected to be **red**. |
+| `tools/*.test.mjs` | Tests for the reproduction tooling itself (green, runs in CI). |
+
+## Fixed defects
+
+D-02 (M-15/M-21), D-03 (M-22), D-04 (M-21/M-22), D-05 (M-16),
+D-01 (M-27), D-06 (M-11) and D-09 (M-30) are fixed.
+Their cases moved to `behavior/` and now run in CI:
+
+* `behavior/provider-application-errors.test.mjs` — API-Football's HTTP 200
+  `errors` payload is classified instead of being treated as success (D-01):
+  authentication, quota, permission, competition-not-found and unknown errors
+  are distinct. A legitimate `errors: []` / `response: []` stays successful
+  empty data, and one failed league does not mark the rest as failed. `/leagues`
+  and `/fixtures` share one decision order (HTTP status, then body, then
+  application errors), so a non-empty `errors` value of any shape — a bare
+  number, `[null]`, `[{}]`, a non-string value — is a failure, and an explicit
+  `errors` object is still classified when the normal `response` array is
+  missing.
+* `behavior/sidecar-credentials.test.mjs` — a run without any usable provider
+  key makes no provider or ingest request and reports `ok: false` (D-06).
+  One missing provider still keeps the other source and posts its fixtures. The
+  same preflight rejects a missing/blank `MATCHES_SIDECAR_TOKEN` or a
+  non-HTTPS/malformed `SITES_INTERNAL_BASE_URL` before the first provider
+  request, returning `missing_internal_secret` or `invalid_internal_url`.
+* `behavior/wcq-partial-end-to-end.test.mjs` — World Cup qualifying fans out
+  into seven league requests; one success plus six failures is `partial`, not
+  `succeeded` (D-09). The successful fixture survives into `fixtures`, the six
+  failure reasons reach `fixture_sync_runs.error_summary`, and `/api/matches`
+  serves the stored fixture while never exposing that internal summary.
+  All-succeeded (including legitimate empty data) and all-failed runs are
+  covered too. The case pins the clock and the season dates, so it no longer
+  depends on the year the suite runs in.
+* `behavior/team-identity-shortname.test.mjs` — full name beats short name,
+  Unicode/umlauts/affixes normalise, provider IDs and Chinese translations are
+  preserved, replay is idempotent.
+* `behavior/team-identity-non-latin.test.mjs` — CJK, Greek, Cyrillic and
+  accent-only names produce distinct non-empty keys, and fixtures store two
+  teams.
+* `behavior/team-identity-edge-cases.test.mjs` — same name with different
+  provider IDs, youth/reserve/women's sides, Latin vs CJK names, and provider
+  IDs as the identity anchor.
+* `behavior/team-identity-ambiguity.test.mjs` — a cross-provider name with
+  several same-name teams is stored separately instead of being bound
+  arbitrarily (R-01); scoped duplicates never inherit another team's verified
+  Chinese name (R-02); known single-candidate mappings and replays still hold.
+* `behavior/fixture-identity-rounds.test.mjs` — kickoff proximity is only a
+  candidate window (D-03): different rounds, different stages and a season
+  boundary all stay separate, and an unresolved team identity never forces a
+  fixture merge. Round compatibility uses a controlled stage map, so Final,
+  Semi-final and Quarter-final never conflate. League and group rounds need a
+  round number (and a group letter), generic play-off, qualification,
+  preliminary and knockout stages also need a number, while Final, Semi-final
+  and Round of 16 may merge without one.
+* `behavior/fixture-identity-postponement.test.mjs` — fixture identity and
+  kickoff authority are separate (D-04): a match postponed beyond 36h still
+  merges when season/round evidence agrees, the primary provider keeps kickoff
+  authority, provider arrival order does not matter, an older run cannot revert
+  a confirmed reschedule, and several candidates are ambiguous.
+* `behavior/fixture-identity-batch-ambiguity.test.mjs` — a batch is checked in
+  both directions before binding (R-02): one-to-many, many-to-one and
+  many-to-many candidate sets stay separate regardless of input order, while
+  unambiguous one-to-one pairs still merge and replays stay idempotent. A
+  stored row that is updated by an exact provider-ID hit in the same batch is
+  re-checked with its updated round and kickoff, so a stale snapshot alone
+  cannot bind a conflicting candidate.
+
+Three defects (D-07, D-08, D-10) remain open and expected red.
+
+The remaining fixture-identity limits (no explicit season column, no
+provider-supplied update time, no unresolved queue) and the proposed schema are
+documented in
+[`docs/phase0/matches-fixture-identity-proposal.md`](../../docs/phase0/matches-fixture-identity-proposal.md).
+No migration is implemented here.
+
+The remaining cross-provider ambiguity (same display name, no shared provider
+ID, no country evidence) is documented together with the proposed
+`team_provider_identities` / `teams.country_code` schema and the existing
+duplicate repair plan in
+[`docs/phase0/matches-team-identity-proposal.md`](../../docs/phase0/matches-team-identity-proposal.md).
+No migration is implemented here.
+
+## Running
+
+```sh
+npm run test:matches:behavior   # green expectations, also part of scripts/check-local.mjs
+npm run test:matches:tooling    # classifier unit tests, also part of scripts/check-local.mjs
+npm run test:matches:defects    # red expectations, reports REPRODUCED per case
+```
+
+A single case can always be run on its own:
+
+```sh
+node --test tests/matches/defects/d07-public-503-cache.test.mjs
+node scripts/check-matches-defects.mjs D-07   # or --list
+```
+
+## How a defect counts as reproduced
+
+`scripts/check-matches-defects.mjs` runs one `node --test` process per case and
+classifies the outcome with `scripts/lib/matches-defect-classifier.mjs`:
+
+* TAP summary must be exactly `tests=1`, `fail=1`, `pass=0`, `skip=0`,
+  `cancelled=0`, `todo=0`.
+* The process must exit with the ordinary failing-test code `1`, and must not
+  have been terminated by a signal.
+* The failure must be `failureType: testCodeFailure` and match the expectation
+  declared in `scripts/lib/matches-defect-cases.mjs` — either an
+  `ERR_ASSERTION` whose message matches the case's pattern, or an `ERR_SQLITE*`
+  error whose message is exactly `CHECK constraint failed: <constraint>`. A
+  message alone is not enough, and a superset constraint name does not match.
+* Module-load errors, syntax errors, crashed hooks, plain thrown errors,
+  node/runner timeouts, spawn failures, crashes without a TAP summary, and
+  unexpected passes are reported as failures of the runner, never as
+  `REPRODUCED`.
+
+The classifier has its own positive/negative unit tests in
+`tools/defect-classifier.test.mjs`; they run in CI.
+
+## Known coverage gaps
+
+* **Cross-script identity is not transliterated.** A club reported as both
+  "Japan" and "日本" is only one team when the provider ID (or a controlled
+  alias) links the rows; name normalisation alone never merges scripts.
+* **Same name across providers is not scoped by country.** A cross-provider
+  name-only match merges only when exactly one same-name team is known. If
+  several same-name teams exist, the incoming team is stored separately rather
+  than guessing. The remaining merge/repair work needs a country scope and an
+  explicit provider identity map; see the proposal document above. A
+  provider-scoped duplicate also never inherits the base team's verified
+  Chinese translation.
+* **Latin accents are folded, other scripts' marks are not.** `München` and
+  `Munchen` agree, but Japanese voiced sound marks (が ≠ か), Greek
+  tonos/diaeresis and Arabic harakat are preserved because they change the
+  name.
+* **Fixture identity has no explicit season or provider update time.** Season
+  is derived from the kickoff (1 July boundary for clubs), and
+  `provider_updated_at` records the ingest run, not a provider-supplied
+  timestamp. A round/season conflict or an ambiguous candidate set keeps the
+  rows separate but is not queued for review; see
+  [`docs/phase0/matches-fixture-identity-proposal.md`](../../docs/phase0/matches-fixture-identity-proposal.md).
+* **An older batch can move `last_synced_at` / `updated_at` backwards.** Both
+  are written from the run's `completedAt`, so replaying a stale payload after
+  a newer run lowers them even though the fixture row is not otherwise
+  damaged. This is a display/observability concern tracked with D-08
+  (per-competition last sync), not fixed here.
+* **A partial-only batch may leave the public `last_synced_at` unchanged.**
+  A `partial` run still stores its successful fixtures and failure reasons, but
+  the public "last synced" value is derived from fully successful sync records;
+  a competition that never fully succeeds keeps its previous timestamp. This is
+  tracked with D-08 (per-competition last sync) and is not changed here.
+* **The internal error summary is never public.** `fixture_sync_runs.error_summary`
+  is read by operators only; `/api/matches` exposes fixtures and availability,
+  not the provider/competition error strings.
+* **D-09 is now covered end to end.** The World Cup qualifying case exercises
+  the sidecar fan-out, ingest status derivation and `/api/matches`. The schema
+  still has only `competitions_succeeded` and `competitions_failed`, so
+  `competitions_failed` counts every competition that did not fully succeed
+  (partial + failed); the partial count is returned by `ingestMatchSync` and
+  the run status is `partial`.
+* **The provider request interval is injectable only for tests.** The scheduled
+  worker always uses the production 7 s gap. `runScheduledMatchSync` accepts an
+  optional third argument so the offline end-to-end case can fan out to seven
+  mocked leagues without waiting; no production caller passes it.
+* The D1 shim is not real D1: it covers the SQL used by ingest, not network
+  errors, throttling or a real remote migration.
+* No workerd/Wrangler coverage: `cron`, Cloudflare bindings and `wrangler dev`
+  are not exercised.
+* No page/UI coverage: only `/api/matches`, not `app/matches/**` rendering,
+  empty states or M-41 provider attribution.
+* Provider payloads are fixtures; real API field drift and rate limiting are
+  out of scope.
+
+## Conventions
+
+* Assert observable behaviour (HTTP status, headers, stored rows, payload
+  results) rather than source text.
+* Never weaken an assertion, never `skip`, and never add a fake timer or mock
+  just to turn a red defect green.
+* When a defect is fixed, move its file from `defects/` to `behavior/`, keep the
+  assertion, add it to the `matches-behavior-tests` step in
+  `scripts/check-local.mjs`, and remove the entry from
+  `scripts/lib/matches-defect-cases.mjs`.
+* The D1 shim mirrors D1 closely enough for ingest paths (foreign keys on,
+  atomic batches, `prepare/bind/all/first/run/batch/exec`). It is not a
+  substitute for a real D1 run.

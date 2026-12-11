@@ -13,6 +13,8 @@ const steps=[
   ['match-worker-build',['node_modules/vite/bin/vite.js','build','--config','matches-sidecar/vite.config.ts']],
   ['news-worker-test-bundle',['scripts/news-test-bundle.mjs']],
   ['existing-tests',['--test','tests/seo.test.mjs','tests/meta-instagram.test.mjs','tests/news-system.test.mjs','tests/sidecar.test.mjs','tests/sidecar-cycle.test.mjs','tests/matches.test.mjs']],
+  ['matches-behavior-tests',['--test','tests/matches/behavior/provider-http-errors.test.mjs','tests/matches/behavior/provider-application-errors.test.mjs','tests/matches/behavior/provider-parsing.test.mjs','tests/matches/behavior/sidecar-credentials.test.mjs','tests/matches/behavior/ingest-dedup.test.mjs','tests/matches/behavior/ingest-route.test.mjs','tests/matches/behavior/public-api.test.mjs','tests/matches/behavior/pipeline.test.mjs','tests/matches/behavior/wcq-partial-end-to-end.test.mjs','tests/matches/behavior/team-identity-shortname.test.mjs','tests/matches/behavior/team-identity-non-latin.test.mjs','tests/matches/behavior/team-identity-edge-cases.test.mjs','tests/matches/behavior/team-identity-ambiguity.test.mjs','tests/matches/behavior/fixture-identity-rounds.test.mjs','tests/matches/behavior/fixture-identity-postponement.test.mjs','tests/matches/behavior/fixture-identity-batch-ambiguity.test.mjs']],
+  ['matches-test-tooling',['--test','tests/matches/tools/defect-classifier.test.mjs']],
 ];
 const results=[];
 for(const [name,args] of steps){

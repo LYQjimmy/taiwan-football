@@ -1,6 +1,7 @@
 import { COMPETITIONS, getCompetitionBySlug } from "./catalog";
 import type {
   CompetitionSyncResult,
+  FixtureProvider,
   FixtureStatus,
   MatchSyncPayload,
   NormalizedFixture,
@@ -25,6 +26,12 @@ const TEAM_ALIASES: Readonly<Record<string, string>> = {
   "psv eindhoven": "psv",
 };
 
+// Generic club markers only. Youth ("U21", "II"), reserve ("B") and women's
+// ("Women", "Femenino") markers are intentionally NOT stripped: those are
+// different teams and must keep different canonical keys.
+const CLUB_PREFIX_TOKENS = ["afc", "ssc", "rcd", "club", "fc", "cf", "ac", "rc", "rb"];
+const CLUB_SUFFIX_TOKENS = ["afc", "ssc", "calcio", "fc", "cf", "ac"];
+
 const ALLOWED_LOGO_HOSTS = new Set([
   "media.api-sports.io",
   "media-1.api-sports.io",
@@ -43,20 +50,78 @@ const STATUS_VALUES = new Set<FixtureStatus>([
   "finished",
 ]);
 
+function stripClubAffixes(key: string) {
+  let next = key;
+  for (const token of CLUB_PREFIX_TOKENS) {
+    if (next.length > token.length && next.startsWith(`${token} `)) {
+      next = next.slice(token.length + 1);
+      break;
+    }
+  }
+  for (const token of CLUB_SUFFIX_TOKENS) {
+    if (next.length > token.length && next.endsWith(` ${token}`)) {
+      next = next.slice(0, -(token.length + 1));
+      break;
+    }
+  }
+  return next;
+}
+
+// Stable, non-cryptographic hash used only when a name has no letters or
+// digits left (for example "---"). The canonical key must never be empty.
+function nameHash(value: string) {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 export function canonicalTeamKey(name: string) {
-  let key = name
+  const normalized = name
     .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
+    // Fold accents only after a Latin base letter, so "München" and "Munchen"
+    // agree while marks that carry meaning in other scripts survive:
+    // Japanese か + ゙ = が, Greek tonos/diaeresis, Arabic harakat, ...
+    .replace(/(?<=\p{Script=Latin})\p{M}+/gu, "")
     .toLowerCase()
     .replace(/&/g, " and ")
-    .replace(/[^a-z0-9]+/g, " ")
+    // Keep combining marks in the key. Dropping them here would turn が back
+    // into か even though the mark was deliberately preserved above.
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")
+    .normalize("NFC")
+    // Drop marks that are not attached to a letter or digit (for example a
+    // stray accent in malformed input) so they cannot start a key.
+    .replace(/(?<![\p{L}\p{N}])\p{M}+/gu, "")
     .trim()
-    .replace(/^(fc|afc|cf|ac|ssc|rcd|rc|rb)\s+/, "")
-    .replace(/\s+(fc|afc|cf|ac|ssc|calcio)$/g, "")
     .replace(/\s+/g, " ");
 
-  key = TEAM_ALIASES[key] ?? key;
-  return key;
+  if (!normalized) return `unnamed-${nameHash(name)}`;
+
+  const stripped = stripClubAffixes(normalized);
+  const key = stripped || normalized;
+  return TEAM_ALIASES[key] ?? key;
+}
+
+// Provider-scoped disambiguator for two different clubs that share a display
+// name. It is used when the same provider reports a different ID for a name
+// that is already bound to another team, and when several same-name teams
+// exist across providers so a name-only match would be arbitrary.
+export function scopedTeamKey(
+  baseKey: string,
+  provider: FixtureProvider,
+  providerId: string,
+) {
+  return `${baseKey}#${provider}:${providerId}`;
+}
+
+// Canonical key without the provider scope, used to find every team that
+// shares a display name. canonicalTeamKey strips "#", so a scoped key always
+// has exactly one scope separator.
+export function baseTeamKey(canonicalKey: string) {
+  const separator = canonicalKey.indexOf("#");
+  return separator === -1 ? canonicalKey : canonicalKey.slice(0, separator);
 }
 
 export function mapApiFootballStatus(status: string): FixtureStatus {

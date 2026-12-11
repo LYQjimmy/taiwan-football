@@ -97,6 +97,8 @@ test("same cross-provider fixture is deduplicated while separate fixtures remain
     home_team_id: "team_real_madrid",
     away_team_id: "team_barcelona",
     kickoff_at: "2026-08-23T19:30:00.000Z",
+    status: "scheduled",
+    round: "Matchday 2",
     api_football_fixture_id: "123",
     football_data_match_id: null,
   };
@@ -106,6 +108,8 @@ test("same cross-provider fixture is deduplicated while separate fixtures remain
     homeTeamId: "team_real_madrid",
     awayTeamId: "team_barcelona",
     kickoffAt: "2026-08-23T19:30:00.000Z",
+    status: "scheduled",
+    round: "Regular Season - 2",
   }), true);
   assert.equal(reconcile.isFixtureDeduplicationCandidate(existing, {
     provider: "football_data",
@@ -113,7 +117,71 @@ test("same cross-provider fixture is deduplicated while separate fixtures remain
     homeTeamId: "team_real_madrid",
     awayTeamId: "team_barcelona",
     kickoffAt: "2026-08-30T19:30:00.000Z",
+    status: "scheduled",
+    round: "Regular Season - 2",
   }), false);
+  // Proximity alone is not enough: a different round stays a different match.
+  assert.equal(reconcile.isFixtureDeduplicationCandidate(existing, {
+    provider: "football_data",
+    competitionId: "cmp_laliga",
+    homeTeamId: "team_real_madrid",
+    awayTeamId: "team_barcelona",
+    kickoffAt: "2026-08-24T19:30:00.000Z",
+    status: "scheduled",
+    round: "Regular Season - 3",
+  }), false);
+});
+
+test("round compatibility uses a controlled stage map, not substring matching", () => {
+  const compatible = (left, right) =>
+    reconcile.roundsAreCompatible(
+      reconcile.roundIdentity(left),
+      reconcile.roundIdentity(right),
+    );
+
+  // "Final" is a substring of "Semi-final" and "Quarter-final", but the
+  // stages are genuinely different matches.
+  assert.equal(compatible("Final", "Semi-final"), false);
+  assert.equal(compatible("Semi-finals - 1", "Quarter-finals - 1"), false);
+  assert.equal(compatible("Quarter-final 1", "Quarter-final 2"), false);
+  assert.equal(compatible("Final", "Final"), true);
+
+  // Round numbers and knockout sizes must agree exactly.
+  assert.equal(compatible("Round of 16", "Round of 32"), false);
+  assert.equal(compatible("Round of 16", "Round of 16"), true);
+
+  // Missing round or group information is never enough evidence.
+  assert.equal(compatible("Matchday 5", "Matchday"), false);
+  assert.equal(compatible("Group A", "Group Stage"), false);
+  assert.equal(compatible("Group A - 2", "Group B - 2"), false);
+  assert.equal(compatible("Group A - 2", "Group A - 2"), true);
+  assert.equal(compatible("Matchday 5", "Regular Season - 5"), true);
+  assert.equal(compatible("Group Stage - 2", "Group A - 2"), false);
+
+  // Numberless league and group rounds are not a stage: they do not say which
+  // round it is, so two providers agreeing on "Matchday" is still ambiguous.
+  assert.equal(compatible("Matchday", "Matchday"), false);
+  assert.equal(compatible("Group A", "Group A"), false);
+  assert.equal(compatible("Group Stage - 2", "Group Stage - 2"), false);
+  assert.equal(compatible("Group Stage", "Group Stage"), false);
+
+  // Knockout stages are complete without a number and may merge.
+  assert.equal(compatible("Final", "Final"), true);
+  assert.equal(compatible("Semi-final", "Semi-final"), true);
+  assert.equal(compatible("Round of 16", "Round of 16"), true);
+  assert.equal(compatible("Final - 1", "Final"), false);
+
+  // Generic stages are not complete without a number, so two providers
+  // agreeing on the generic name is still ambiguous.
+  assert.equal(compatible("Play-off", "Play-off"), false);
+  assert.equal(compatible("Qualification", "Qualification"), false);
+  assert.equal(compatible("Preliminary round", "Preliminary round"), false);
+  assert.equal(compatible("Knockout stage", "Knockout stage"), false);
+
+  // Unrecognised stages are not compared by text similarity at all.
+  assert.equal(reconcile.roundIdentity("Championship Round 3"), null);
+  assert.equal(reconcile.roundIdentity("Championship Final"), null);
+  assert.equal(reconcile.roundIdentity(""), null);
 });
 
 test("ingest validation refuses paid-only secondary coverage and unknown competitions", () => {
