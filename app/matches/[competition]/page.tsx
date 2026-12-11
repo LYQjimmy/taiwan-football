@@ -96,20 +96,37 @@ function MatchCard({ fixture }: { fixture: PublicFixture }) {
   );
 }
 
+function formatTaipeiSync(value: string) {
+  return new Intl.DateTimeFormat("zh-TW", {
+    timeZone: "Asia/Taipei",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(value));
+}
+
 export default async function CompetitionMatchesPage({ params }: PageProps) {
   const { competition: slug } = await params;
   const competition = getCompetitionBySlug(slug);
   if (!competition) notFound();
   const result = await listUpcomingFixtures(competition.slug);
-  const lastUpdated = result.lastSyncedAt
-    ? new Intl.DateTimeFormat("zh-TW", {
-        timeZone: "Asia/Taipei",
-        month: "numeric",
-        day: "numeric",
-        hour: "numeric",
-        minute: "2-digit",
-      }).format(new Date(result.lastSyncedAt))
+  const lastSynced = result.lastSyncedAt
+    ? formatTaipeiSync(result.lastSyncedAt)
     : null;
+  const lastDataReceived = result.lastDataReceivedAt
+    ? formatTaipeiSync(result.lastDataReceivedAt)
+    : null;
+  const emptyTitle = result.unavailable
+    ? "賽程資料暫時無法載入"
+    : result.lastSyncedAt === null
+      ? "尚未同步"
+      : "目前尚未有未來賽程";
+  const emptyBody = result.unavailable
+    ? "既有網站其他內容仍可正常使用，請稍後再試。"
+    : result.lastSyncedAt === null
+      ? "此賽事尚未完成首次完整同步，官方資料更新後會自動顯示。"
+      : "官方公布或更新賽程後，這裡會自動顯示。";
 
   return (
     <main>
@@ -143,7 +160,12 @@ export default async function CompetitionMatchesPage({ params }: PageProps) {
             <p className="eyebrow eyebrow--dark">UPCOMING FIXTURES</p>
             <h2>即將進行</h2>
           </div>
-          {lastUpdated ? <p>賽程更新：{lastUpdated}</p> : null}
+          {result.unavailable ? null : (
+            <div className="match-list-meta">
+              <p>{lastSynced ? `完整同步：${lastSynced}` : "完整同步：尚未同步"}</p>
+              {lastDataReceived ? <p>資料更新：{lastDataReceived}</p> : null}
+            </div>
+          )}
         </div>
 
         {result.fixtures.length ? (
@@ -152,8 +174,8 @@ export default async function CompetitionMatchesPage({ params }: PageProps) {
           </div>
         ) : (
           <div className="match-empty">
-            <strong>{result.unavailable ? "賽程資料暫時無法載入" : "目前尚未有未來賽程"}</strong>
-            <p>{result.unavailable ? "既有網站其他內容仍可正常使用，請稍後再試。" : "官方公布或更新賽程後，這裡會自動顯示。"}</p>
+            <strong>{emptyTitle}</strong>
+            <p>{emptyBody}</p>
           </div>
         )}
       </div>

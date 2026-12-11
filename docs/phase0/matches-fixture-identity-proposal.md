@@ -33,8 +33,8 @@ conservative but not exact.
 they are guarded with a monotonic comparison: replaying a stale batch after a
 newer run no longer moves them backwards (Phase 1A-4, covered by
 `tests/matches/behavior/fixture-timestamps-monotonic.test.mjs`). The remaining
-sync-observability gap — a **per-competition** last success — is still tracked
-with D-08 and needs the schema proposed in
+sync-observability gap — a **per-competition** last success — is tracked with
+D-08 and is now implemented by migration `0003` in
 [`matches-per-competition-sync-proposal.md`](./matches-per-competition-sync-proposal.md).
 
 ## Gaps the current schema cannot express

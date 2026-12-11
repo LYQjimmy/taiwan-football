@@ -624,6 +624,12 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
   const competitionFailed = competitionStatuses.filter(
     (item) => item === "failed",
   ).length;
+  const competitionStatusById = new Map(
+    COMPETITIONS.map((competition, index) => [
+      competition.id,
+      competitionStatuses[index],
+    ]),
+  );
   // The schema has only succeeded/failed counters, so competitions_failed
   // records every competition that did not fully succeed (partial + failed).
   const competitionNotSucceeded = competitionPartial + competitionFailed;
@@ -636,6 +642,14 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
     .filter((result) => result.supported && !result.success)
     .map((result) => `${result.competitionId}:${result.provider}:${result.errorClass ?? "unknown"}`)
     .slice(0, 30);
+  const errorsByCompetition = new Map<string, string[]>();
+  for (const result of payload.results) {
+    if (!result.supported || result.success) continue;
+    errorsByCompetition.set(result.competitionId, [
+      ...(errorsByCompetition.get(result.competitionId) ?? []),
+      `${result.competitionId}:${result.provider}:${result.errorClass ?? "unknown"}`,
+    ]);
+  }
   const runId = `fixture_sync_${crypto.randomUUID()}`;
   statements.push(
     database.prepare(`
@@ -660,6 +674,91 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       now,
     ),
   );
+
+  // Per-competition sync state. Written after the fixture/run statements and
+  // guarded atomically per field, so an older or replayed batch can never move
+  // a timestamp backwards or relabel a newer attempt. Each timestamp advances
+  // against its own history: `last_attempted_at` against the previous attempt,
+  // `last_succeeded_at` against the previous success and
+  // `last_data_received_at` against the previous data observation. A full
+  // success that completed before a newer attempt but arrives later still fills
+  // the success record (legitimate empty data counts) without replacing the
+  // newer attempt status or error summary. Equal timestamps keep the stored
+  // value when one exists; a NULL success/data field may be filled.
+  for (const competitionId of supportedResultsByCompetition.keys()) {
+    const competitionStatus = competitionStatusById.get(competitionId) ?? "failed";
+    const competitionErrors = errorsByCompetition.get(competitionId) ?? [];
+    statements.push(
+      database.prepare(`
+        INSERT INTO competition_sync_state (
+          competition_id, last_attempted_at, last_succeeded_at,
+          last_data_received_at, last_attempt_status, last_error_summary,
+          updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(competition_id) DO UPDATE SET
+          last_attempted_at = CASE
+            WHEN competition_sync_state.last_attempted_at IS NULL
+              OR julianday(excluded.last_attempted_at)
+                > julianday(competition_sync_state.last_attempted_at)
+              THEN excluded.last_attempted_at
+            ELSE competition_sync_state.last_attempted_at
+          END,
+          last_succeeded_at = CASE
+            WHEN excluded.last_succeeded_at IS NOT NULL
+              AND (
+                competition_sync_state.last_succeeded_at IS NULL
+                OR julianday(excluded.last_succeeded_at)
+                  > julianday(competition_sync_state.last_succeeded_at)
+              )
+              THEN excluded.last_succeeded_at
+            ELSE competition_sync_state.last_succeeded_at
+          END,
+          last_data_received_at = CASE
+            WHEN excluded.last_data_received_at IS NOT NULL
+              AND (
+                competition_sync_state.last_data_received_at IS NULL
+                OR julianday(excluded.last_data_received_at)
+                  > julianday(competition_sync_state.last_data_received_at)
+              )
+              THEN excluded.last_data_received_at
+            ELSE competition_sync_state.last_data_received_at
+          END,
+          last_attempt_status = CASE
+            WHEN competition_sync_state.last_attempted_at IS NULL
+              OR julianday(excluded.last_attempted_at)
+                > julianday(competition_sync_state.last_attempted_at)
+              THEN excluded.last_attempt_status
+            ELSE competition_sync_state.last_attempt_status
+          END,
+          last_error_summary = CASE
+            WHEN competition_sync_state.last_attempted_at IS NULL
+              OR julianday(excluded.last_attempted_at)
+                > julianday(competition_sync_state.last_attempted_at)
+              THEN excluded.last_error_summary
+            ELSE competition_sync_state.last_error_summary
+          END,
+          updated_at = CASE
+            WHEN competition_sync_state.last_attempted_at IS NULL
+              OR julianday(excluded.last_attempted_at)
+                > julianday(competition_sync_state.last_attempted_at)
+              THEN excluded.updated_at
+            ELSE competition_sync_state.updated_at
+          END
+      `).bind(
+        competitionId,
+        now,
+        competitionStatus === "succeeded" ? now : null,
+        competitionStatus === "failed" ? null : now,
+        competitionStatus,
+        competitionStatus === "succeeded"
+          ? null
+          : competitionErrors.length
+            ? JSON.stringify(competitionErrors.slice(0, 30))
+            : null,
+        now,
+      ),
+    );
+  }
 
   await runBatches(database, statements);
   const missingNames = (await database.prepare(`

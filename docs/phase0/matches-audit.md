@@ -232,7 +232,8 @@ preliminary／knockout 缺號碼亦不合併）。同一批資料先做雙向候
 同時符合更新後的證據，不得只依舊 snapshot 綁定。開賽時間權威仍屬
 primary provider，`provider_updated_at` 只由實際套用的排程更新推進，
 避免舊訊息覆寫已確認改期；`last_synced_at`／`updated_at` 於 Phase 1A-4
-改為只前進，舊批次不能再回退（公開的 per-competition 同步時間仍待 D-08）。
+改為只前進，舊批次不能再回退；公開的 per-competition 同步時間已於
+Phase 1A-4b 由 `competition_sync_state` 提供（D-08）。
 Schema 仍缺明確賽季欄位、provider 提供的更新時間與待人工檢視佇列，
 提案見 [`matches-fixture-identity-proposal.md`](./matches-fixture-identity-proposal.md)，
 本次未執行 migration。
@@ -302,15 +303,17 @@ D-01（M-27）、D-06（M-11）與 D-09（M-30）已修復，測試移至
   （partial＋failed），回傳摘要另含 `competitionsPartial`。
 - 端到端測試已固定時鐘與賽季日期，不再依賴執行年份；`error_summary` 只在
   `fixture_sync_runs` 內，公開 API 不輸出內部錯誤字串。
-- 僅 `partial` 的批次可能不更新公開 `last_synced_at`（成功場次照常寫入），
-  此顯示層問題留待 D-08（per-competition last sync）處理。
+- 僅 `partial` 的批次會推進 `last_data_received_at`，但不會推進公開的
+  `last_synced_at`（後者只代表最後一次完整成功）；頁面分開顯示兩個時間。
+  D-08 已於 Phase 1A-4b 完整修復。
 - D-07（M-33）已於 Phase 1A-4 修復，測試移至
   `tests/matches/behavior/public-error-caching.test.mjs`。
-- D-08（M-19）的時間戳回退部分已於 Phase 1A-4 修復（見 4.8.2）；公開的
-  per-competition `last_synced_at` 因 schema 不足仍標記為阻塞，維持可重現。
+- D-08（M-19）已於 Phase 1A-4b 修復：新增 `competition_sync_state`
+  （migration `0003`），公開 `last_synced_at` 改為本賽事最後完整成功時間，
+  另提供 `last_data_received_at`。
 - D-10（M-04）仍維持可重現。
 
-#### 4.8.2 修復狀態（Phase 1A-4）
+#### 4.8.2 修復狀態（Phase 1A-4 / 1A-4b）
 
 D-07（M-33）已修復：`/api/matches` 在 `unavailable` 時回傳
 `cache-control: no-store`，不再附帶 `max-age`／`s-maxage`／
@@ -332,17 +335,34 @@ D-08（M-19）分成兩部分：
   `tests/matches/behavior/competition-timestamp-format.test.mjs`，fixture
   時間戳測試見
   `tests/matches/behavior/fixture-timestamps-monotonic.test.mjs`。
-- **仍阻塞（需 schema）**：公開頁面與 API 的 `last_synced_at` 仍是全域最近
-  一次成功 run，無法表達「本賽事最後一次完整成功（含合法空資料）」。
-  `fixture_sync_runs` 沒有 competition 關聯、`fixtures.last_synced_at` 對空資料
-  沒有列、`competitions.updated_at` 又有 migration 預設值，皆不能直接替代。
-  最小方案為新增 `competition_sync_state` 表（`last_attempted_at`、
-  `last_succeeded_at`、`last_attempt_status`、`last_error_summary`），提案與
-  語意見 [`matches-per-competition-sync-proposal.md`](./matches-per-competition-sync-proposal.md)。
-  本階段**未新增或修改 migration**，缺陷清單保留 D-08 並標記
-  `awaiting schema: competition_sync_state`。
+- **已修復（Phase 1A-4b，需 schema）**：新增 additive migration `0003`
+  建立 `competition_sync_state`（`competition_id` PK/FK、`last_attempted_at`、
+  `last_succeeded_at`、`last_data_received_at`、`last_attempt_status`、
+  `last_error_summary`、`updated_at`）。公開頁面與 API 的 `last_synced_at`
+  改為本賽事最後一次完整成功（含合法空資料），另回傳
+  `last_data_received_at`；部分成功只推進資料時間，全部失敗只更新嘗試與結果。
+  未曾同步維持 `NULL`，不回填歷史。寫入以 `julianday()` 條件更新，
+  `last_attempted_at`、`last_succeeded_at`、`last_data_received_at` 各自與
+  本身歷史獨立比較並單調前進：較晚抵達但較早完成的完整成功可補上成功與
+  資料時間，不會覆寫較新的嘗試狀態或錯誤摘要；相同時間則保留既有嘗試結果，
+  只有仍為 `NULL` 的成功／資料欄位可補值。重送不會回退。分批寫入每批 75
+  句，狀態句排在所有資料句之後，但整次 ingest 並非全域交易；測試涵蓋第二批
+  失敗時前批已提交、狀態未寫入及重送恢復。內部
+  `last_attempt_status`／`last_error_summary` 不出現在公開 API 或頁面。
+  測試見 `tests/matches/behavior/per-competition-sync-state.test.mjs`、
+  `per-competition-last-synced.test.mjs`、`migration-competition-sync-state.test.mjs`
+  與 `sync-state-page.test.mjs`。設計文件
+  [`matches-per-competition-sync-proposal.md`](./matches-per-competition-sync-proposal.md)
+  已更新為實作狀態。
 
 ### 4.9 D1 schema 與 migration
+
+Phase 1A-4b 新增 additive migration `drizzle/0003_competition_sync_state.sql`：
+只建立 `competition_sync_state` 資料表與 status CHECK／competition FK，
+未修改 `competitions`、`fixtures`、`fixture_sync_runs`，未回填歷史。
+`drizzle/meta/_journal.json` 與 `0003_snapshot.json` 同步更新。已在本機
+隔離資料庫驗證「全新建庫」與「0000–0002 既有資料升級」，未執行遠端
+migration。
 
 | ID | 問題 | 位置 | 嚴重度 |
 | --- | --- | --- | --- |

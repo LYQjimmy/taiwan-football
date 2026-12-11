@@ -2,8 +2,8 @@
 
 Phase 1A-1 test foundation for the matches pipeline, extended in Phase 1A-2
 when D-02 and D-05 were fixed, in Phase 1A-2b when D-03 and D-04 were fixed,
-in Phase 1A-3 when D-01, D-06 and D-09 were fixed, and in Phase 1A-4 when
-D-07 was fixed. Everything here runs
+in Phase 1A-3 when D-01, D-06 and D-09 were fixed, in Phase 1A-4 when
+D-07 was fixed, and in Phase 1A-4b when D-08 was fixed. Everything here runs
 offline: Vite's SSR module
 runner loads the real TypeScript modules, `node:sqlite` backs a minimal D1 shim
 through the same `__SITES_D1_TEST_DATABASE__` hook that `db/index.ts` already
@@ -25,7 +25,7 @@ Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audi
 ## Fixed defects
 
 D-02 (M-15/M-21), D-03 (M-22), D-04 (M-21/M-22), D-05 (M-16),
-D-01 (M-27), D-06 (M-11), D-07 (M-33) and D-09 (M-30) are fixed.
+D-01 (M-27), D-06 (M-11), D-07 (M-33), D-08 (M-19) and D-09 (M-30) are fixed.
 Their cases moved to `behavior/` and now run in CI:
 
 * `behavior/public-error-caching.test.mjs` — an outage is never cached
@@ -40,6 +40,28 @@ Their cases moved to `behavior/` and now run in CI:
   run advances them, replaying an older batch cannot lower them, a first
   (older) batch still records its own time, and a stale batch cannot revert a
   newer round or kickoff either.
+* `behavior/per-competition-last-synced.test.mjs` — the public
+  `last_synced_at` belongs to the requested competition (D-08): a partial
+  success, another competition's success and a never-synced competition cannot
+  move or borrow it, legitimate empty data counts as a full success, and an
+  older replay cannot lower it.
+* `behavior/per-competition-sync-state.test.mjs` — `competition_sync_state`
+  semantics (D-08): attempt, data and success timestamps compared
+  independently; a newer failure/partial does not block a later-arriving older
+  full success; reverse order and equal timestamps never flip the attempt or
+  regress a field; partial success advances data but not the full success time;
+  replays are idempotent; a single failed batch rolls back fixtures and state,
+  and a failure in the second 75-statement chunk leaves the first chunk
+  committed while a replay recovers; the state statement is committed after
+  the data statements.
+* `behavior/migration-competition-sync-state.test.mjs` — additive migration
+  `0003`: a fresh database and an existing 0000–0002 database both get the
+  table with the expected columns, CHECK and FK, existing rows survive
+  unchanged, and no history is backfilled.
+* `behavior/sync-state-page.test.mjs` — the competition page shows
+  `完整同步` and `資料更新` separately, a never-synced competition says
+  `尚未同步`, a full success with no fixtures is not "never synced", and the
+  internal attempt status / error summary never appears in the HTML.
 * `behavior/competition-timestamp-format.test.mjs` — `competitions.updated_at`
   compares mixed timestamp formats safely (R-01): a seeded SQLite
   `CURRENT_TIMESTAMP` value (`YYYY-MM-DD HH:MM:SS`) and an ingest ISO 8601
@@ -106,9 +128,10 @@ Their cases moved to `behavior/` and now run in CI:
   re-checked with its updated round and kickoff, so a stale snapshot alone
   cannot bind a conflicting candidate.
 
-Two defects (D-08, D-10) remain open and expected red. D-08's public
-per-competition `last_synced_at` is blocked on a schema change; the proposal is
-[`docs/phase0/matches-per-competition-sync-proposal.md`](../../docs/phase0/matches-per-competition-sync-proposal.md).
+One defect (D-10) remains open and expected red. The D-08 schema change is
+implemented as the additive migration
+[`drizzle/0003_competition_sync_state.sql`](../../drizzle/0003_competition_sync_state.sql);
+remote migration still requires explicit human authorization.
 
 The remaining fixture-identity limits (no explicit season column, no
 provider-supplied update time, no unresolved queue) and the proposed schema are
@@ -134,8 +157,8 @@ npm run test:matches:defects    # red expectations, reports REPRODUCED per case
 A single case can always be run on its own:
 
 ```sh
-node --test tests/matches/defects/d08-last-synced-per-competition.test.mjs
-node scripts/check-matches-defects.mjs D-08   # or --list
+node --test tests/matches/defects/d10-season-overlap.test.mjs
+node scripts/check-matches-defects.mjs D-10   # or --list
 ```
 
 ## How a defect counts as reproduced
@@ -182,17 +205,17 @@ The classifier has its own positive/negative unit tests in
   timestamp. A round/season conflict or an ambiguous candidate set keeps the
   rows separate but is not queued for review; see
   [`docs/phase0/matches-fixture-identity-proposal.md`](../../docs/phase0/matches-fixture-identity-proposal.md).
-* **The public `last_synced_at` is still run-global.** The fixture timestamps
-  only move forward now, but the public value is derived from fully successful
-  sync runs with no competition association, so another competition's success
-  can label stale data. Fixing it needs `competition_sync_state`; see
-  [`docs/phase0/matches-per-competition-sync-proposal.md`](../../docs/phase0/matches-per-competition-sync-proposal.md).
-  The migration is not implemented, so D-08 remains reproducible.
-* **A partial-only batch may leave the public `last_synced_at` unchanged.**
-  A `partial` run still stores its successful fixtures and failure reasons, but
-  the public "last synced" value is derived from fully successful sync records;
-  a competition that never fully succeeds keeps its previous timestamp. This is
-  tracked with D-08 (per-competition last sync) and is not changed here.
+* **The public sync time is per competition.** `competition_sync_state`
+  (migration `0003`) records the last full success and the last data received
+  for each competition, so another competition's success can no longer label
+  stale data. A never-synced competition reports `null` and is labelled
+  `尚未同步`; historical run data is deliberately not backfilled. Remote
+  migration and deployment still require explicit human authorization.
+* **A partial-only batch advances `last_data_received_at`, not
+  `last_synced_at`.** A `partial` run stores its successful fixtures and
+  failure reasons, and the page shows the last data time separately from the
+  last full success. A competition that never fully succeeds keeps its previous
+  full-success time (or `null`).
 * **The internal error summary is never public.** `fixture_sync_runs.error_summary`
   is read by operators only; `/api/matches` exposes fixtures and availability,
   not the provider/competition error strings.

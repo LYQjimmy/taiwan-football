@@ -42,6 +42,7 @@ export const MIGRATIONS = [
   "drizzle/0000_lush_power_pack.sql",
   "drizzle/0001_news_system_v1.sql",
   "drizzle/0002_smiling_dreaming_celestial.sql",
+  "drizzle/0003_competition_sync_state.sql",
 ];
 
 export async function startHarness(moduleNames = ["ingest", "publicServer"]) {

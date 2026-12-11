@@ -423,10 +423,10 @@ test("parses and extracts TAP fields", () => {
 });
 
 test("every declared case has a well-formed expectation", () => {
-  assert.equal(CASES.length, 2);
+  assert.equal(CASES.length, 1);
   assert.deepEqual(
     CASES.map((item) => item.id),
-    ["D-08", "D-10"],
+    ["D-10"],
   );
   assert.equal(new Set(CASES.map((item) => item.id)).size, CASES.length);
   for (const item of CASES) {
@@ -441,12 +441,7 @@ test("every declared case has a well-formed expectation", () => {
     }
   }
   // Fixed defects now live in tests/matches/behavior/.
-  for (const id of ["D-01", "D-02", "D-03", "D-04", "D-05", "D-06", "D-07", "D-09"]) {
+  for (const id of ["D-01", "D-02", "D-03", "D-04", "D-05", "D-06", "D-07", "D-08", "D-09"]) {
     assert.equal(CASES.some((item) => item.id === id), false, id);
   }
-  // D-08 is still open but cannot be fixed without a schema change.
-  assert.match(
-    CASES.find((item) => item.id === "D-08")?.blocked ?? "",
-    /competition_sync_state/,
-  );
 });

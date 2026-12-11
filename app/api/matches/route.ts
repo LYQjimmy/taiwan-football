@@ -51,6 +51,7 @@ export async function GET(request: Request) {
       },
       fixtures: result.fixtures,
       last_synced_at: result.lastSyncedAt,
+      last_data_received_at: result.lastDataReceivedAt,
       unavailable: result.unavailable,
     },
     { status: result.unavailable ? 503 : 200, headers: result.unavailable ? unavailableHeaders : headers },
