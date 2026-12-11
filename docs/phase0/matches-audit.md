@@ -27,7 +27,7 @@
 | 既有測試（6 份） | **Pass** 37、Fail 0、Skip 1（共 38） |
 | `tsc --noEmit --incremental false` | **Pass**（exit 0，0 errors） |
 | 13 項賽事路由與目錄 | **Pass**（程式層面 13/13 存在） |
-| API 用量 | 一般配置上限 **20 次/輪**、排程 4 輪 → **80 次/日**；Phase 1A-5 後的重疊期最壞 **39 次/輪、156 次/日**；真實帳戶用量**未取得**（無 dashboard 讀值） |
+| API 用量 | API-Football 單季配置 **20 次/輪**（4 輪 → **80 次/日**）；雙賽季假設 **39 次/輪、156 次/日**（僅假設，非絕對上限）。Worker subrequest 單／雙季 **27／46**，節流間隔 **126／259 秒**；真實帳戶用量**未取得**（無 dashboard 讀值） |
 | 隊名資料 | alias **15 筆**、中文隊名 **36 筆**（無國家隊） |
 | 真實資料可用性 | **未驗證（阻塞）**：無供應商 key、無測試 D1 資料；本階段禁止呼叫供應商 API |
 | 主要風險 | 跨供應商去重不完整、7 項賽事無備援、排程在非重疊期已用掉 80% 配置額度且重疊期可能超過每日上限、ingest 與 sidecar 解析缺少行為測試、署名與再利用授權未落地 |
@@ -159,16 +159,16 @@ Cron (4×/day, 17 分)
 
 | 層次 | 數值 | 依據 | 可信度 |
 | --- | --- | --- | --- |
-| 程式配置上限 | 一般每輪 1 次 `/leagues` + 19 次 `/fixtures` = **20 次**；4 輪/日 → **80 次/日**。Phase 1A-5 起，每個重疊賽季各發一次請求：若 19 個 league id 都有 2 個重疊賽季，單輪為 1 + 38 = **39 次**，4 輪合計 **156 次/日**；football-data 每輪 6 次 → 24 次/日 | `catalog.ts`：13 項賽事、世界盃資格賽另加 7 個 id，合計 19 個 API-Football league id。相同 league/season 去重；賽季不重疊時不發 fixtures 請求，所以 20 不是固定值 | 可由程式碼與現有測試直接驗證 |
-| 依程式推算的預估 | 非重疊期最多 **80/100（80%）**；重疊期若每個 league 都有兩個賽季，最壞 **156/100**，單輪 39 次即已超過單日剩餘額度；尚未含重試與手動重跑 | 以 provider 正常回傳、每輪都執行 4 次為假設 | 推算值，非實測 |
+| 程式配置上限 | API-Football 單季每輪 1 次 `/leagues` + 19 次 `/fixtures` = **20 次**；4 輪/日 → **80 次/日**。雙賽季假設為 1 + 38 = **39 次/輪**、**156 次/日**，但這不是絕對上限：程式沒有硬性賽季數上限，目錄若回傳更多重疊年份會再增加。football-data 每輪 6 次 → 24 次/日。Worker subrequest（含 1 次 ingest POST）單／雙季為 **27／46**；API-Football 節流間隔為 **126／259 秒**（18／37 個 7 秒間隔，`/leagues` 後第一次 `/fixtures` 不暫停） | `catalog.ts`：13 項賽事、世界盃資格賽另加 7 個 id，合計 19 個 API-Football league id。相同 league/season 去重；賽季不重疊時不發 fixtures 請求，所以 20 不是固定值 | 可由程式碼與現有測試直接驗證 |
+| 依程式推算的預估 | 非重疊期最多 **80/100**；若 19 個 league 在 4 輪都有兩個重疊賽季，則為 **156/100**（雙賽季假設）。是否真的達到 156 取決於 provider 目錄與實際重疊，並非絕對上限；尚未含重試與手動重跑 | 以 provider 正常回傳、每輪都執行 4 次為假設 | 推算值，非實測 |
 | 真實帳戶用量 | **未取得**：無授權 key、無 dashboard 讀值、無回應 header 記錄 | 本階段禁止呼叫供應商 API | 未知，Phase 1 授權後量測 |
 
-因此本文件只主張「排程配置會用掉每日額度的 80%」，不主張「帳戶已用掉 80 次」。
+因此本文件只主張「單賽季排程配置會用掉每日額度的 80%；雙賽季假設下為 156%，但 156 不是絕對上限」，不主張「帳戶已用掉 80 次」。
 
 | ID | 問題 | 位置 | 嚴重度 |
 | --- | --- | --- | --- |
 | M-08 | 只有 6/13 有第二來源；歐霸、歐協聯、歐國聯、歐國盃、美洲盃、亞洲盃、世界盃資格賽在 API-Football 失敗或額度耗盡時**完全沒有備援**。 | `catalog.ts`、`sidecar/index.ts:342-350` | High |
-| M-09 | 沒有**每日總預算**概念：排程配置在非重疊期已佔 80/100，一次完整重試（+20）就到 100；Phase 1A-5 改為請求所有重疊賽季後，重疊期最壞可達 156/日。程式沒有 ledger、沒有剩餘量 header 檢查、也沒有「預算不足就拒絕執行」的行為。現有測試只驗靜態算術，額度治理留待 Phase 1A-6。 | `sidecar/index.ts:331-502`、`wrangler.jsonc:19`、`tests/matches.test.mjs:228-247` | High |
+| M-09 | 沒有**每日總預算**概念：排程配置在非重疊期已佔 80/100，一次完整重試（+20）就到 100；Phase 1A-5 改為請求所有重疊賽季後，雙賽季假設為 156/日（不是絕對上限）。程式沒有 ledger、沒有剩餘量 header 檢查、也沒有「預算不足就拒絕執行」的行為。現有測試只驗靜態算術，額度治理留待 Phase 1A-6。 | `sidecar/index.ts:331-502`、`wrangler.jsonc:19`、`tests/matches.test.mjs:293-330` | High |
 | M-10 | 世界盃資格賽每輪最多 7 次 league 查詢，非賽事期間仍可能浪費額度；無「無賽季即跳過」的持久快取，也沒有把節省下來的額度留給重試。 | `sidecar/index.ts:255-279` | Medium |
 | M-11 | 缺少金鑰時仍會 POST 一份全 `missing_secret` 的 payload，寫入 `failed` sync run；4×/day 產生噪音，且無早退。 | `sidecar/index.ts:209-217,351-360,425-452` | Low |
 | M-12 | 沒有 fixture 移除／保留策略：provider 不再回傳的場次不會被刪除或標記，`fixtures` 只增不減。 | `ingest.server.ts`（全檔無刪除／過期處理） | Medium |
@@ -261,7 +261,7 @@ Schema 仍缺明確賽季欄位、provider 提供的更新時間與待人工檢�
 | M-26 | 429／5xx 無 `Retry-After` 或 backoff，失敗後要等 6 小時下一輪；沒有告警。 | `sidecar/index.ts:49-55,291-334` | Medium |
 | M-27 | API-Football 常以 HTTP 200 + `errors` 回報錯誤（例如無效金鑰）；`/fixtures` 有檢查 `errors`，但 `/leagues` 沒有，會把所有賽事誤標成 `provider_competition_missing`，掩蓋 auth 問題。 | `sidecar/index.ts:220-246` vs `300-310` | Medium |
 | M-28 | cron `17 0,6,12,18`＝4 次/日（台北 02:17 / 08:17 / 14:17 / 20:17），無 jitter、無單次執行鎖；重疊執行會放大 M-23。 | `wrangler.jsonc:18-20` | Low |
-| M-29 | sidecar 以 `ctx.waitUntil` 執行完整同步（19×7s ≈ 133s 以上）；Phase 1A-5 的重疊期最壞為 38×7s ≈ 266s 加網路時間，subrequest 數最壞 40（1 次 `/leagues` + 39 次 `/fixtures`）。仍低於免費層 50 次 subrequest，但牆鐘時間與 cron 重疊風險增加，且無文件化監控。 | `sidecar/index.ts:331-502` | Medium |
+| M-29 | sidecar 以 `ctx.waitUntil` 執行完整同步。單季節流為 18×7s = **126 秒**，雙季假設為 37×7s = **259 秒**，再加網路時間。Worker subrequest 單／雙季為 **27／46**（含 6 次 football-data 與 1 次 ingest POST）；雙季 46 仍低於免費層 50，但牆鐘時間與 cron 重疊風險增加，且無文件化監控。 | `sidecar/index.ts:331-502` | Medium |
 
 ### 4.8 錯誤處理與可觀測性
 
@@ -361,17 +361,30 @@ D-10（M-04）已修復：
 
 - 賽季選擇改為 `apiFootballSeasonsForWindow`：回傳所有 `start`／`end`
   與 42 天視窗重疊的年份（含邊界日期），不再只取 `current` 或年份最大者。
-- 請求計畫以 `leagueId:season` 去重；同一 league id 被多個賽事引用時只發
-  一次，結果分配給所有引用該任務的賽事。重複的目錄賽季也收斂為一次請求。
-- 任一必要賽季失敗時，該賽事為 `partial`（其他賽季成功）或 `failed`
-  （全部失敗），不會誤報完整成功；成功賽季的 fixtures 仍寫入，且不推進
-  完整成功時間。所有重疊賽季都回合法空資料時仍是完整成功。
+- **請求去重與 fixture 歸屬是兩件事**：請求計畫以 `leagueId:season` 去重；
+  同一 league id 被多個賽事引用時只發一次，但結果會為每個引用該任務的
+  賽事各複製一份。`fixtures` 仍只有單一 `competition_id` 外鍵，現有 schema
+  **不支援**同一 fixture 的多重歸屬（沒有 fixture ↔ competition 關聯表）；
+  共用 league id 時會產生多列，各自指向不同賽事，而非共享一列。重複的
+  目錄賽季也收斂為一次請求。
+- 任一必要賽季失敗時，該賽事為 `partial`（其他賽季或供應商成功）或
+  `failed`（全部失敗），不會誤報完整成功；成功賽季的 fixtures 仍寫入，
+  且不推進完整成功時間。所有重疊賽季都回合法空資料時仍是完整成功。
 - 既有 fixture 身分與去重規則不變：同一場 fixture 由兩個重疊賽季回傳時，
   ingest 只存一列（`fixturesReceived` 仍反映兩個回應）。
-- 請求量：修復前單輪上限 1 + 19 = 20 次；修復後每個額外重疊賽季各加一次，
-  最壞 1 + 38 = 39 次/輪、4 輪 156 次/日，並多出 38 × 7 秒的節流等待。
-  額度治理（每日 ledger、保留量、預算不足拒絕執行）留待 Phase 1A-6。
+- 請求量：API-Football 單季為 1 + 19 = 20 次/輪（4 輪 80/日）；雙賽季
+  假設為 1 + 38 = 39 次/輪（4 輪 156/日）。156 只有在 19 個 league id
+  每輪都有兩個重疊賽季時成立，**不是絕對上限**，也不代表 provider 實際
+  用量。Worker subrequest 單／雙季為 27／46（含 6 次 football-data 與
+  1 次 ingest POST）；API-Football 節流間隔為 126／259 秒（18／37 個
+  7 秒間隔）。額度治理（每日 ledger、保留量、預算不足拒絕執行）留待
+  Phase 1A-6。
+- Payload 契約：結果上限由 50 調整為有界的
+  `MAX_MATCH_SYNC_RESULTS = 200`，高於雙賽季的 38 + 13 = 51 筆；每筆結果
+  仍限制 1,500 場 fixtures，ingest route 仍有 2 MB 大小防護。50 筆上限會
+  讓合法的雙賽季 payload 被 HTTP 400 拒絕。
 - 測試涵蓋跨年、賽季交界、邊界日期、多賽季重疊、無重疊、重複請求、
+  51 筆結果的 payload、兩賽季各自回傳不同 fixtures、必要賽季全部失敗、
   合法空資料、部分失敗、重複賽程與 sidecar → ingest → API 行為：
   `tests/matches/behavior/multi-season-requests.test.mjs`。
 

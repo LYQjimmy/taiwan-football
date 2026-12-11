@@ -35,6 +35,7 @@ before(async () => {
     "ingest",
     "apiRoute",
     "catalog",
+    "normalize",
   ]);
   previousToken = process.env.MATCHES_SIDECAR_TOKEN;
   process.env.MATCHES_SIDECAR_TOKEN = "test-sidecar-token";
@@ -353,6 +354,285 @@ test("one failed season makes the competition partial and blocks a full success 
     // A partial run must not claim a full success time or leak the provider error.
     assert.equal(body.last_synced_at, null);
     assert.notEqual(body.last_data_received_at, null);
+    assert.equal(JSON.stringify(body).includes("provider_quota"), false);
+  });
+});
+
+function twoSeasonWorstCasePayload() {
+  const results = [];
+  for (const competition of harness.modules.catalog.COMPETITIONS) {
+    // One API-Football result per league ID per overlapping season.
+    for (let index = 0; index < leagueIds(competition).length * 2; index += 1) {
+      results.push({
+        competitionId: competition.id,
+        provider: "api_football",
+        supported: true,
+        success: true,
+        fixtures: [],
+      });
+    }
+    results.push({
+      competitionId: competition.id,
+      provider: "football_data",
+      supported: Boolean(competition.footballDataCode),
+      success: true,
+      fixtures: [],
+    });
+  }
+  assert.equal(results.length, 51);
+  return {
+    startedAt: "2026-06-25T00:00:00.000Z",
+    completedAt: "2026-06-25T00:05:00.000Z",
+    windowFrom: "2026-06-25",
+    windowTo: "2026-08-06",
+    requestCounts: { apiFootball: 39, footballData: 6 },
+    results,
+  };
+}
+
+function postIngest(payload) {
+  return harness.modules.ingestRoute.POST(new Request(
+    "https://example.test/api/internal/matches-sidecar/ingest",
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer test-sidecar-token",
+      },
+      body: JSON.stringify(payload),
+    },
+  ));
+}
+
+test("a 51-result two-season payload is accepted instead of rejected as invalid", async () => {
+  // 19 API-Football league IDs x 2 overlapping seasons = 38 results, plus 13
+  // football-data results. The previous 50-result cap rejected this legal shape.
+  const payload = twoSeasonWorstCasePayload();
+  await withDatabase(async () => {
+    const response = await postIngest(payload);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.status, "succeeded");
+    assert.equal(body.fixturesReceived, 0);
+  });
+});
+
+test("the bounded payload contract accepts its result limit and rejects one more", () => {
+  const limit = harness.modules.normalize.MAX_MATCH_SYNC_RESULTS;
+  const base = twoSeasonWorstCasePayload();
+  const atLimit = {
+    ...base,
+    results: Array.from({ length: limit }, () => ({
+      competitionId: "cmp_premier_league",
+      provider: "api_football",
+      supported: true,
+      success: true,
+      fixtures: [],
+    })),
+  };
+  assert.equal(
+    harness.modules.normalize.parseMatchSyncPayload(atLimit).results.length,
+    limit,
+  );
+
+  assert.throws(
+    () => harness.modules.normalize.parseMatchSyncPayload({
+      ...atLimit,
+      results: [...atLimit.results, atLimit.results[0]],
+    }),
+    /invalid_sync_payload/,
+  );
+
+  // The per-result fixture guard is unchanged.
+  assert.throws(
+    () => harness.modules.normalize.parseMatchSyncPayload({
+      ...base,
+      results: [{
+        competitionId: "cmp_premier_league",
+        provider: "api_football",
+        supported: true,
+        success: true,
+        fixtures: Array.from(
+          { length: harness.modules.normalize.MAX_MATCH_SYNC_FIXTURES_PER_RESULT + 1 },
+          () => null,
+        ),
+      }],
+    }),
+    /invalid_sync_payload/,
+  );
+});
+
+test("two overlapping seasons for every league produce 51 results and distinct fixtures", async () => {
+  const seasons = [
+    apiFootballSeason({ year: 2024, start: "2024-07-01", end: "2026-06-30" }),
+    apiFootballSeason({ year: 2026, start: "2026-07-01", end: "2027-06-30" }),
+  ];
+  const leagueIdSet = new Set(
+    harness.modules.catalog.COMPETITIONS.flatMap(leagueIds),
+  );
+  const seasonsByLeague = Object.fromEntries(
+    [...leagueIdSet].map((leagueId) => [leagueId, seasons]),
+  );
+  const overrides = {
+    leagues: () => ({ body: apiFootballLeagues(leagueEntries(seasonsByLeague)) }),
+    fixtures: (url) => {
+      const leagueId = Number(url.searchParams.get("league"));
+      const season = Number(url.searchParams.get("season"));
+      const first = season === 2024;
+      return {
+        body: apiFootballFixtures([
+          fixture(
+            leagueId * 100 + (first ? 1 : 2),
+            leagueId,
+            first ? "2099-07-10T18:00:00.000Z" : "2099-08-10T18:00:00.000Z",
+          ),
+        ]),
+      };
+    },
+  };
+
+  await withDatabase(async ({ sqlite }) => {
+    let ingestSummary = null;
+    const { payload, result, calls } = await runSidecar(harness, {
+      now: new Date("2026-06-25T00:00:00.000Z"),
+      overrides,
+      requestIntervalMs: 0,
+      handler: async (url, init, call) => {
+        if (url.hostname === "sites.test") {
+          const response = await harness.modules.ingestRoute.POST(
+            new Request(call.url, {
+              method: "POST",
+              headers: init.headers,
+              body: init.body,
+            }),
+          );
+          ingestSummary = await response.clone().json();
+          return response;
+        }
+        return providerRouter(overrides)(url);
+      },
+    });
+
+    assert.equal(payload.results.length, 51);
+    assert.equal(result.apiFootballRequests, 39);
+    assert.equal(
+      calls.filter((call) => call.pathname === "/fixtures").length,
+      38,
+    );
+
+    const premier = payload.results.filter(
+      (item) =>
+        item.competitionId === "cmp_premier_league" &&
+        item.provider === "api_football",
+    );
+    assert.equal(premier.length, 2);
+    assert.equal(premier[0].fixtures.length, 1);
+    assert.equal(premier[1].fixtures.length, 1);
+    assert.notEqual(
+      premier[0].fixtures[0].providerFixtureId,
+      premier[1].fixtures[0].providerFixtureId,
+    );
+    assert.notEqual(
+      premier[0].fixtures[0].kickoffAt,
+      premier[1].fixtures[0].kickoffAt,
+    );
+
+    assert.equal(ingestSummary.ok, true);
+    assert.equal(ingestSummary.status, "succeeded");
+    assert.equal(ingestSummary.fixturesReceived, 38);
+    assert.equal(countRows(sqlite, "fixtures"), 38);
+
+    const response = await harness.modules.apiRoute.GET(
+      new Request("https://example.test/api/matches?competition=premier-league"),
+    );
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(body.fixtures.length, 2);
+    assert.equal(body.last_synced_at !== null, true);
+    assert.equal(body.last_data_received_at, body.last_synced_at);
+
+    const state = sqlite.prepare(
+      "SELECT * FROM competition_sync_state WHERE competition_id = ?",
+    ).get("cmp_premier_league");
+    assert.equal(state.last_attempt_status, "succeeded");
+    assert.equal(state.last_succeeded_at, state.last_data_received_at);
+  });
+});
+
+test("every required season failing marks the competition failed without a success time", async () => {
+  // Euro has no football-data fallback, so both API-Football seasons failing
+  // means every supported result for the competition failed.
+  const euro = harness.modules.catalog.COMPETITIONS.find(
+    (competition) => competition.id === "cmp_euro_championship",
+  );
+  const euroLeagueId = leagueIds(euro)[0];
+  const seasons = [
+    apiFootballSeason({ year: 2024, start: "2024-07-01", end: "2026-06-30" }),
+    apiFootballSeason({ year: 2026, start: "2026-07-01", end: "2027-06-30" }),
+  ];
+  const overrides = {
+    leagues: () => ({ body: apiFootballLeagues(leagueEntries({ [euroLeagueId]: seasons })) }),
+    fixtures: () => ({
+      status: 429,
+      body: apiFootballFixtures([], { errors: { requests: "rate limit reached" } }),
+    }),
+  };
+
+  await withDatabase(async ({ sqlite }) => {
+    let ingestSummary = null;
+    const { payload } = await runSidecar(harness, {
+      now: new Date("2026-06-25T00:00:00.000Z"),
+      overrides,
+      requestIntervalMs: 0,
+      handler: async (url, init, call) => {
+        if (url.hostname === "sites.test") {
+          const response = await harness.modules.ingestRoute.POST(
+            new Request(call.url, {
+              method: "POST",
+              headers: init.headers,
+              body: init.body,
+            }),
+          );
+          ingestSummary = await response.clone().json();
+          return response;
+        }
+        return providerRouter(overrides)(url);
+      },
+    });
+
+    const euroResults = payload.results.filter(
+      (item) =>
+        item.competitionId === "cmp_euro_championship" &&
+        item.provider === "api_football",
+    );
+    assert.equal(euroResults.length, 2);
+    assert.equal(euroResults.every((item) => item.success === false), true);
+    assert.equal(
+      euroResults.every((item) => item.errorClass === "provider_quota"),
+      true,
+    );
+
+    assert.equal(ingestSummary.ok, true);
+    assert.equal(ingestSummary.status, "partial");
+    assert.equal(ingestSummary.competitionsFailed, 1);
+    assert.equal(ingestSummary.fixturesReceived, 0);
+
+    const state = sqlite.prepare(
+      "SELECT * FROM competition_sync_state WHERE competition_id = ?",
+    ).get("cmp_euro_championship");
+    assert.equal(state.last_attempt_status, "failed");
+    assert.equal(state.last_succeeded_at, null);
+    assert.equal(state.last_data_received_at, null);
+
+    const response = await harness.modules.apiRoute.GET(
+      new Request("https://example.test/api/matches?competition=euro"),
+    );
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.fixtures, []);
+    assert.equal(body.last_synced_at, null);
+    assert.equal(body.last_data_received_at, null);
     assert.equal(JSON.stringify(body).includes("provider_quota"), false);
   });
 });

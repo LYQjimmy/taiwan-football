@@ -100,11 +100,16 @@ D-10 (M-04) are fixed. Their cases moved to `behavior/` and now run in CI:
   one (D-10/M-04). Exact boundary dates are inclusive, a window inside one
   season still makes one request, and seasons that do not overlap are never
   requested. Duplicate catalog years and league IDs shared by two competitions
-  collapse into one request; the result is attributed to every competition that
-  references it. A legal empty response from all seasons is a full success,
-  a fixture returned by two overlapping seasons is stored once, and one failed
-  season makes the competition `partial` with no full-success time while the
-  other season's fixtures still reach `/api/matches`.
+  collapse into one **request-plan** entry; each referencing competition still
+  receives its own result copy. That is not multi-attribution: `fixtures` has a
+  single `competition_id`, so a genuinely shared fixture is stored once per
+  competition and the schema has no fixture ↔ competition link table. A legal
+  empty response from all seasons is a full success, a fixture returned by two
+  overlapping seasons is stored once, and one failed season makes the
+  competition `partial` with no full-success time while the other season's
+  fixtures still reach `/api/matches`. The suite also covers a 51-result
+  two-season payload (38 API-Football + 13 football-data), distinct fixtures
+  from each season, and every required season failing.
 * `behavior/team-identity-shortname.test.mjs` — full name beats short name,
   Unicode/umlauts/affixes normalise, provider IDs and Chinese translations are
   preserved, replay is idempotent.
@@ -243,13 +248,22 @@ The classifier has its own positive/negative unit tests in
   optional third argument so the offline end-to-end case can fan out to seven
   mocked leagues without waiting; no production caller passes it.
 * **Multi-season overlap multiplies provider requests.** Before D-10 a round
-  issued at most 1 `/leagues` + 19 `/fixtures` = 20 requests. Requesting every
-  overlapping season adds one request per additional season per league ID:
-  with two overlapping seasons everywhere the worst case is 1 + 38 = 39 per
-  round, i.e. up to 156/day if all four scheduled rounds hit it, and 38 × 7 s
-  of pacing before the last response. The planner de-duplicates identical
-  league/season pairs but has no daily ledger, remaining-quota check or
-  budget-refusal behaviour; full quota governance remains Phase 1A-6.
+  issued 1 `/leagues` + 19 `/fixtures` = 20 API-Football requests. Requesting
+  every overlapping season adds one request per additional season per league
+  ID: with two overlapping seasons everywhere it is 1 + 38 = 39 per round,
+  i.e. 156/day if all four rounds hit that shape. 156 is a **double-season
+  assumption, not an absolute cap**: the planner has no hard season-count
+  limit, so more overlapping catalog years would add more requests. Counting
+  the 6 football-data calls and the ingest POST, Worker subrequests are 27
+  (single season) / 46 (double); pacing is 126 s / 259 s (18 / 37 gaps of
+  7 s). The planner de-duplicates identical league/season pairs but has no
+  daily ledger, remaining-quota check or budget-refusal behaviour; full quota
+  governance remains Phase 1A-6.
+* **The payload result cap is bounded, not 50.** `parseMatchSyncPayload`
+  accepts up to `MAX_MATCH_SYNC_RESULTS = 200` results; the previous 50-result
+  cap rejected the legal two-season shape of 38 API-Football + 13
+  football-data = 51 results with HTTP 400. Each result still allows at most
+  1,500 fixtures and the ingest route still enforces its 2 MB body limit.
 * The D1 shim is not real D1: it covers the SQL used by ingest, not network
   errors, throttling or a real remote migration.
 * No workerd/Wrangler coverage: `cron`, Cloudflare bindings and `wrangler dev`
