@@ -38,7 +38,7 @@ export default async function NewsDetailPage({ params }: Props) {
         <Link className="news-back" href="/transfer-news">← 回到轉會＆重大新聞</Link>
         <p className="news-detail__lead">{article.summary}</p>
         {article.transfer ? <dl className="transfer-facts">
-          <div><dt>目前狀態</dt><dd>{article.transfer.status ?? "未標示"}</dd></div>
+          <div><dt>{article.transfer.outcome && article.transfer.outcome !== "pending" ? "曾達進度" : "目前狀態"}</dt><dd>{article.transfer.status ?? "未標示"}</dd></div>
           <div><dt>原球隊</dt><dd>{article.transfer.from_club ?? "來源未提及"}</dd></div>
           <div><dt>目標球隊</dt><dd>{article.transfer.to_club ?? "來源未提及"}</dd></div>
           <div><dt>結果</dt><dd>{article.transfer.outcome ?? "進行中"}</dd></div>

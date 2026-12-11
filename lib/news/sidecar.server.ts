@@ -231,13 +231,14 @@ export async function prepareSidecarCycle(value: unknown, database?: D1Database)
 class PrecomputedProvider implements AIProvider {
   readonly provider = "gemini";
   readonly model = GEMINI_NEWS_MODEL;
-  private articleIndex = 0;
-  constructor(private readonly analysis: RawPostAnalysis, private readonly analysisUsage: AIUsage, private readonly articles: ArticleByIndex[]) {}
+  constructor(private readonly analysis: RawPostAnalysis, private readonly analysisUsage: AIUsage, private readonly articles: ArticleByIndex[], private readonly writerError?: AIProviderError) {}
   async analyzeRawPost(): Promise<{ value: RawPostAnalysis; usage: AIUsage }> { return { value: this.analysis, usage: this.analysisUsage }; }
   async writeArticle(input: { event: EventCandidateProposal; assertions: AssertionForArticle[] }): Promise<{ value: ArticleProposal; usage: AIUsage }> {
-    void input.event;
-    const article = this.articles[this.articleIndex++];
-    if (!article || article.event_index !== this.articleIndex - 1) throw new AIProviderError("schema_invalid", false);
+    if (this.writerError) throw this.writerError;
+    // A skipped candidate still occupies its original slot. Never consume its article for another event.
+    const index = this.analysis.event_candidates.indexOf(input.event);
+    const article = this.articles[index];
+    if (!article || article.event_index !== index) throw new AIProviderError("schema_invalid", false);
     const ids = article.used_assertion_indexes.map((index) => input.assertions[index]?.assertion_id);
     if (ids.some((id) => !id)) throw new AIProviderError("schema_invalid", false);
     return { value: parseArticleProposal({ title: article.title, summary: article.summary, used_assertion_ids: ids }), usage: article.usage };
@@ -290,6 +291,15 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
     if (result.error !== null) {
       const error = safeError(result.error);
       const providerError = new AIProviderError(error.error_class, error.retryable, { httpStatus: error.http_status, googleCode: error.google_code, googleStatus: error.google_status });
+      // The worker can finish its analysis before drafting fails. Revalidate
+      // that evidence through the same staging path as the Sites provider.
+      if (result.analysis != null) {
+        const analysis = parseRawPostAnalysis(result.analysis);
+        if (!Array.isArray(result.articles) || result.articles.length !== 0) throw new Error("schema_invalid");
+        const provider = new PrecomputedProvider(analysis, usage(result.usage), [], providerError);
+        await processRevision(database, pending, provider, summary, { runId, retryCount: pending.retry_count });
+        continue;
+      }
       await markRun(database, runId, error.retryable ? "retryable" : "needs_review", {
         errorClass: providerError.persistedClass(), retryCount: error.retryable ? pending.retry_count + 1 : pending.retry_count,
       });
@@ -303,7 +313,7 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
     const enforced = enforceAnalysisInvariants(input, analysis);
     const expected = enforced.decision === "keep" && enforced.assertions.length > 0 ? enforced.event_candidates.length : 0;
     if (articles.length !== expected || articles.some((article, index) => article.event_index !== index)) throw new Error("schema_invalid");
-    const provider = new PrecomputedProvider(analysis, usage(result.usage), articles);
+    const provider = new PrecomputedProvider(enforced, usage(result.usage), articles);
     await processRevision(database, pending, provider, summary, { runId, retryCount: pending.retry_count });
   }
   const now = new Date().toISOString();

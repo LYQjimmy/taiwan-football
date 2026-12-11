@@ -53,6 +53,8 @@ export function enforceAnalysisInvariants(input: RawPostAIInput, proposal: RawPo
 
   const normalizedEvents = proposal.event_candidates.map((event): EventCandidateProposal => {
     if (event.transfer_status === "here_we_go") {
+      // Revalidating an already normalized sidecar candidate preserves its identity.
+      if (event.official_basis === null && event.transfer_outcome !== null) return event;
       return { ...event, official_basis: null, transfer_outcome: event.transfer_outcome ?? "pending" };
     }
     if (event.official_basis === "first_party_official") {
