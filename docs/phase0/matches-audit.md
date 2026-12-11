@@ -231,8 +231,8 @@ preliminary／knockout 缺號碼亦不合併）。同一批資料先做雙向候
 改變；若既有列在同批被精確 provider ID 更新輪次或時間，跨供應商候選必須
 同時符合更新後的證據，不得只依舊 snapshot 綁定。開賽時間權威仍屬
 primary provider，`provider_updated_at` 只由實際套用的排程更新推進，
-避免舊訊息覆寫已確認改期；`last_synced_at`／`updated_at` 仍可能被舊批次
-回退，留待 D-08。
+避免舊訊息覆寫已確認改期；`last_synced_at`／`updated_at` 於 Phase 1A-4
+改為只前進，舊批次不能再回退（公開的 per-competition 同步時間仍待 D-08）。
 Schema 仍缺明確賽季欄位、provider 提供的更新時間與待人工檢視佇列，
 提案見 [`matches-fixture-identity-proposal.md`](./matches-fixture-identity-proposal.md)，
 本次未執行 migration。
@@ -304,7 +304,43 @@ D-01（M-27）、D-06（M-11）與 D-09（M-30）已修復，測試移至
   `fixture_sync_runs` 內，公開 API 不輸出內部錯誤字串。
 - 僅 `partial` 的批次可能不更新公開 `last_synced_at`（成功場次照常寫入），
   此顯示層問題留待 D-08（per-competition last sync）處理。
-- D-07（M-33）、D-08（M-19）、D-10（M-04）仍維持可重現。
+- D-07（M-33）已於 Phase 1A-4 修復，測試移至
+  `tests/matches/behavior/public-error-caching.test.mjs`。
+- D-08（M-19）的時間戳回退部分已於 Phase 1A-4 修復（見 4.8.2）；公開的
+  per-competition `last_synced_at` 因 schema 不足仍標記為阻塞，維持可重現。
+- D-10（M-04）仍維持可重現。
+
+#### 4.8.2 修復狀態（Phase 1A-4）
+
+D-07（M-33）已修復：`/api/matches` 在 `unavailable` 時回傳
+`cache-control: no-store`，不再附帶 `max-age`／`s-maxage`／
+`stale-while-revalidate`；正常成功回應仍保留
+`public, max-age=300, s-maxage=900, stale-while-revalidate=3600`。賽事頁面
+本身維持 `no-store`（含可正常渲染與 DB 不可用兩種情況），400 也維持
+`no-store`，最終 Cloudflare Worker 回應未被覆寫。測試涵蓋 route handler、
+頁面渲染與 Worker 最終標頭：
+`tests/matches/behavior/public-error-caching.test.mjs`。
+
+D-08（M-19）分成兩部分：
+
+- **已修復（無需 schema）**：`fixtures.last_synced_at`、
+  `fixtures.updated_at` 與 `competitions.updated_at` 改為單調前進，重送舊批次
+  不會再讓時間回退。`competitions.updated_at` 的兩個寫入端格式不同
+  （migration seed 用 SQLite `CURRENT_TIMESTAMP` 的空格格式，ingest 用 ISO
+  8601 的 `T`／`Z`），因此改用 `julianday()` 正規化後比較，不再直接比字串
+  （R-01）；混格式、舊批次、新批次與相同瞬間的測試見
+  `tests/matches/behavior/competition-timestamp-format.test.mjs`，fixture
+  時間戳測試見
+  `tests/matches/behavior/fixture-timestamps-monotonic.test.mjs`。
+- **仍阻塞（需 schema）**：公開頁面與 API 的 `last_synced_at` 仍是全域最近
+  一次成功 run，無法表達「本賽事最後一次完整成功（含合法空資料）」。
+  `fixture_sync_runs` 沒有 competition 關聯、`fixtures.last_synced_at` 對空資料
+  沒有列、`competitions.updated_at` 又有 migration 預設值，皆不能直接替代。
+  最小方案為新增 `competition_sync_state` 表（`last_attempted_at`、
+  `last_succeeded_at`、`last_attempt_status`、`last_error_summary`），提案與
+  語意見 [`matches-per-competition-sync-proposal.md`](./matches-per-competition-sync-proposal.md)。
+  本階段**未新增或修改 migration**，缺陷清單保留 D-08 並標記
+  `awaiting schema: competition_sync_state`。
 
 ### 4.9 D1 schema 與 migration
 

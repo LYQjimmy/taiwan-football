@@ -11,20 +11,14 @@
 
 export const CASES = [
   {
-    id: "D-07",
-    audit: "M-33",
-    title: "503 degradation response keeps public cache headers",
-    file: "tests/matches/defects/d07-public-503-cache.test.mjs",
-    expect: {
-      kind: "assertion",
-      pattern: /expected no-store on a 503 response/,
-    },
-  },
-  {
     id: "D-08",
     audit: "M-19",
     title: "last synced timestamp is global instead of per competition",
     file: "tests/matches/defects/d08-last-synced-per-competition.test.mjs",
+    // Still red by design: per-competition last sync needs a schema change.
+    // The migration is proposed, not applied; see
+    // docs/phase0/matches-per-competition-sync-proposal.md.
+    blocked: "awaiting schema: competition_sync_state (proposal only, no migration applied)",
     expect: {
       kind: "assertion",
       pattern: /LaLiga must report its own last sync/,

@@ -40,6 +40,8 @@ type FixtureRow = {
   round: string | null;
   primary_provider: FixtureProvider;
   provider_updated_at: string | null;
+  last_synced_at: string;
+  updated_at: string;
 };
 
 function providerKey(provider: FixtureProvider, providerId: string) {
@@ -78,7 +80,16 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
           api_football_id = excluded.api_football_id,
           football_data_code = excluded.football_data_code,
           logo_url = excluded.logo_url,
-          updated_at = excluded.updated_at
+          -- An older batch must not move the catalogue timestamp backwards.
+          -- The two producers use different formats (migration seeds SQLite's
+          -- space-separated CURRENT_TIMESTAMP, ingest writes ISO 8601 with T/Z),
+          -- so a raw string comparison is wrong: T sorts after a space.
+          -- julianday() normalises both before comparing.
+          updated_at = CASE
+            WHEN julianday(excluded.updated_at) > julianday(competitions.updated_at)
+              THEN excluded.updated_at
+            ELSE competitions.updated_at
+          END
       `).bind(
         competition.id,
         competition.slug,
@@ -120,7 +131,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
   const fixtureRows = (await database.prepare(`
     SELECT fixture_id, api_football_fixture_id, football_data_match_id,
       competition_id, home_team_id, away_team_id, kickoff_at, status, round,
-      primary_provider, provider_updated_at
+      primary_provider, provider_updated_at, last_synced_at, updated_at
     FROM fixtures
     WHERE kickoff_at >= ? OR (status IN ('postponed','cancelled','suspended') AND kickoff_at >= ?)
   `).bind(
@@ -476,6 +487,8 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
         round: incoming.round,
         primary_provider: incoming.provider,
         provider_updated_at: now,
+        last_synced_at: now,
+        updated_at: now,
       };
       statements.push(
         database.prepare(`
@@ -537,6 +550,15 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       const nextProviderUpdatedAt = applySchedule
         ? now
         : fixture.provider_updated_at;
+      // Sync timestamps only move forward. Replaying an older batch after a
+      // newer run must not make the stored row look freshly or poorly synced.
+      const completedMs = Date.parse(now);
+      const nextLastSyncedAt = Date.parse(fixture.last_synced_at) > completedMs
+        ? fixture.last_synced_at
+        : now;
+      const nextUpdatedAt = Date.parse(fixture.updated_at) > completedMs
+        ? fixture.updated_at
+        : now;
       statements.push(
         database.prepare(`
           UPDATE fixtures
@@ -552,8 +574,8 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
           nextRound,
           nextPrimaryProvider,
           nextProviderUpdatedAt,
-          now,
-          now,
+          nextLastSyncedAt,
+          nextUpdatedAt,
           fixture.fixture_id,
         ),
       );
@@ -564,6 +586,8 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       fixture.round = nextRound;
       fixture.primary_provider = nextPrimaryProvider;
       fixture.provider_updated_at = nextProviderUpdatedAt;
+      fixture.last_synced_at = nextLastSyncedAt;
+      fixture.updated_at = nextUpdatedAt;
     }
 
     fixturesByProvider.set(externalKey, fixture);
