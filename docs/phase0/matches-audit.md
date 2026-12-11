@@ -325,7 +325,12 @@ D-08（M-19）分成兩部分：
 
 - **已修復（無需 schema）**：`fixtures.last_synced_at`、
   `fixtures.updated_at` 與 `competitions.updated_at` 改為單調前進，重送舊批次
-  不會再讓時間回退；測試見
+  不會再讓時間回退。`competitions.updated_at` 的兩個寫入端格式不同
+  （migration seed 用 SQLite `CURRENT_TIMESTAMP` 的空格格式，ingest 用 ISO
+  8601 的 `T`／`Z`），因此改用 `julianday()` 正規化後比較，不再直接比字串
+  （R-01）；混格式、舊批次、新批次與相同瞬間的測試見
+  `tests/matches/behavior/competition-timestamp-format.test.mjs`，fixture
+  時間戳測試見
   `tests/matches/behavior/fixture-timestamps-monotonic.test.mjs`。
 - **仍阻塞（需 schema）**：公開頁面與 API 的 `last_synced_at` 仍是全域最近
   一次成功 run，無法表達「本賽事最後一次完整成功（含合法空資料）」。

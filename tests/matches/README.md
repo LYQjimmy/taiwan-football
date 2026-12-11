@@ -40,6 +40,13 @@ Their cases moved to `behavior/` and now run in CI:
   run advances them, replaying an older batch cannot lower them, a first
   (older) batch still records its own time, and a stale batch cannot revert a
   newer round or kickoff either.
+* `behavior/competition-timestamp-format.test.mjs` — `competitions.updated_at`
+  compares mixed timestamp formats safely (R-01): a seeded SQLite
+  `CURRENT_TIMESTAMP` value (`YYYY-MM-DD HH:MM:SS`) and an ingest ISO 8601
+  value (`YYYY-MM-DDTHH:MM:SS.sssZ`) are normalised before comparison, so an
+  earlier ISO time cannot beat a later SQLite time on the same day, an older
+  batch cannot lower a newer value, a newer batch still advances it, and the
+  same instant in a different format keeps its stored representation.
 
 * `behavior/provider-application-errors.test.mjs` — API-Football's HTTP 200
   `errors` payload is classified instead of being treated as success (D-01):

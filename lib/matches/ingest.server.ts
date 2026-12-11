@@ -81,8 +81,13 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
           football_data_code = excluded.football_data_code,
           logo_url = excluded.logo_url,
           -- An older batch must not move the catalogue timestamp backwards.
+          -- The two producers use different formats (migration seeds SQLite's
+          -- space-separated CURRENT_TIMESTAMP, ingest writes ISO 8601 with T/Z),
+          -- so a raw string comparison is wrong: T sorts after a space.
+          -- julianday() normalises both before comparing.
           updated_at = CASE
-            WHEN excluded.updated_at > competitions.updated_at THEN excluded.updated_at
+            WHEN julianday(excluded.updated_at) > julianday(competitions.updated_at)
+              THEN excluded.updated_at
             ELSE competitions.updated_at
           END
       `).bind(
