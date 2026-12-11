@@ -1,6 +1,7 @@
-# Matches per-competition sync state — proposal (Phase 1A-4)
+# Matches per-competition sync state — implemented (Phase 1A-4b)
 
-Status: **proposal only. No schema change and no migration is implemented.**
+Status: **implemented as additive migration `0003_competition_sync_state.sql`.
+No remote migration was executed and existing rows were not backfilled.**
 
 Audit reference: [`matches-audit.md`](./matches-audit.md) M-19 (defect D-08).
 
@@ -36,7 +37,7 @@ There is also no place to record the **attempt** itself (failed or partial), so
 operators and the public page cannot distinguish "never synced", "last attempt
 failed" and "synced stale".
 
-## Minimal schema proposal
+## Implemented schema (migration 0003)
 
 One additive table, no change to existing columns and no backfill:
 
@@ -45,6 +46,7 @@ CREATE TABLE `competition_sync_state` (
   `competition_id` text PRIMARY KEY NOT NULL,
   `last_attempted_at` text,
   `last_succeeded_at` text,
+  `last_data_received_at` text,
   `last_attempt_status` text,
   `last_error_summary` text,
   `updated_at` text DEFAULT CURRENT_TIMESTAMP NOT NULL,
@@ -54,15 +56,18 @@ CREATE TABLE `competition_sync_state` (
 );
 ```
 
-Drizzle equivalent (for the record, not added):
+Drizzle equivalent in `db/schema.ts`:
 
 ```ts
 export const competitionSyncState = sqliteTable(
   "competition_sync_state",
   {
-    competitionId: text("competition_id").primaryKey(),
+    competitionId: text("competition_id")
+      .primaryKey()
+      .references(() => competitions.competitionId),
     lastAttemptedAt: text("last_attempted_at"),
     lastSucceededAt: text("last_succeeded_at"),
+    lastDataReceivedAt: text("last_data_received_at"),
     lastAttemptStatus: text("last_attempt_status"),
     lastErrorSummary: text("last_error_summary"),
     updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
@@ -76,7 +81,7 @@ export const competitionSyncState = sqliteTable(
 );
 ```
 
-Both timestamp columns are nullable on purpose: `NULL` means "no such event
+All observation columns are nullable on purpose: `NULL` means "no such event
 has ever been recorded". Nullable columns avoid the `competitions.updated_at`
 mistake where a `DEFAULT CURRENT_TIMESTAMP` makes a never-synced row look
 synced.
@@ -88,33 +93,46 @@ synced.
 | `last_attempted_at` | Any supported result exists for the competition in a completed run. | The competition has no supported result in the payload. |
 | `last_attempt_status` | Same as above: `succeeded` only when **every** supported result for that competition succeeded (`errors: []` and an empty `response` still counts), `partial` when some succeeded, `failed` when none did. | Never-synced competitions keep `NULL`. |
 | `last_succeeded_at` | Only on `succeeded`. Includes a legitimate empty result, because success is about the response, not the row count. | Partial, failed, provider errors, quota, auth, timeouts. |
+| `last_data_received_at` | On a full or partial success, i.e. at least one supported result produced a valid (possibly empty) response. | Failed-only runs, provider errors, quota, auth, timeouts. A newer failure leaves the previous data time intact. |
 | `last_error_summary` | Internal reasons for `partial` / `failed`, same shape as `fixture_sync_runs.error_summary`. | `succeeded`. |
 
-Write rules:
+Write rules (implemented as one atomic `INSERT ... ON CONFLICT DO UPDATE`):
 
-* `last_attempted_at = MAX(existing, run.completedAt)` so a replayed older
-  batch cannot move it backwards.
-* `last_succeeded_at = MAX(existing, run.completedAt)` **and only when the
-  competition is `succeeded`**. A failed or partial run never touches it.
-* `last_attempt_status` and `last_error_summary` follow the newest attempted
-  time, not the newest success, so operators see the latest outcome. A replayed
-  older batch must not overwrite a newer attempt or its status.
+* Only a **strictly newer** `completedAt` may change the row. An older batch,
+  a replay and an equal-timestamp conflict keep the first committed outcome,
+  so the status and its timestamps never flip or regress.
+* A newer attempt always updates `last_attempted_at`, `last_attempt_status`,
+  `last_error_summary` and `updated_at`.
+* `last_succeeded_at` advances only when the newer attempt is a full success.
+  A newer partial or failed attempt keeps the previous success time.
+* `last_data_received_at` advances on a newer full or partial success; a newer
+  failure keeps the previous data time.
+* Comparisons use `julianday()` so SQLite `CURRENT_TIMESTAMP` and ISO 8601
+  strings are normalised (R-01).
+* The state statement is appended after every fixture and run statement, so a
+  state row is never committed before the data it describes. `runBatches`
+  sends statements in chunks of 75 in order, and the state statements trail the
+  data statements, so a failed chunk before them prevents the state update; the
+  batch containing data plus its state statements is atomic.
 
-This matches the D-08 rules already encoded in
-`tests/matches/defects/d08-last-synced-per-competition.test.mjs`, which then
-moves to `tests/matches/behavior/` unchanged.
+This matches the D-08 rules in
+`tests/matches/behavior/per-competition-last-synced.test.mjs` and the extended
+cases in `tests/matches/behavior/per-competition-sync-state.test.mjs`.
 
 ### Read path
 
-`lib/matches/public.server.ts` becomes a `LEFT JOIN` (or a second PK lookup)
-on `competition_sync_state` and returns `last_succeeded_at` as
-`last_synced_at`. `last_attempt_status` and `last_error_summary` stay internal,
-like `fixture_sync_runs.error_summary` today.
+`lib/matches/public.server.ts` uses a `LEFT JOIN` on `competition_sync_state`
+and returns `last_succeeded_at` as `last_synced_at`, plus
+`last_data_received_at` as `last_data_received_at`. `last_attempt_status` and
+`last_error_summary` stay internal, like `fixture_sync_runs.error_summary`
+today; the API response never serializes them.
 
 The page keeps its `unavailable` state for a database outage. A competition
-with `last_succeeded_at IS NULL` renders "尚未同步" (or the existing empty
-state) rather than borrowing another competition's timestamp or the migration
-time.
+with `last_succeeded_at IS NULL` renders "完整同步：尚未同步" and the empty
+state explains that the first full sync has not completed, rather than
+borrowing another competition's timestamp or the migration time. The page shows
+`完整同步` and `資料更新` as separate labels so a partial run cannot make a
+stale full success look fresh.
 
 ### Migration and backfill
 
@@ -127,9 +145,13 @@ time.
   `NULL` until their next full success and are labelled "尚未同步" until then.
   This is intentionally conservative: no fabricated timestamps.
 * Rollout order: apply the migration (local first, remote only with explicit
-  human authorization), deploy ingest and read paths together, then delete the
-  D-08 entry from `scripts/lib/matches-defect-cases.mjs` and move the test to
-  `behavior/`.
+  human authorization), then deploy ingest and read paths together. Phase 1A-4b
+  already deleted the D-08 entry from `scripts/lib/matches-defect-cases.mjs`
+  and moved the regression to `tests/matches/behavior/per-competition-last-synced.test.mjs`;
+  the code queries `competition_sync_state` directly, so the migration must be
+  applied before the updated read path is deployed; if the table is missing the
+  read fails into the existing `unavailable` state rather than borrowing a
+  timestamp.
 
 ### Rejected alternatives
 
@@ -146,7 +168,8 @@ time.
 
 ## What Phase 1A-4 fixed without a schema change
 
-The timestamp half of D-08 is independent of the missing table and is fixed:
+The timestamp half of D-08 is independent of the table and was fixed in
+Phase 1A-4:
 
 * `fixtures.last_synced_at` and `fixtures.updated_at` now only move forward.
   Replaying an older batch after a newer run no longer lowers them.
@@ -156,10 +179,18 @@ The timestamp half of D-08 is independent of the missing table and is fixed:
 These are covered by
 `tests/matches/behavior/fixture-timestamps-monotonic.test.mjs`.
 
-## Blocked remainder
+## Verification
 
-The public per-competition `last_synced_at` stays run-global and D-08 remains
-reproducible until the migration above is approved and applied. The defect
-runner marks the case `blocked: awaiting schema: competition_sync_state`, and
-`lib/matches/public.server.ts` carries the reason inline. No migration file is
-added by this phase.
+* `tests/matches/behavior/per-competition-last-synced.test.mjs` — the original
+  D-08 regression (per-competition success, partial, empty data, never synced,
+  replay).
+* `tests/matches/behavior/per-competition-sync-state.test.mjs` — attempt,
+  data and success fields; cross-competition isolation; older/equal timestamps;
+  replay; batch failure rollback; statement ordering.
+* `tests/matches/behavior/migration-competition-sync-state.test.mjs` — fresh
+  database and 0000–0002 upgrade, table shape, CHECK, FK, no backfill.
+* `tests/matches/behavior/sync-state-page.test.mjs` — page labels, never-synced
+  copy, internal fields absent from HTML.
+
+No remote migration was executed in this phase, and D-10 (M-04) remains
+reproducible.
