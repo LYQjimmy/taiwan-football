@@ -1,6 +1,6 @@
 import "server-only";
 
-import { PUBLIC_EVENT, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
+import { PENDING_ARTICLE, PUBLIC_EVENT, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
 import { getD1 } from "../../db";
 import { AIProviderError, GeminiProvider } from "../ai/gemini.server";
 import {
@@ -195,7 +195,7 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
   const { action, selected, conflicts } = assessPublication(existing, event, row.source_published_at, candidates, row.caption_raw ?? "");
   // Even a link to a needs_review assertion closes PUBLIC_EVENT. Leave ignored
   // input on its own processing run, without changing the current publication.
-  if (action === "ignore") return { eventId, existing, blocked: false, publish: false };
+  if (action === "ignore") return { eventId, existing, blocked: false, publish: false, material: false };
   const blocked = needsReview || action === "conflict" || action === "review";
   const statements: D1PreparedStatement[] = [];
   if (!existing) {
@@ -218,9 +218,15 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
         .bind(now, eventId),
     );
   }
+  const material = existing && event.category === "transfer" && (
+    (event.transfer_outcome && event.transfer_outcome !== "pending" && event.transfer_outcome !== existing.transfer_outcome) ||
+    (existing.transfer_status && retainedProgress(existing, event) !== existing.transfer_status) ||
+    (event.bid_status && event.bid_status !== "none" && event.bid_status !== existing.bid_status) ||
+    (event.agreement_scope && event.agreement_scope !== "unknown" && event.agreement_scope !== existing.agreement_scope)
+  );
   for (const [index, assertion] of selected.entries()) {
     const disputed = conflicts.has(assertion.assertion_id);
-    const role = disputed ? "contradicting" : blocked ? "needs_review" : !existing && index === 0 ? "primary" : "corroborating";
+    const role = disputed ? "contradicting" : blocked ? "needs_review" : material ? "pending_revision" : !existing && index === 0 ? "primary" : "corroborating";
     statements.push(database.prepare(`INSERT OR IGNORE INTO event_sources (
       event_id, raw_post_id, assertion_id, source_role, merge_confidence, added_at
     ) VALUES (?, ?, ?, ?, ?, ?)`).bind(eventId, row.raw_post_id, assertion.assertion_id, role, 1, now));
@@ -237,10 +243,10 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
     }
   }
   if (statements.length && (await database.batch(statements)).some(result => !result.success)) throw new Error("event_link_failed");
-  return { eventId, existing, blocked, publish: !blocked && action === "publish" };
+  return { eventId, existing, blocked, material: Boolean(material), publish: !blocked && action === "publish" };
 }
 
-async function persistArticle(database: D1Database, row: PendingRevision, previous: ExistingEvent | null, eventId: string, event: EventCandidateProposal, assertions: AssertionForArticle[], provider: AIProvider): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
+async function persistArticle(database: D1Database, row: PendingRevision, previous: ExistingEvent | null, material: boolean, eventId: string, event: EventCandidateProposal, assertions: AssertionForArticle[], provider: AIProvider): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
   const proposal = await provider.writeArticle({ event, assertions });
   const allowedIds = new Set(assertions.map((assertion) => assertion.assertion_id));
   if (!proposal.value.used_assertion_ids.length || proposal.value.used_assertion_ids.some((id) => !allowedIds.has(id))) {
@@ -266,8 +272,8 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
   // Recheck after generation, inside the same D1 batch as the revision and public facts.
   // Every dependent write requires this fresh revision ID. A closed gate leaves no new version.
   const gate = `EXISTS (SELECT 1 FROM news_events e WHERE e.event_id = ? AND ${PUBLIC_EVENT}
-    AND e.last_source_published_at = ?)`;
-  const guard = [eventId, previous?.last_source_published_at ?? row.source_published_at];
+    AND e.last_source_published_at = ? AND NOT EXISTS (${PENDING_ARTICLE} AND (held.revision_id <> ? OR ? = 0)))`;
+  const guard = [eventId, previous?.last_source_published_at ?? row.source_published_at, row.revision_id, material ? 1 : 0];
   const installed = "EXISTS (SELECT 1 FROM article_revisions WHERE article_revision_id = ?)";
   const statements = [
     existing
@@ -303,6 +309,10 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
       event.transfer_fee ? JSON.stringify(event.transfer_fee) : null, event.contract_length, event.event_proposition,
       row.source, row.source, now, eventId, revisionId,
     ),
+    database.prepare(`UPDATE event_sources SET source_role = 'corroborating'
+      WHERE event_id = ? AND source_role = 'pending_revision' AND assertion_id IN
+      (SELECT assertion_id FROM source_assertions WHERE revision_id = ?) AND ${installed}`)
+      .bind(eventId, row.revision_id, revisionId),
   ];
   const results = await database.batch(statements);
   if (results.some(result => !result.success) || !changes(results[1])) throw new Error("article_persistence_failed");
@@ -334,14 +344,17 @@ export async function processRevision(database: D1Database, row: PendingRevision
     let articleInputTokens = 0;
     let articleOutputTokens = 0;
     let review = proposal.decision === "needs_review";
+    const drafts = [];
     for (const event of proposal.event_candidates) {
       const staged = await stageEvent(database, row, event, assertions, claim.runId, proposal.decision === "needs_review");
       review ||= staged.blocked;
-      if (staged.publish) {
-        const articleUsage = await persistArticle(database, row, staged.existing, staged.eventId, event, assertions, provider);
-        articleInputTokens += articleUsage.inputTokens ?? 0;
-        articleOutputTokens += articleUsage.outputTokens ?? 0;
-      }
+      if (staged.publish) drafts.push({ staged, event });
+    }
+    // Stage every affected event before a provider failure can interrupt writing.
+    for (const { staged, event } of drafts) {
+      const articleUsage = await persistArticle(database, row, staged.existing, staged.material, staged.eventId, event, assertions, provider);
+      articleInputTokens += articleUsage.inputTokens ?? 0;
+      articleOutputTokens += articleUsage.outputTokens ?? 0;
     }
     const status = review || proposal.event_candidates.length === 0 ? "needs_review" : "succeeded";
     await markRun(database, claim.runId, status, {

@@ -1,6 +1,6 @@
 import "server-only";
 
-import { PUBLIC_EVENT } from "./publication";
+import { PUBLIC_EVENT, PENDING_ARTICLE } from "./publication";
 import { getD1 } from "../../db";
 
 export type PublicNewsSource = {
@@ -65,7 +65,7 @@ const BASE_SELECT = `SELECT
 FROM news_articles a
 JOIN article_revisions r ON r.article_id = a.article_id AND r.revision_number = a.current_revision_number
 JOIN news_events e ON e.event_id = a.event_id
-WHERE a.article_status = 'published' AND r.article_status = 'published' AND a.published_at IS NOT NULL AND r.published_at IS NOT NULL AND ${PUBLIC_EVENT}`;
+WHERE a.article_status = 'published' AND r.article_status = 'published' AND a.published_at IS NOT NULL AND r.published_at IS NOT NULL AND ${PUBLIC_EVENT} AND NOT EXISTS (${PENDING_ARTICLE})`;
 
 function decodeCursor(value: string | null): { publishedAt: string; id: string } | null {
   if (!value) return null;

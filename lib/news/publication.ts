@@ -13,6 +13,12 @@ export const PUBLIC_EVENT = `e.review_state = 'auto_approved' AND e.merged_into_
     )
   )`;
 
+// A verified state change awaits its replacement article. Only the same
+// source revision may finish this hold in the publication batch.
+export const PENDING_ARTICLE = `SELECT 1 FROM event_sources pending
+  JOIN source_assertions held ON held.assertion_id = pending.assertion_id
+  WHERE pending.event_id = e.event_id AND pending.source_role = 'pending_revision'`;
+
 export type ExistingEvent = Pick<EventCandidateProposal,
   "transfer_status" | "transfer_outcome" | "bid_status" | "agreement_scope"> & {
   event_id: string;
@@ -30,14 +36,14 @@ const bids: Record<string, readonly string[]> = {
 
 const terminal = {
   completed: /\b(?:has (?:completed|finalised|finalized) (?:his |her |the )?(?:transfer|move|deal)|(?:transfer|move|deal) (?:is |has been )?completed|has (?:joined|signed for))\b|已完成轉會/u,
-  collapsed: /\b(?:talks|negotiations|deal|move|transfer)\b[^.!?;]*\b(?:collapsed|fallen through|broken down|is off)\b|(?:談判|交易|轉會)(?:已經|已)?破裂/u,
+  collapsed: /\b(?:talks|negotiations|deal|move|transfer)\b[^.!?;]*\b(?:collapsed|fell through|fallen through|broken down|is off)\b|(?:談判|交易|轉會)(?:已經|已)?破裂/u,
   cancelled: /\b(?:transfer|move|deal)\b[^.!?;]*\b(?:cancelled|canceled|called off)\b|(?:交易|轉會)(?:已經|已)?取消/u,
   staying: /\b(?:is staying|will stay|will remain)\b|確定留隊/u,
 };
 
 // A clipped excerpt can omit a negation or condition. Limit automatic terminal
 // transitions to explicit wording in the selected evidence and its context.
-const uncertain = /\b(?:no|not|never|may|might|could|would|if|unless|expected|unlikely|denied|denies|almost|possibly|rumou?red|false|untrue|fake)\b|n['’]t\b|[?未否或疑]/u;
+const uncertain = /\b(?:no|not|never|may|might|could|would|if|unless|expected|unlikely|denied|denies|almost|possibly|rumou?red|false|untrue|fake)\b|n['’]t\b|[?未否或疑]|不實|有誤|incorrect/u;
 const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 
 function supportsOutcome(event: EventCandidateProposal, evidence: AssertionForArticle[], caption: string,
@@ -70,9 +76,16 @@ function scopedEvidence(event: EventCandidateProposal, evidence: AssertionForArt
     const relevant = matches.filter(sentence => player && sentence.includes(player));
     if (player && !relevant.length && subject && !parties.includes(subject) && excerpt.includes(subject)) return [];
     const parts = relevant.length ? relevant : matches;
-    const context = parts.join(" ");
-    const quote = parts.map(part => part.includes(excerpt) ? excerpt : part).join(" ");
-    return [{ assertion, context, local: { ...assertion, evidence_excerpt: quote } }];
+    const context = sentences.filter((sentence, i) => parts.includes(sentence) ||
+      (parts.includes(sentences[i - 1]) && /^(?:(?:this|that|the|these|those) (?:reports?|claims?|news|rumou?rs?)|this|that|it) (?:is|are|was|were) (?:false|untrue|incorrect|not true)\b|^(?:該|此|這則)(?:消息|報導|傳聞)(?:並非屬實|不實|有誤)/u.test(sentence)) ||
+      (parts.includes(sentences[i + 1]) && /^(?:false report|correction|更正|不實消息)[:：]/u.test(sentence))
+    ).join(" ");
+    // An immediately following anonymous bid update can refer to the named
+    // deal ("The opening bid was rejected"). Keep only a self-contained clause.
+    const continuation = sentences.filter((part, i) => parts.includes(sentences[i - 1]) &&
+      excerpt.includes(part) && /^the (?:opening |initial |first |second )?(?:bid|offer) was (?:accepted|rejected|withdrawn)[.!]?$/u.test(part));
+    const quote = [...new Set([...parts.map(part => part.includes(excerpt) ? excerpt : part), ...continuation])].join(" ");
+    return [{ assertion, context: [context, ...continuation].join(" ").trim(), local: { ...assertion, evidence_excerpt: quote } }];
   });
 }
 
@@ -84,6 +97,15 @@ export function differingFinalBids(current: ExistingEvent["bid_status"], incomin
 
 // A status label is not evidence. Require a contextualized statement about
 // these parties. A supported result can still have an unknown round.
+// Match the action to a bid, including "the bid for Player A was accepted".
+const bidAction: Record<string, RegExp> = {
+  preparing: /\b(?:prepar(?:e|es|ing)|readying) (?:an? |the )?(?:\w+ ){0,2}(?:bid|offer)\b|準備(?:提出)?報價/u,
+  submitted: /\b(?:submitted|made|tabled|lodged) (?:an? |the )?(?:\w+ ){0,2}(?:bid|offer)\b|\b(?:bid|offer)(?: for @player)? (?:was |has been )?submitted\b|(?:提交|提出)報價/u,
+  accepted: /\baccepted (?:an? |the |their |his |her )?(?:\w+ ){0,2}(?:bid|offer)\b|\b(?:bid|offer)(?: for @player)? (?:was |has been )?accepted\b|接受報價|報價獲(?:得)?接受/u,
+  rejected: /\brejected (?:an? |the |their |his |her )?(?:\w+ ){0,2}(?:bid|offer)\b|\b(?:bid|offer)(?: for @player)? (?:was |has been )?rejected\b|拒絕報價|報價遭(?:到)?拒絕/u,
+  withdrawn: /\bwithdr(?:ew|awn) (?:an? |the |their |his |her )?(?:\w+ ){0,2}(?:bid|offer)\b|\b(?:bid|offer)(?: for @player)? (?:was |has been )?withdrawn\b|撤回報價|報價已撤回/u,
+};
+
 function bidReports(event: EventCandidateProposal, status: EventCandidateProposal["bid_status"],
   scoped: ReturnType<typeof scopedEvidence>) {
   const player = normalize(event.players[0] ?? "");
@@ -95,15 +117,13 @@ function bidReports(event: EventCandidateProposal, status: EventCandidateProposa
         !["reported", "official"].includes(local.modality) || uncertain.test(context)) return [];
     const mentions = context.match(/\b(?:bid|offer)\b|報價/gu) ?? [];
     const results = context.match(/\b(?:accepted|rejected|withdrawn)\b|接受|拒絕|撤回/gu) ?? [];
-    const terms: Record<string, string> = { accepted: "接受", rejected: "拒絕", withdrawn: "撤回" };
-    if (!mentions.length || !status || !results.some(word =>
-      (word === status || word === terms[status]) && quote.includes(word))) return [];
+    if (!mentions.length || !status || !bidAction[status]?.test(quote.replaceAll(player, "@player"))) return [];
     // Several bids or decisions in the same context cannot be paired by position.
     const ordinal = mentions.length === 1 && results.length === 1
       ? /\b(opening|initial|first|second|third|fourth|\d+(?:st|nd|rd|th))\s+(?:bid|offer)\b/u.exec(quote)?.[1] ?? ""
       : "";
     const round = ordinals[ordinal] ?? (Number.parseInt(ordinal, 10) || null);
-    return [{ id: local.assertion_id, round }];
+    return [{ id: local.assertion_id, round, singleAction: results.length <= 1 && mentions.length === 1 }];
   });
 }
 
@@ -166,13 +186,15 @@ export function assessPublication(previous: ExistingEvent | null, event: EventCa
   }
   const bidRound = previous && differingFinalBids(previous.bid_status, event.bid_status)
     ? compareBids(previous, event, scoped, conflicts) : null;
+  const bidSupported = !event.bid_status || event.bid_status === "none" || event.bid_status === previous?.bid_status ||
+    bidReports(event, event.bid_status, scoped).some(report => report.singleAction);
   const action = conflicts.size ? "conflict" : scopedTransition(previous, event, publishedAt,
-    scoped.map(item => item.local), scoped.map(item => item.context).join(" "), bidRound);
+    scoped.map(item => item.local), scoped.map(item => item.context).join(" "), bidRound, bidSupported);
   return { action, selected: evidence, conflicts };
 }
 
 function scopedTransition(previous: ExistingEvent | null, event: EventCandidateProposal,
-  publishedAt: string, evidence: AssertionForArticle[], caption: string, bidRound: ReturnType<typeof compareBids> | null) {
+  publishedAt: string, evidence: AssertionForArticle[], caption: string, bidRound: ReturnType<typeof compareBids> | null, bidSupported: boolean) {
   const old = previous?.transfer_outcome;
   const next = event.transfer_outcome;
   const oldFinal = old && old !== "pending";
@@ -192,10 +214,19 @@ function scopedTransition(previous: ExistingEvent | null, event: EventCandidateP
     if (event.players[0] && caption.includes(normalize(event.players[0])) &&
         (!event.to_club || caption.includes(normalize(event.to_club))) &&
         denial.test(caption.replace(pendingTalks, ""))) return "review";
+    const destination = normalize(event.to_club ?? "");
+    if (nextFinal && old !== next && event.players[0] && destination &&
+        evidence.some(item => {
+          const quote = normalize(item.evidence_excerpt);
+          return ["reported", "official"].includes(item.modality) &&
+            quote.includes(normalize(event.players[0])) && quote.includes(destination) &&
+            /\b(?:transfer|move|deal|negotiations)\b|轉會|交易/u.test(quote) && !uncertain.test(caption) &&
+            !/\b(?:interested|interest|in talks|considering)\b/u.test(quote);
+        })) return "review";
     return nextFinal && !oldFinal && supportsOutcome(event, evidence, caption) ? "review" : "ignore";
   }
   if (oldFinal && nextFinal && old !== next) return "review";
-  if (!caption) return "review";
+  if (!caption || !bidSupported) return "review";
   const negotiating = (!next || next === "pending") && !oldFinal &&
     [previous?.transfer_status, event.transfer_status].every(status => !status || progress.indexOf(status) < progress.indexOf("agreement"));
   if (denial.test(negotiating ? caption.replace(pendingTalks, "") : caption)) return "review";
