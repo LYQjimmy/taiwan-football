@@ -298,22 +298,30 @@ function failure(
 
 const API_FOOTBALL_REQUEST_INTERVAL_MS = 7_000;
 
-function apiFootballSeasonForWindow(value: unknown, from: string, to: string) {
-  if (!isRecord(value) || !Array.isArray(value.seasons)) return null;
-  const candidates = value.seasons.flatMap((season) => {
-    if (!isRecord(season) || !Number.isInteger(season.year)) return [];
+function apiFootballSeasonsForWindow(value: unknown, from: string, to: string) {
+  if (!isRecord(value) || !Array.isArray(value.seasons)) return [];
+  // A 42-day window can overlap the end of one season and the start of the
+  // next (typically around 1 July). Request every overlapping year, not just
+  // the current/latest one. Duplicate catalog entries for the same year collapse
+  // into one request; `current` entries are requested first so the freshest
+  // season is still fetched if a later request exceeds the provider quota.
+  const candidates = new Map<number, boolean>();
+  for (const season of value.seasons) {
+    if (!isRecord(season) || !Number.isInteger(season.year)) continue;
+    const year = season.year as number;
     const start = cleanString(season.start, 20);
     const end = cleanString(season.end, 20);
     const overlapsWindow = start && end
       ? start.slice(0, 10) <= to && end.slice(0, 10) >= from
       : season.current === true;
-    return overlapsWindow
-      ? [{ year: season.year as number, current: season.current === true }]
-      : [];
-  });
-  return candidates.sort((left, right) =>
-    Number(right.current) - Number(left.current) || right.year - left.year,
-  )[0]?.year ?? null;
+    if (!overlapsWindow) continue;
+    candidates.set(year, candidates.get(year) === true || season.current === true);
+  }
+  return [...candidates.entries()]
+    .sort(([leftYear, leftCurrent], [rightYear, rightCurrent]) =>
+      Number(rightCurrent) - Number(leftCurrent) || rightYear - leftYear,
+    )
+    .map(([year]) => year);
 }
 
 function pause(milliseconds: number) {
@@ -375,11 +383,12 @@ async function apiFootballResults(
   }
 
   const results: CompetitionSyncResult[] = [];
-  const tasks: Array<{
-    competitionId: string;
+  type FixtureTask = {
     leagueId: number;
     season: number;
-  }> = [];
+    competitionIds: string[];
+  };
+  const taskByKey = new Map<string, FixtureTask>();
 
   for (const competition of COMPETITIONS) {
     for (const leagueId of getApiFootballFixtureLeagueIds(competition)) {
@@ -392,8 +401,8 @@ async function apiFootballResults(
         ));
         continue;
       }
-      const season = apiFootballSeasonForWindow(entry, from, to);
-      if (season == null) {
+      const seasons = apiFootballSeasonsForWindow(entry, from, to);
+      if (seasons.length === 0) {
         results.push({
           competitionId: competition.id,
           provider: "api_football",
@@ -403,9 +412,27 @@ async function apiFootballResults(
         });
         continue;
       }
-      tasks.push({ competitionId: competition.id, leagueId, season });
+      for (const season of seasons) {
+        // One request per league/season even when the catalog repeats a season
+        // or two competitions list the same league. Results are attributed to
+        // every competition that references the task.
+        const key = `${leagueId}:${season}`;
+        const existing = taskByKey.get(key);
+        if (existing) {
+          if (!existing.competitionIds.includes(competition.id)) {
+            existing.competitionIds.push(competition.id);
+          }
+        } else {
+          taskByKey.set(key, {
+            leagueId,
+            season,
+            competitionIds: [competition.id],
+          });
+        }
+      }
     }
   }
+  const tasks = [...taskByKey.values()];
 
   for (let index = 0; index < tasks.length; index += 1) {
     if (index > 0) await pause(requestIntervalMs);
@@ -420,44 +447,55 @@ async function apiFootballResults(
       const result = await fetchJson(url, headers);
       const responseFailure = providerFailureClass(result.response, result.body);
       if (responseFailure) {
-        results.push(failure(
-          task.competitionId,
-          "api_football",
-          responseFailure,
-        ));
+        for (const competitionId of task.competitionIds) {
+          results.push(failure(
+            competitionId,
+            "api_football",
+            responseFailure,
+          ));
+        }
         continue;
       }
       if (!isRecord(result.body) || !Array.isArray(result.body.response)) {
-        results.push(failure(
-          task.competitionId,
-          "api_football",
-          "provider_invalid_response",
-        ));
+        for (const competitionId of task.competitionIds) {
+          results.push(failure(
+            competitionId,
+            "api_football",
+            "provider_invalid_response",
+          ));
+        }
         continue;
       }
-      const fixtures = result.body.response.flatMap((fixture) => {
+      const parsedFixtures = result.body.response.flatMap((fixture) => {
         const parsed = parseApiFootballFixture(
           fixture,
-          task.competitionId,
+          task.competitionIds[0],
           task.leagueId,
         );
         return parsed ? [parsed] : [];
       });
-      results.push({
-        competitionId: task.competitionId,
-        provider: "api_football" as const,
-        supported: true,
-        success: true,
-        fixtures,
-      });
+      for (const competitionId of task.competitionIds) {
+        results.push({
+          competitionId,
+          provider: "api_football" as const,
+          supported: true,
+          success: true,
+          fixtures: parsedFixtures.map((fixture) => ({
+            ...fixture,
+            competitionId,
+          })),
+        });
+      }
     } catch (error) {
-      results.push(failure(
-        task.competitionId,
-        "api_football",
-        error instanceof DOMException && error.name === "AbortError"
-          ? "provider_timeout"
-          : "provider_network",
-      ));
+      for (const competitionId of task.competitionIds) {
+        results.push(failure(
+          competitionId,
+          "api_football",
+          error instanceof DOMException && error.name === "AbortError"
+            ? "provider_timeout"
+            : "provider_network",
+        ));
+      }
     }
   }
 

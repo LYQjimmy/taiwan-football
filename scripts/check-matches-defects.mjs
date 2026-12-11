@@ -13,8 +13,9 @@
 //     crashes before the TAP summary, and unexpected passes;
 //   * never marks a skipped, duplicated or empty run as reproduced.
 //
-// Exit code 0 means "every known defect is still reproducibly red". It does
-// not mean the product is correct.
+// Exit code 0 means "every known defect is still reproducibly red", or the
+// known-defect list is explicitly empty because every case has been fixed and
+// moved to tests/matches/behavior/. It does not mean the product is correct.
 
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -30,6 +31,10 @@ const CASE_TIMEOUT_MS = 120_000;
 const args = process.argv.slice(2);
 
 if (args.includes("--list")) {
+  if (CASES.length === 0) {
+    console.log("No known defect cases: the list is empty. Fixed cases live in tests/matches/behavior/.");
+    process.exit(0);
+  }
   for (const item of CASES) {
     console.log(`${item.id}\t${item.audit}\t${item.file}\t${describeExpectation(item.expect)}`);
   }
@@ -40,6 +45,34 @@ const only = args.filter((arg) => /^D-\d{2}$/.test(arg));
 const selected = only.length
   ? CASES.filter((item) => only.includes(item.id))
   : CASES;
+
+if (CASES.length === 0) {
+  if (only.length) {
+    console.error(`No known defect cases; requested case(s) not found: ${only.join(", ")}`);
+    process.exit(2);
+  }
+  await mkdir(RESULTS_DIR, { recursive: true });
+  const report = {
+    checkedAt: new Date().toISOString(),
+    nodeVersion: process.version,
+    productionCalls: false,
+    total: 0,
+    reproduced: 0,
+    rejected: [],
+    cases: [],
+    note: "Known-defect list is empty. Every declared defect is fixed and lives in tests/matches/behavior/.",
+  };
+  await writeFile(
+    path.join(RESULTS_DIR, "matches-defects.json"),
+    JSON.stringify(report, null, 2) + "\n",
+  );
+  console.log("");
+  console.log("Matches known-defect reproduction");
+  console.log("=================================");
+  console.log("Known-defect list is empty: 0 open cases. No reproduction was claimed.");
+  console.log("Fixed cases live in tests/matches/behavior/ and run with the green suite.");
+  process.exit(0);
+}
 
 if (selected.length === 0) {
   console.error(`No matching defect cases for: ${only.join(", ")}`);
