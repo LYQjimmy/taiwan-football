@@ -13,7 +13,7 @@ import {
 } from "../../lib/ai/gemini-contract";
 import { classifyGeminiHttpError, safeGoogleCode, safeGoogleStatus, type GeminiErrorClass } from "../../lib/ai/gemini-error";
 import { enforceAnalysisInvariants } from "../../lib/news/rules";
-import type { AIUsage, AssertionForArticle, RawPostAIInput } from "../../lib/news/types";
+import type { AIUsage, AssertionForArticle, RawPostAnalysis, RawPostAIInput } from "../../lib/news/types";
 import { parseArticleProposal, parseRawPostAnalysis } from "../../lib/news/validation";
 
 const META_ORIGIN = "https://graph.facebook.com";
@@ -306,6 +306,7 @@ function minimal(value: unknown): { ok: true } {
 }
 
 async function processTask(task: PreparedTask, env: Env, fetcher: typeof fetch) {
+  let verifiedAnalysis: RawPostAnalysis | null = null;
   let stage: Exclude<CycleProcessingStatus["stage"], "probe" | null> = "analysis";
   try {
     const input: RawPostAIInput = { source: task.source, source_post_timestamp: task.source_post_timestamp, caption: task.caption };
@@ -337,6 +338,7 @@ async function processTask(task: PreparedTask, env: Env, fetcher: typeof fetch) 
       combined = { ...combined, event_candidates: events.value };
     }
     const enforced = enforceAnalysisInvariants(input, combined);
+    verifiedAnalysis = enforced;
     const articles = [];
     if (enforced.decision === "keep" && enforced.assertions.length > 0) {
       for (let eventIndex = 0; eventIndex < enforced.event_candidates.length; eventIndex += 1) {
@@ -355,7 +357,7 @@ async function processTask(task: PreparedTask, env: Env, fetcher: typeof fetch) 
     return { run_id: task.run_id, revision_id: task.revision_id, analysis: enforced, articles, usage: analyzed.usage, error: null, diagnostic_stage: null };
   } catch (error) {
     const safe = error instanceof UpstreamFailure ? error.safe : { error_class: "schema_invalid" as const, retryable: false, http_status: null, google_code: null, google_status: null };
-    return { run_id: task.run_id, revision_id: task.revision_id, analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage };
+    return { run_id: task.run_id, revision_id: task.revision_id, analysis: verifiedAnalysis, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage };
   }
 }
 

@@ -5,7 +5,7 @@ import { listPublishedNews, type NewsQuery } from "../../../lib/news/public.serv
 export const dynamic = "force-dynamic";
 
 const HEADERS = {
-  "Cache-Control": "public, max-age=30, s-maxage=120, stale-while-revalidate=300",
+  "Cache-Control": "private, no-store",
   "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
@@ -35,5 +35,5 @@ export async function GET(request: Request) {
 }
 
 function invalid() {
-  return Response.json({ error: { code: "INVALID_QUERY", message: "查詢參數無效。" } }, { status: 400, headers: { ...HEADERS, "Cache-Control": "private, no-store" } });
+  return Response.json({ error: { code: "INVALID_QUERY", message: "查詢參數無效。" } }, { status: 400, headers: HEADERS });
 }

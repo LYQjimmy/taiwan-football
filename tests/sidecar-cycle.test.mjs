@@ -9,7 +9,7 @@ function geminiResponse(value) {
   return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(value) }] } }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 } });
 }
 
-test("scheduled sidecar performs state, Meta, Gemini structured output, and authenticated ingestion", async () => {
+for (const writerFailure of [false, true]) test("scheduled sidecar sends verified analysis, writerFailure=" + writerFailure, async () => {
   const calls = [];
   let finalPayload = null;
   const analysis = {
@@ -40,6 +40,7 @@ test("scheduled sidecar performs state, Meta, Gemini structured output, and auth
       if (system.includes("source-assertion extraction engine")) return geminiResponse({ assertions: analysis.assertions });
       if (system.includes("event proposal engine")) return geminiResponse({ event_candidates: analysis.event_candidates });
       if (system.includes("extraction engine")) return geminiResponse(analysis);
+      if (writerFailure) return Response.json({ error: { code: 503, status: "UNAVAILABLE" } }, { status: 503 });
       return geminiResponse({ title: "Player A 可能加盟 Club B", summary: "消息指出 Player A 可能加盟 Club B，目前仍屬傳聞。", used_assertion_ids: ["assertion_0"] });
     }
     throw new Error("unexpected fetch");
@@ -49,6 +50,13 @@ test("scheduled sidecar performs state, Meta, Gemini structured output, and auth
     META_PAGE_ACCESS_TOKEN: "local-meta-token", META_IG_BUSINESS_ACCOUNT_ID: "1234567890", META_GRAPH_VERSION: "v23.0",
     GEMINI_API_KEY: "local-gemini-key", NEWS_SIDECAR_TOKEN: "local-sidecar-token",
   }, fetcher);
+  if (writerFailure) {
+    assert.equal(result.processing[0].stage, "article");
+    assert.equal(finalPayload.results[0].error.retryable, true);
+    assert.deepEqual(finalPayload.results[0].analysis.event_candidates, analysis.event_candidates);
+    assert.deepEqual(finalPayload.results[0].articles, []);
+    return;
+  }
   assert.deepEqual(result, {
     busy: false, observed: 0, tasks: 1, succeeded: 1,
     sources: [

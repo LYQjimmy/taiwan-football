@@ -1,5 +1,6 @@
 import "server-only";
 
+import { PENDING_ARTICLE, PUBLIC_EVENT, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
 import { getD1 } from "../../db";
 import { AIProviderError, GeminiProvider } from "../ai/gemini.server";
 import {
@@ -28,11 +29,6 @@ export type PendingRevision = {
   source_published_at: string;
 };
 
-type ExistingEvent = {
-  event_id: string;
-  transfer_status: string | null;
-  transfer_outcome: string | null;
-};
 type ExistingArticle = {
   article_id: string;
   current_revision_number: number;
@@ -169,67 +165,88 @@ async function persistAssertions(database: D1Database, row: PendingRevision, run
   }));
 }
 
-async function upsertEvent(database: D1Database, row: PendingRevision, event: EventCandidateProposal, assertions: AssertionForArticle[], runId: string, needsReview: boolean): Promise<string> {
+async function stageEvent(database: D1Database, row: PendingRevision, event: EventCandidateProposal,
+  assertions: AssertionForArticle[], runId: string, needsReview: boolean) {
   const eventKey = buildEventKey(event, row.source_published_at);
-  const existing = await database.prepare(`SELECT event_id, transfer_status, transfer_outcome FROM news_events
-    WHERE event_key = ? AND transfer_window = ? AND merged_into_event_id IS NULL LIMIT 1`)
-    .bind(eventKey, event.category === "transfer" ? transferWindowFor(row.source_published_at) : null)
-    .first<ExistingEvent>();
+  const window = event.category === "transfer" ? transferWindowFor(row.source_published_at) : null;
+  const existing = await database.prepare(`SELECT e.event_id, e.transfer_status, e.transfer_outcome, e.bid_status,
+    e.agreement_scope, e.last_source_published_at, (${PUBLIC_EVENT}) AS publishable FROM news_events e
+    WHERE e.event_key = ? AND e.transfer_window = ? AND e.merged_into_event_id IS NULL LIMIT 1`)
+    .bind(eventKey, window).first<ExistingEvent>();
   const now = new Date().toISOString();
   const eventId = existing?.event_id ?? crypto.randomUUID();
-  const outcomesInConflict = Boolean(
-    existing?.transfer_outcome && event.transfer_outcome &&
-    existing.transfer_outcome !== event.transfer_outcome &&
-    [existing.transfer_outcome, event.transfer_outcome].some((value) => ["completed", "collapsed", "cancelled", "staying"].includes(value)),
-  );
-  const statusRank = ["rumour", "interest", "contact", "negotiations", "bid", "agreement", "here_we_go", "official"];
-  const strongerStatus = !existing?.transfer_status || !event.transfer_status
-    ? event.transfer_status ?? existing?.transfer_status ?? null
-    : statusRank.indexOf(event.transfer_status) >= statusRank.indexOf(existing.transfer_status)
-      ? event.transfer_status
-      : existing.transfer_status;
-  if (existing) {
-    await database.prepare(`UPDATE news_events SET last_source_published_at = CASE WHEN ? > last_source_published_at THEN ? ELSE last_source_published_at END,
-      transfer_status = ?, bid_status = COALESCE(?, bid_status),
-      transfer_outcome = COALESCE(?, transfer_outcome), agreement_scope = COALESCE(?, agreement_scope),
-      official_basis = COALESCE(?, official_basis), primary_source = CASE WHEN category = 'transfer' AND ? = 'fabriziorom' THEN ? ELSE primary_source END,
-      review_state = CASE WHEN ? THEN 'needs_review' ELSE review_state END,
-      updated_at = ? WHERE event_id = ?`).bind(
-      row.source_published_at, row.source_published_at, strongerStatus, event.bid_status,
-      event.transfer_outcome, event.agreement_scope, event.official_basis, row.source, row.source,
-      needsReview || outcomesInConflict ? 1 : 0, now, eventId,
-    ).run();
-  } else {
-    await database.prepare(`INSERT INTO news_events (
-      event_id, category, subcategory, event_state, transfer_status, bid_status, transfer_outcome,
-      agreement_scope, official_basis, transfer_fee_json, contract_length, primary_source, person_text,
-      from_club_text, to_club_text, competition_text, transfer_window, event_proposition, event_key,
+  if (existing && differingFinalBids(existing.bid_status, event.bid_status)) {
+    // Compare against evidence actually cited by the current version, never an
+    // arbitrary past bid or the newly submitted assertion.
+    const prior = await database.prepare(`SELECT s.assertion_id, s.source, s.subject_text, s.predicate,
+      s.object_text, s.modality, s.evidence_excerpt, raw.caption_raw
+      FROM news_articles a
+      JOIN article_revisions r ON r.article_id = a.article_id AND r.revision_number = a.current_revision_number
+      JOIN article_evidence ae ON ae.article_revision_id = r.article_revision_id
+      JOIN event_sources es ON es.event_id = a.event_id AND es.assertion_id = ae.assertion_id
+      JOIN source_assertions s ON s.assertion_id = es.assertion_id AND s.assertion_status = 'active'
+      JOIN raw_post_revisions raw ON raw.revision_id = s.revision_id
+      JOIN raw_posts post ON post.raw_post_id = raw.raw_post_id AND post.current_revision_id = raw.revision_id
+      WHERE a.event_id = ? AND raw.caption_raw IS NOT NULL AND post.unavailable_at IS NULL AND raw.unavailable_at IS NULL`)
+      .bind(existing.event_id).all<AssertionForArticle & { caption_raw: string }>();
+    existing.bidEvidence = prior.results ?? [];
+  }
+  const candidates = [...new Set(event.assertion_indexes)].flatMap(i => assertions[i] ? [assertions[i]] : []);
+  const { action, selected, conflicts } = assessPublication(existing, event, row.source_published_at, candidates, row.caption_raw ?? "");
+  // Even a link to a needs_review assertion closes PUBLIC_EVENT. Leave ignored
+  // input on its own processing run, without changing the current publication.
+  if (action === "ignore") return { eventId, existing, blocked: false, publish: false, material: false };
+  const blocked = needsReview || action === "conflict" || action === "review";
+  const statements: D1PreparedStatement[] = [];
+  if (!existing) {
+    // Leave proposed facts unset until the article and event can be promoted together.
+    statements.push(database.prepare(`INSERT INTO news_events (
+      event_id, category, subcategory, event_state, primary_source, person_text, from_club_text,
+      to_club_text, competition_text, transfer_window, event_proposition, event_key,
       first_source_published_at, last_source_published_at, review_state, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-      eventId, event.category, event.subcategory,
-      event.transfer_outcome === "completed" ? "confirmed" : "developing",
-      event.transfer_status, event.bid_status, event.transfer_outcome, event.agreement_scope,
-      event.official_basis, event.transfer_fee ? JSON.stringify(event.transfer_fee) : null,
-      event.contract_length, row.source, event.players[0] ?? null, event.from_club, event.to_club,
-      event.competitions[0] ?? null, event.category === "transfer" ? transferWindowFor(row.source_published_at) : null,
-      event.event_proposition, eventKey, row.source_published_at, row.source_published_at,
-      needsReview ? "needs_review" : "auto_approved", now, now,
-    ).run();
+    ) VALUES (?, ?, ?, 'developing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
+      eventId, event.category, event.subcategory, row.source, event.players[0] ?? null, event.from_club,
+      event.to_club, event.competitions[0] ?? null, window, event.event_proposition, eventKey,
+      row.source_published_at, row.source_published_at, blocked ? "needs_review" : "auto_approved", now, now,
+    ));
   }
-  const selected = event.assertion_indexes.flatMap((index) => assertions[index] ? [assertions[index]] : []);
-  if (selected.length) {
-    const linked = await database.batch(selected.map((assertion, index) => database.prepare(`INSERT OR IGNORE INTO event_sources (
+  if (blocked) {
+    statements.push(
+      database.prepare("UPDATE news_events SET review_state = 'needs_review', updated_at = ? WHERE event_id = ?")
+        .bind(now, eventId),
+      database.prepare("UPDATE news_articles SET article_status = 'superseded', updated_at = ? WHERE event_id = ? AND article_status = 'published'")
+        .bind(now, eventId),
+    );
+  }
+  const material = existing && event.category === "transfer" && (
+    (event.transfer_outcome && event.transfer_outcome !== "pending" && event.transfer_outcome !== existing.transfer_outcome) ||
+    (existing.transfer_status && retainedProgress(existing, event) !== existing.transfer_status) ||
+    (event.bid_status && event.bid_status !== "none" && event.bid_status !== existing.bid_status) ||
+    (event.agreement_scope && event.agreement_scope !== "unknown" && event.agreement_scope !== existing.agreement_scope)
+  );
+  for (const [index, assertion] of selected.entries()) {
+    const disputed = conflicts.has(assertion.assertion_id);
+    const role = disputed ? "contradicting" : blocked ? "needs_review" : material ? "pending_revision" : !existing && index === 0 ? "primary" : "corroborating";
+    statements.push(database.prepare(`INSERT OR IGNORE INTO event_sources (
       event_id, raw_post_id, assertion_id, source_role, merge_confidence, added_at
-    ) VALUES (?, ?, ?, ?, ?, ?)`).bind(
-      eventId, row.raw_post_id, assertion.assertion_id,
-      outcomesInConflict ? "contradicting" : index === 0 && !existing ? "primary" : "corroborating", 1, now,
-    )));
-    if (linked.some((result) => !result.success)) throw new Error("event_link_failed");
+    ) VALUES (?, ?, ?, ?, ?, ?)`).bind(eventId, row.raw_post_id, assertion.assertion_id, role, 1, now));
+    if (blocked) {
+      statements.push(
+        database.prepare(`INSERT INTO assertion_status_history
+          (history_id, assertion_id, previous_status, next_status, reason, processing_run_id, created_at)
+          SELECT ?, assertion_id, assertion_status, 'needs_review', ?, ?, ? FROM source_assertions
+          WHERE assertion_id = ? AND assertion_status = 'active'`)
+          .bind(crypto.randomUUID(), disputed ? "transfer_conflict" : "event_review", runId, now, assertion.assertion_id),
+        database.prepare("UPDATE source_assertions SET assertion_status = 'needs_review', updated_at = ? WHERE assertion_id = ? AND assertion_status = 'active'")
+          .bind(now, assertion.assertion_id),
+      );
+    }
   }
-  return eventId;
+  if (statements.length && (await database.batch(statements)).some(result => !result.success)) throw new Error("event_link_failed");
+  return { eventId, existing, blocked, material: Boolean(material), publish: !blocked && action === "publish" };
 }
 
-async function persistArticle(database: D1Database, eventId: string, event: EventCandidateProposal, assertions: AssertionForArticle[], provider: AIProvider): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
+async function persistArticle(database: D1Database, row: PendingRevision, previous: ExistingEvent | null, material: boolean, eventId: string, event: EventCandidateProposal, assertions: AssertionForArticle[], provider: AIProvider): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
   const proposal = await provider.writeArticle({ event, assertions });
   const allowedIds = new Set(assertions.map((assertion) => assertion.assertion_id));
   if (!proposal.value.used_assertion_ids.length || proposal.value.used_assertion_ids.some((id) => !allowedIds.has(id))) {
@@ -252,27 +269,53 @@ async function persistArticle(database: D1Database, eventId: string, event: Even
   const revisionNumber = (existing?.current_revision_number ?? 0) + 1;
   const revisionId = crypto.randomUUID();
   const now = new Date().toISOString();
+  // Recheck after generation, inside the same D1 batch as the revision and public facts.
+  // Every dependent write requires this fresh revision ID. A closed gate leaves no new version.
+  const gate = `EXISTS (SELECT 1 FROM news_events e WHERE e.event_id = ? AND ${PUBLIC_EVENT}
+    AND e.last_source_published_at = ? AND NOT EXISTS (${PENDING_ARTICLE} AND (held.revision_id <> ? OR ? = 0)))`;
+  const guard = [eventId, previous?.last_source_published_at ?? row.source_published_at, row.revision_id, material ? 1 : 0];
+  const installed = "EXISTS (SELECT 1 FROM article_revisions WHERE article_revision_id = ?)";
   const statements = [
     existing
-      ? database.prepare(`UPDATE news_articles SET current_revision_number = ?, article_status = 'published', published_at = COALESCE(published_at, ?), updated_at = ? WHERE article_id = ?`)
-        .bind(revisionNumber, now, now, articleId)
+      ? database.prepare(`UPDATE news_articles SET current_revision_number = ?, published_at = COALESCE(published_at, ?), updated_at = ?
+          WHERE article_id = ? AND article_status = 'published' AND current_revision_number = ? AND ${gate}`)
+        .bind(revisionNumber, now, now, articleId, existing.current_revision_number, ...guard)
       : database.prepare(`INSERT INTO news_articles (article_id, event_id, language, current_revision_number, article_status, published_at, created_at, updated_at)
-        VALUES (?, ?, 'zh-Hant-TW', 1, 'published', ?, ?, ?)`).bind(articleId, eventId, now, now, now),
+        SELECT ?, ?, 'zh-Hant-TW', 1, 'published', ?, ?, ? WHERE ${gate}`).bind(articleId, eventId, now, now, now, ...guard),
     database.prepare(`INSERT INTO article_revisions (
       article_revision_id, article_id, revision_number, title, summary, body, article_status,
       used_assertion_ids_json, previous_revision_id, provider, model, prompt_version, schema_version,
       generated_at, published_at
-    ) VALUES (?, ?, ?, ?, ?, NULL, 'published', ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
+    ) SELECT ?, ?, ?, ?, ?, NULL, 'published', ?, ?, ?, ?, ?, ?, ?, ?
+      FROM news_articles WHERE article_id = ? AND current_revision_number = ? AND article_status = 'published' AND ${gate}`).bind(
       revisionId, articleId, revisionNumber, proposal.value.title, proposal.value.summary,
       evidenceKey, existing?.current_revision_id ?? null,
       provider.provider, provider.model, ARTICLE_PROMPT_VERSION, NEWS_SCHEMA_VERSION, now, now,
+      articleId, revisionNumber, ...guard,
     ),
     ...proposal.value.used_assertion_ids.map((assertionId) => database.prepare(`INSERT INTO article_evidence (
       article_revision_id, assertion_id, supported_claim
-    ) VALUES (?, ?, ?)`).bind(revisionId, assertionId, proposal.value.summary)),
+    ) SELECT ?, ?, ? WHERE ${installed}`).bind(revisionId, assertionId, proposal.value.summary, revisionId)),
+    database.prepare(`UPDATE news_events SET last_source_published_at = ?, transfer_status = ?,
+      bid_status = CASE WHEN ? = 'none' AND bid_status IS NOT NULL THEN bid_status ELSE COALESCE(?, bid_status) END,
+      agreement_scope = CASE WHEN ? = 'unknown' THEN agreement_scope ELSE COALESCE(?, agreement_scope) END,
+      transfer_outcome = COALESCE(?, transfer_outcome), event_state = ?, official_basis = ?,
+      transfer_fee_json = ?, contract_length = ?, event_proposition = ?,
+      primary_source = CASE WHEN category = 'transfer' AND ? = 'fabriziorom' THEN ? ELSE primary_source END,
+      updated_at = ? WHERE event_id = ? AND ${installed}`).bind(
+      row.source_published_at, retainedProgress(previous, event), event.bid_status, event.bid_status,
+      event.agreement_scope, event.agreement_scope, event.transfer_outcome,
+      event.transfer_outcome === "completed" ? "confirmed" : "developing", event.official_basis,
+      event.transfer_fee ? JSON.stringify(event.transfer_fee) : null, event.contract_length, event.event_proposition,
+      row.source, row.source, now, eventId, revisionId,
+    ),
+    database.prepare(`UPDATE event_sources SET source_role = 'corroborating'
+      WHERE event_id = ? AND source_role = 'pending_revision' AND assertion_id IN
+      (SELECT assertion_id FROM source_assertions WHERE revision_id = ?) AND ${installed}`)
+      .bind(eventId, row.revision_id, revisionId),
   ];
   const results = await database.batch(statements);
-  if (results.some((result) => !result.success)) throw new Error("article_persistence_failed");
+  if (results.some(result => !result.success) || !changes(results[1])) throw new Error("article_persistence_failed");
   return proposal.usage;
 }
 
@@ -300,15 +343,20 @@ export async function processRevision(database: D1Database, row: PendingRevision
     const assertions = await persistAssertions(database, row, claim.runId, proposal);
     let articleInputTokens = 0;
     let articleOutputTokens = 0;
+    let review = proposal.decision === "needs_review";
+    const drafts = [];
     for (const event of proposal.event_candidates) {
-      const eventId = await upsertEvent(database, row, event, assertions, claim.runId, proposal.decision === "needs_review");
-      if (proposal.decision === "keep" && assertions.length > 0) {
-        const articleUsage = await persistArticle(database, eventId, event, assertions, provider);
-        articleInputTokens += articleUsage.inputTokens ?? 0;
-        articleOutputTokens += articleUsage.outputTokens ?? 0;
-      }
+      const staged = await stageEvent(database, row, event, assertions, claim.runId, proposal.decision === "needs_review");
+      review ||= staged.blocked;
+      if (staged.publish) drafts.push({ staged, event });
     }
-    const status = proposal.decision === "needs_review" || proposal.event_candidates.length === 0 ? "needs_review" : "succeeded";
+    // Stage every affected event before a provider failure can interrupt writing.
+    for (const { staged, event } of drafts) {
+      const articleUsage = await persistArticle(database, row, staged.existing, staged.material, staged.eventId, event, assertions, provider);
+      articleInputTokens += articleUsage.inputTokens ?? 0;
+      articleOutputTokens += articleUsage.outputTokens ?? 0;
+    }
+    const status = review || proposal.event_candidates.length === 0 ? "needs_review" : "succeeded";
     await markRun(database, claim.runId, status, {
       inputTokens: (analyzed.usage.inputTokens ?? 0) + articleInputTokens,
       outputTokens: (analyzed.usage.outputTokens ?? 0) + articleOutputTokens,

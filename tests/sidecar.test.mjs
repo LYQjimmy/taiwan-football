@@ -138,3 +138,520 @@ test("sidecar source is Free-plan compatible, has no public fetch handler, and u
   for (const name of ["META_PAGE_ACCESS_TOKEN", "META_IG_BUSINESS_ACCOUNT_ID", "META_GRAPH_VERSION", "GEMINI_API_KEY", "NEWS_SIDECAR_TOKEN"]) assert.match(config, new RegExp(`"${name}"`));
   assert.doesNotMatch(config, /EA[A-Za-z0-9]{30,}|AIza[A-Za-z0-9_-]{30,}|Bearer\s+[A-Za-z0-9._-]{20,}/);
 });
+
+// Synthetic reports through the built Worker, including both authenticated ingestion phases.
+async function report(db, day, outcome, { status = "agreement", bid = "none", decision = "keep", wording, excerpt, subject = "Player A", extra = [], route = "sidecar", writerFailure = false, feed = "fabriziorom" } = {}) {
+  const id = "fixture_" + db.prepare("SELECT count(*) n FROM raw_posts").get().n;
+  const caption = wording ?? ({
+    completed: "Player A has completed the transfer to Club B.",
+    collapsed: "Player A's move to Club B has collapsed.",
+    pending: status === "agreement" ? "Player A and Club B reached an agreement." : "Player A could join Club B.",
+  })[outcome];
+  const state = await (await call(db, "/api/internal/news-sidecar/state")).json();
+  async function ingest(data) {
+    const response = await call(db, "/api/internal/news-sidecar/ingest", {
+      method: "POST", body: { lease_token: state.lease_token, ...data },
+    });
+    const payload = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(payload));
+    return payload.result;
+  }
+  const post = { id, caption, media_type: "IMAGE", permalink: "https://www.instagram.com/p/" + id + "/",
+    timestamp: new Date(Date.UTC(2026, 7, day)).toISOString() };
+  const { tasks: [task] } = await ingest({ action: "prepare", sources: ["433", "fabriziorom"].map(source => ({
+    source, success: true, posts: source === feed ? [post] : [], next_cursor: null, possible_gap: false, error_class: null,
+  })) });
+  const event = { category: "transfer", subcategory: null, players: ["Player A"], clubs: ["Club B"], competitions: [],
+    from_club: null, to_club: "Club B", transfer_status: status, bid_status: bid, transfer_outcome: outcome,
+    agreement_scope: null, official_basis: null, transfer_fee: null, contract_length: null,
+    event_proposition: caption, assertion_indexes: [0] };
+  const analysis = { decision, reason_codes: [], assertions: [{ assertion_type: "transfer", subject_text: subject,
+    predicate: outcome, object_text: "Club B", modality: "reported", evidence_excerpt: excerpt ?? caption, confidence: 0.9 }],
+    event_candidates: [event, ...extra.map(fields => ({ ...event, ...fields }))] };
+  const usage = { inputTokens: 1, outputTokens: 1 };
+  const articles = decision === "keep" ? analysis.event_candidates.map((_, event_index) => ({
+    event_index, title: "FixtureHeadline" + day + "-" + event_index, summary: caption, used_assertion_indexes: [0], usage,
+  })) : [];
+  if (route === "site") {
+    const { processRevision } = await sitePipeline();
+    const row = db.prepare("SELECT p.raw_post_id,p.source,r.revision_id,r.content_hash,r.caption_raw,r.source_published_at FROM raw_posts p JOIN raw_post_revisions r ON p.current_revision_id=r.revision_id WHERE r.revision_id=?").get(task.revision_id);
+    const summary = { attempted: 0, succeeded: 0, needsReview: 0, rejected: 0, retryable: 0 };
+    await processRevision(d1(db), row, { provider: "test", model: "test",
+      analyzeRawPost: async () => ({ value: analysis, usage }),
+      async writeArticle({ assertions }) {
+        if (writerFailure) throw new Error("synthetic writer failure");
+        return { value: { ...articles[0], used_assertion_ids: [assertions[0].assertion_id] }, usage };
+      },
+    }, summary, { runId: task.run_id, retryCount: 0 });
+    return summary;
+  }
+  if (writerFailure) return ingest({ action: "results", ai_probe: null, results: [{ run_id: task.run_id,
+    revision_id: task.revision_id, analysis, articles: [], usage, error: {
+      error_class: "schema_invalid", retryable: false, http_status: null, google_code: null, google_status: null,
+    } }] });
+  return ingest({ action: "results", ai_probe: null, results: [{ run_id: task.run_id, revision_id: task.revision_id,
+    analysis, articles, usage, error: null }] });
+}
+
+const current = db => db.prepare("SELECT * FROM news_events").get();
+const versions = db => db.prepare("SELECT count(*) n FROM article_revisions").get().n;
+
+async function visibility(db, visible) {
+  const { article_id: id } = db.prepare("SELECT article_id FROM news_articles").get();
+  for (const path of ["/api/news", "/api/news?source=fabriziorom", "/api/news/" + id, "/transfer-news", "/transfer-news/" + id]) {
+    const response = await call(db, path, { auth: null });
+    const body = await response.text();
+    assert.equal(body.includes("FixtureHeadline"), visible, path);
+    if (path.startsWith("/api/")) assert.equal(response.status, !visible && path.endsWith(id) ? 404 : 200);
+    if (visible && path === "/transfer-news/" + id) assert.match(body, /<title>[^<]*FixtureHeadline/);
+    assert.match(response.headers.get("cache-control") ?? "", /no-store/, path);
+  }
+}
+
+for (const [first, second, day] of [
+  ["completed", "collapsed", 9], ["collapsed", "completed", 9],
+  ["completed", "collapsed", 11], ["collapsed", "completed", 11],
+]) {
+  test("TCS-003.a blocks both directions and later keep: " + first + " then day " + day, async t => {
+    const db = await migrations();
+    t.after(() => db.close());
+    await report(db, 10, first);
+    assert.equal(versions(db), 1);
+    const result = await report(db, day, second, { feed: "433" });
+    assert.equal(result.needsReview, 1);
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(current(db).transfer_outcome, first);
+    assert.equal(versions(db), 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM event_sources WHERE source_role='contradicting'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM raw_post_revisions").get().n, 2);
+    assert.equal(db.prepare("SELECT count(*) n FROM source_assertions WHERE assertion_status='needs_review'").get().n, 1);
+    assert.equal(db.prepare("SELECT count(DISTINCT source) n FROM source_assertions").get().n, 2);
+    assert.equal(db.prepare("SELECT count(*) n FROM assertion_status_history WHERE next_status='needs_review' AND reason='transfer_conflict'").get().n, 1);
+    await report(db, 12, first);
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(versions(db), 1);
+    await visibility(db, false);
+  });
+}
+
+test("TCS-003 public reads and metadata fail closed after a warm positive read", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending");
+  await visibility(db, true);
+  db.exec("UPDATE news_events SET review_state='needs_review'");
+  await visibility(db, false);
+  db.exec("UPDATE news_events SET review_state='auto_approved'; UPDATE event_sources SET source_role='contradicting'");
+  await visibility(db, false);
+  await report(db, 2, "pending");
+  assert.equal(versions(db), 1);
+});
+
+test("TCS-004 agreement can collapse, stale pending cannot reopen it", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 2, "pending");
+  await report(db, 4, "collapsed", { status: "negotiations" });
+  await report(db, 3, "pending", { status: "rumour" });
+  assert.equal(current(db).transfer_outcome, "collapsed");
+  assert.equal(current(db).transfer_status, "agreement");
+  assert.equal(current(db).review_state, "auto_approved");
+  assert.equal(versions(db), 2);
+  const list = await (await call(db, "/transfer-news", { auth: null })).text();
+  assert.match(list, /談判破裂/);
+  assert.match(list, /FixtureHeadline4-0/);
+  assert.doesNotMatch(list, /FixtureHeadline3-0/);
+  assert.equal(db.prepare("SELECT count(*) n FROM article_revisions r JOIN article_revisions old ON old.article_revision_id=r.previous_revision_id WHERE old.revision_number=1").get().n, 1);
+  await visibility(db, true);
+});
+
+test("TCS-004.a normal progress, late rumour, explicit completion", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending", { status: "rumour" });
+  await report(db, 3, "pending", { bid: "rejected", wording: "Player A agreed personal terms with Club B. The opening bid was rejected." });
+  assert.equal(current(db).transfer_outcome, "pending");
+  await report(db, 2, "pending", { status: "rumour" });
+  assert.equal(current(db).transfer_status, "agreement");
+  assert.equal(current(db).bid_status, "rejected");
+  assert.equal(versions(db), 2);
+  await report(db, 4, "completed");
+  assert.equal(current(db).review_state, "auto_approved");
+  assert.equal(current(db).event_state, "confirmed");
+  assert.equal(current(db).transfer_outcome, "completed");
+  assert.equal(versions(db), 3);
+  await visibility(db, true);
+});
+
+test("TCS-003 review proposal cannot rewrite an approved event", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending");
+  await report(db, 2, "collapsed", { decision: "needs_review" });
+  assert.equal(current(db).transfer_outcome, "pending");
+  assert.equal(current(db).review_state, "needs_review");
+  assert.equal(versions(db), 1);
+  await visibility(db, false);
+});
+
+test("TCS-003 no client override or later keep releases review", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending");
+  await report(db, 2, "pending", { wording: "Club B denies any agreement with Player A." });
+  assert.equal(current(db).review_state, "needs_review");
+  const state = await (await call(db, "/api/internal/news-sidecar/state")).json();
+  for (const auth of [null, "wrong", token]) {
+    const response = await call(db, "/api/internal/news-sidecar/ingest", {
+      method: "POST", auth, body: { action: "results", lease_token: state.lease_token,
+        results: [], ai_probe: null, review_state: "auto_approved" },
+    });
+    assert.ok([400, 401, 403].includes(response.status));
+  }
+  assert.equal(current(db).review_state, "needs_review");
+  await visibility(db, false);
+});
+
+test("TCS-004 ambiguous or unsupported final reports cannot publish", async t => {
+  for (const [outcome, wording, status] of [
+    ["collapsed", "Club B rejected a bid for Player A."],
+    ["collapsed", "Player A and Club B have paused talks."],
+    ["collapsed", "Player A will stay despite interest from Club B."],
+    ["completed", "Player A has not joined Club B."],
+    ["completed", "Player A could join Club B."],
+    ["completed", "Player A to Club B, here we go!", "here_we_go"],
+    ["pending", "Player A to Club B is official.", "official"],
+  ]) {
+    const db = await migrations();
+    t.after(() => db.close());
+    await report(db, 1, outcome, { wording, status });
+    assert.equal(current(db).review_state, "needs_review", wording);
+    assert.equal(versions(db), 0);
+  }
+});
+
+test("TCS-004 newer reopening and incompatible bid outcomes require review", async t => {
+  for (const bids of [false, true]) {
+    const db = await migrations();
+    t.after(() => db.close());
+    await report(db, 1, bids ? "pending" : "collapsed", { bid: bids ? "accepted" : "none", wording: bids ? "Club B's bid for Player A was accepted." : undefined });
+    await report(db, 2, "pending", { bid: bids ? "rejected" : "none", wording: bids ? "Club B's bid for Player A was rejected." : undefined });
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(versions(db), 1);
+    await visibility(db, false);
+  }
+});
+
+test("TCS-004.a skipping a stale candidate preserves the next precomputed article index", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 4, "pending");
+  await report(db, 2, "pending", { wording: "Player A and Player C could join Club B.",
+    extra: [{ players: ["Player C"], transfer_status: "here_we_go" }] });
+  assert.deepEqual(db.prepare("SELECT title FROM article_revisions ORDER BY title").all().map(r => r.title),
+    ["FixtureHeadline2-1", "FixtureHeadline4-0"]);
+});
+
+test("TCS-003 final write rechecks review after staging", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending");
+  // Simulate a review flag set after the initial lookup but before the publication batch.
+  db.exec(`CREATE TRIGGER flag_review AFTER INSERT ON event_sources BEGIN
+    UPDATE news_events SET review_state='needs_review' WHERE event_id=NEW.event_id;
+  END`);
+  await report(db, 2, "completed");
+  assert.equal(versions(db), 1);
+  assert.equal(current(db).transfer_outcome, "pending");
+  await visibility(db, false);
+});
+
+test("TCS-004.a a later completion has its own evidence after here_we_go", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending", { status: "here_we_go", wording: "Player A to Club B, here we go!" });
+  assert.equal(current(db).transfer_outcome, "pending");
+  await report(db, 2, "completed", { status: null });
+  assert.equal(current(db).transfer_status, "here_we_go");
+  assert.equal(current(db).transfer_outcome, "completed");
+  assert.equal(versions(db), 2);
+  await visibility(db, true);
+});
+
+const conflicts = db => db.prepare("SELECT count(*) n FROM event_sources WHERE source_role='contradicting'").get().n;
+
+test("R-01 no deal yet is compatible with ongoing talks", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending", { status: "negotiations", wording: "Player A and Club B are negotiating, no deal yet." });
+  assert.equal(conflicts(db), 0);
+  assert.equal(current(db).review_state, "auto_approved");
+  await visibility(db, true);
+});
+
+test("R-01 another player's denial does not negate the selected completion", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  const excerpt = "Player A has completed the transfer to Club B.";
+  await report(db, 1, "completed", { excerpt, wording: excerpt + " Player C denies an agreement with Club D." });
+  assert.equal(conflicts(db), 0);
+  assert.equal(current(db).transfer_outcome, "completed");
+  await visibility(db, true);
+});
+
+test("R-01 ambiguous denial is held without inventing a contradictory assertion", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending");
+  await report(db, 2, "pending", { wording: "Player A and Club B: reports are not true." });
+  assert.equal(current(db).review_state, "needs_review");
+  assert.equal(conflicts(db), 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM assertion_status_history WHERE reason='transfer_conflict'").get().n, 0);
+  await visibility(db, false);
+});
+
+test("R-01 a clipped quote cannot erase a same-sentence negation", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  const excerpt = "Player A has completed the transfer to Club B.";
+  await report(db, 1, "completed", { excerpt, wording: "It is not true that " + excerpt });
+  assert.equal(current(db).review_state, "needs_review");
+  assert.equal(conflicts(db), 0);
+  assert.equal(versions(db), 0);
+});
+
+for (const [label, day, details] of [
+  ["older", 2, { status: "rumour" }],
+  ["weaker", 5, { status: "rumour" }],
+  ["unrelated", 5, { subject: "Player C", excerpt: "Player C denies an agreement with Club D.",
+    wording: "Player A and Club B are mentioned. Player C denies an agreement with Club D." }],
+]) {
+  test("R-02 " + label + " review input cannot hide or attach to the public version", async t => {
+    const db = await migrations();
+    t.after(() => db.close());
+    await report(db, 4, "pending");
+    const before = current(db);
+    const result = await report(db, day, "pending", { ...details, decision: "needs_review", feed: "433" });
+    assert.equal(result.needsReview, 1);
+    assert.deepEqual(current(db), before);
+    assert.equal(versions(db), 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM event_sources").get().n, 1);
+    assert.equal(db.prepare("SELECT article_status FROM news_articles").get().article_status, "published");
+    assert.equal((await (await call(db, "/api/news?source=433")).json()).articles.length, 0);
+    await visibility(db, true);
+  });
+}
+
+test("R-02 a late explicit denial of the same agreement still blocks", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 4, "pending");
+  await report(db, 2, "pending", { status: "rumour", decision: "needs_review",
+    wording: "Club B denies any agreement with Player A." });
+  assert.equal(current(db).review_state, "needs_review");
+  assert.equal(conflicts(db), 1);
+  await visibility(db, false);
+});
+
+test("R-01 a multi-report excerpt cannot borrow another player's denial", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending");
+  await report(db, 2, "completed", {
+    wording: "Player A has completed the transfer to Club B. Player C denies any agreement with Club D.",
+  });
+  assert.equal(conflicts(db), 0);
+  assert.equal(current(db).transfer_outcome, "completed");
+  await visibility(db, true);
+});
+
+test("R-01 no deal yet after an agreement requires review without a fabricated conflict", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending");
+  await report(db, 2, "pending", { status: "negotiations", wording: "Player A and Club B: no deal yet." });
+  assert.equal(conflicts(db), 0);
+  assert.equal(current(db).review_state, "needs_review");
+  await visibility(db, false);
+});
+
+test("R-02 stale unsupported opposite label is not evidence against a completed transfer", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 4, "completed");
+  await report(db, 2, "collapsed", { decision: "needs_review", wording: "Player A could join Club B." });
+  assert.equal(conflicts(db), 0);
+  assert.equal(current(db).review_state, "auto_approved");
+  assert.equal(db.prepare("SELECT count(*) n FROM event_sources").get().n, 1);
+  await visibility(db, true);
+});
+
+// R-02.b: exercise the publication gate through the authenticated ingestion path.
+async function acceptedBid(t, round = "second") {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 4, "pending", { status: "bid", bid: "accepted",
+    wording: `Club B's ${round} bid for Player A was accepted.` });
+  assert.equal(current(db).bid_status, "accepted");
+  await visibility(db, true);
+  return db;
+}
+
+for (const [label, wording] of [
+  ["unsupported", "Club B is interested in Player A."],
+  ["negated", "Club B's second bid for Player A was not rejected."],
+  ["different earlier round", "Club B's first bid for Player A was rejected."],
+]) {
+  test("R-02.b stale " + label + " rejection leaves the accepted article visible", async t => {
+    const db = await acceptedBid(t);
+    const before = current(db);
+    await report(db, 2, "pending", { status: "bid", bid: "rejected", decision: "needs_review", wording });
+    assert.deepEqual(current(db), before);
+    assert.equal(versions(db), 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM event_sources").get().n, 1);
+    assert.equal(conflicts(db), 0);
+    await visibility(db, true);
+  });
+}
+
+for (const day of [2, 5]) {
+  test("R-02.b evidenced same-round contradiction blocks even when late, day " + day, async t => {
+    const db = await acceptedBid(t);
+    await report(db, day, "pending", { status: "bid", bid: "rejected",
+      wording: "Club B's second bid for Player A was rejected.", feed: "433" });
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(current(db).bid_status, "accepted");
+    assert.equal(conflicts(db), 1);
+    assert.equal(versions(db), 1);
+    await visibility(db, false);
+  });
+}
+
+test("R-02.b unknown bid round requires review without a contradiction label", async t => {
+  const db = await acceptedBid(t);
+  await report(db, 2, "pending", { status: "bid", bid: "rejected",
+    wording: "Club B's bid for Player A was rejected." });
+  assert.equal(current(db).review_state, "needs_review");
+  assert.equal(current(db).bid_status, "accepted");
+  assert.equal(conflicts(db), 0);
+  await visibility(db, false);
+});
+
+test("R-02.b a documented subsequent round can advance without contradicting the first", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 2, "pending", { status: "bid", bid: "rejected",
+    wording: "Club B's first bid for Player A was rejected." });
+  await report(db, 4, "pending", { status: "bid", bid: "accepted",
+    wording: "Club B's second bid for Player A was accepted." });
+  assert.equal(current(db).bid_status, "accepted");
+  assert.equal(current(db).review_state, "auto_approved");
+  assert.equal(conflicts(db), 0);
+  assert.equal(versions(db), 2);
+  await visibility(db, true);
+});
+
+test("R-02.b mixed bid outcomes in one excerpt do not establish a same-round conflict", async t => {
+  const db = await acceptedBid(t);
+  await report(db, 2, "pending", { status: "bid", bid: "rejected",
+    wording: "Club B's second bid for Player A was accepted after a previous offer was rejected." });
+  assert.equal(current(db).review_state, "needs_review");
+  assert.equal(conflicts(db), 0);
+  await visibility(db, false);
+});
+
+test("R-02.b an unnumbered prior bid cannot be matched by timestamp alone", async t => {
+  const db = await acceptedBid(t, "reported");
+  await report(db, 5, "pending", { status: "bid", bid: "rejected",
+    wording: "Club B's second bid for Player A was rejected." });
+  assert.equal(current(db).review_state, "needs_review");
+  assert.equal(conflicts(db), 0);
+  await visibility(db, false);
+});
+
+for (const reverse of [false, true]) {
+  test("R-03 fell through and completion both orders " + reverse, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const steps = [[4, "completed"], [2, "collapsed", { wording: "Player A's transfer to Club B fell through.", feed: "433" }]];
+    for (const args of reverse ? steps.reverse() : steps) await report(db, ...args);
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(conflicts(db), 1);
+    assert.equal(versions(db), 1);
+    await visibility(db, false);
+  });
+}
+test("R-03 late same-deal adverse evidence outside the automatic vocabulary stays under review", async t => {
+  const db = await migrations(); t.after(() => db.close());
+  await report(db, 4, "completed");
+  await report(db, 2, "collapsed", { wording: "The proposed transfer of Player A to Club B came to nothing." });
+  assert.equal(conflicts(db), 0);
+  await visibility(db, false);
+});
+for (const [suffix, visible] of [["This report is false.", false], ["Player C denies any agreement with Club D.", true]]) {
+  test("R-04 adjacent sentence " + suffix, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending");
+    const excerpt = "Player A has completed the transfer to Club B.";
+    await report(db, 2, "completed", { wording: excerpt + " " + suffix, excerpt });
+    await visibility(db, visible);
+    assert.equal(current(db).transfer_outcome, visible ? "completed" : "pending");
+  });
+}
+for (const [wording, visible] of [["Club B is interested in Player A.", false], ["Club B's bid for Player A was accepted.", true]]) {
+  test("R-05 submitted to accepted needs affirmative evidence " + visible, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending", { status: "bid", bid: "submitted", wording: "Club B submitted a bid for Player A." });
+    await report(db, 2, "pending", { status: "bid", bid: "accepted", wording });
+    assert.equal(current(db).bid_status, visible ? "accepted" : "submitted");
+    await visibility(db, visible);
+  });
+}
+
+let pipeline;
+async function sitePipeline() {
+  if (!pipeline) {
+    const { build } = await import("vite");
+    const bundle = await build({ configFile: false, logLevel: "silent",
+      plugins: [{ name: "local-server-only", resolveId(id) { if (id === "server-only") return "\0local-only"; },
+        load(id) { if (id === "\0local-only") return "export {}"; } }],
+      build: { write: false, minify: false, target: "es2022",
+        lib: { entry: path.join(root, "lib/news/pipeline.server.ts"), formats: ["es"] },
+        rollupOptions: { external: ["cloudflare:workers"] } } });
+    const code = bundle[0].output.find(item => item.type === "chunk" && item.isEntry).code;
+    pipeline = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
+  }
+  return pipeline;
+}
+for (const route of ["site", "sidecar"]) for (const fault of ["writer", "revision"]) for (const material of [true, false]) {
+  test(`R-06 ${route} ${fault} failure, material=${material}`, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending");
+    if (fault === "revision") db.exec("CREATE TRIGGER inject_failure BEFORE INSERT ON article_revisions BEGIN SELECT RAISE(ABORT,'synthetic revision failure'); END");
+    const summary = await report(db, 2, material ? "collapsed" : "pending", { route, writerFailure: fault === "writer" });
+    assert.equal(summary.retryable + summary.needsReview, 1);
+    assert.equal(versions(db), 1);
+    await visibility(db, !material);
+  });
+}
+
+for (const [bid, wording] of [
+  ["preparing", "Club B is preparing a bid for Player A."],
+  ["submitted", "Club B submitted a bid for Player A."],
+  ["withdrawn", "Club B withdrew its bid for Player A."],
+]) {
+  test("R-05 verified initial bid state " + bid, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending", { status: "bid", bid, wording });
+    assert.equal(current(db).bid_status, bid);
+    await visibility(db, true);
+  });
+}
+test("R-05 an unrelated acceptance in the bid sentence is insufficient", async t => {
+  const db = await migrations(); t.after(() => db.close());
+  await report(db, 1, "pending", { status: "bid", bid: "submitted", wording: "Club B submitted a bid for Player A." });
+  await report(db, 2, "pending", { status: "bid", bid: "accepted",
+    wording: "Club B submitted a bid for Player A and a contract extension was accepted." });
+  assert.equal(current(db).bid_status, "submitted");
+  assert.equal(versions(db), 1);
+  await visibility(db, false);
+});
