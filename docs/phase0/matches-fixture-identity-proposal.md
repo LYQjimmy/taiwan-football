@@ -29,11 +29,13 @@ The bound on this approach: `provider_updated_at` records the **run** time, not
 a provider-reported update time, and the season is inferred. Both are
 conservative but not exact.
 
-`last_synced_at` and `updated_at` are also written from the run's `completedAt`,
-so replaying a stale batch after a newer run moves them backwards. That is a
-sync-observability concern tracked with D-08; this phase deliberately does not
-add a timestamp guard for it, because the schema has no provider-supplied
-update time to compare against.
+`last_synced_at` and `updated_at` are written from the run's `completedAt`, so
+they are guarded with a monotonic comparison: replaying a stale batch after a
+newer run no longer moves them backwards (Phase 1A-4, covered by
+`tests/matches/behavior/fixture-timestamps-monotonic.test.mjs`). The remaining
+sync-observability gap — a **per-competition** last success — is still tracked
+with D-08 and needs the schema proposed in
+[`matches-per-competition-sync-proposal.md`](./matches-per-competition-sync-proposal.md).
 
 ## Gaps the current schema cannot express
 

@@ -61,6 +61,12 @@ export async function listUpcomingFixtures(
       disruptionCutoff,
       safeLimit,
     ).all<PublicFixtureRow>()).results ?? [];
+    // Per-competition last sync needs storage the current schema does not have;
+    // see docs/phase0/matches-per-competition-sync-proposal.md. Until that
+    // migration lands this is the latest run-wide success, which can be newer
+    // than this competition's own data, so D-08 remains open. Deriving it from
+    // `fixtures.last_synced_at` would be wrong: legitimate empty data has no
+    // fixture row, and a partial success would still move it.
     const lastSync = await database.prepare(`
       SELECT completed_at
       FROM fixture_sync_runs

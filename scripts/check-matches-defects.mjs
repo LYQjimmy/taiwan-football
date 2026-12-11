@@ -116,6 +116,7 @@ for (const outcome of outcomes) {
   console.log(`${outcome.id}  ${marker}  ${outcome.title}`);
   console.log(`      audit:    ${outcome.audit}`);
   console.log(`      test:     ${outcome.file}`);
+  if (outcome.blocked) console.log(`      blocked:  ${outcome.blocked}`);
   console.log(`      expected: ${describeExpectation(outcome.expect)}`);
   console.log(
     `      actual:   ${outcome.reason} (${outcome.failure.code ?? "no code"}/${outcome.failure.failureType ?? "no type"}): ${outcome.detail}`,
@@ -138,6 +139,7 @@ await writeFile(
       id: item.id,
       audit: item.audit,
       status: item.status,
+      blocked: item.blocked ?? null,
       reason: item.reason,
       expected: describeExpectation(item.expect),
       actual: item.detail,

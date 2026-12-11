@@ -2,7 +2,8 @@
 
 Phase 1A-1 test foundation for the matches pipeline, extended in Phase 1A-2
 when D-02 and D-05 were fixed, in Phase 1A-2b when D-03 and D-04 were fixed,
-and in Phase 1A-3 when D-01, D-06 and D-09 were fixed. Everything here runs
+in Phase 1A-3 when D-01, D-06 and D-09 were fixed, and in Phase 1A-4 when
+D-07 was fixed. Everything here runs
 offline: Vite's SSR module
 runner loads the real TypeScript modules, `node:sqlite` backs a minimal D1 shim
 through the same `__SITES_D1_TEST_DATABASE__` hook that `db/index.ts` already
@@ -24,8 +25,28 @@ Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audi
 ## Fixed defects
 
 D-02 (M-15/M-21), D-03 (M-22), D-04 (M-21/M-22), D-05 (M-16),
-D-01 (M-27), D-06 (M-11) and D-09 (M-30) are fixed.
+D-01 (M-27), D-06 (M-11), D-07 (M-33) and D-09 (M-30) are fixed.
 Their cases moved to `behavior/` and now run in CI:
+
+* `behavior/public-error-caching.test.mjs` — an outage is never cached
+  (D-07/M-33): a 503 from `/api/matches` is `no-store` and carries no
+  `max-age` / `s-maxage` / `stale-while-revalidate` in the route response or the
+  final Worker response. The competition page stays `no-store` both when data
+  is unavailable and when it renders, the 400 stays `no-store`, and a
+  successful API response keeps `public, max-age=300, s-maxage=900,
+  stale-while-revalidate=3600` with no `no-store`.
+* `behavior/fixture-timestamps-monotonic.test.mjs` — `fixtures.last_synced_at`
+  and `fixtures.updated_at` only move forward (D-08 timestamp half): a newer
+  run advances them, replaying an older batch cannot lower them, a first
+  (older) batch still records its own time, and a stale batch cannot revert a
+  newer round or kickoff either.
+* `behavior/competition-timestamp-format.test.mjs` — `competitions.updated_at`
+  compares mixed timestamp formats safely (R-01): a seeded SQLite
+  `CURRENT_TIMESTAMP` value (`YYYY-MM-DD HH:MM:SS`) and an ingest ISO 8601
+  value (`YYYY-MM-DDTHH:MM:SS.sssZ`) are normalised before comparison, so an
+  earlier ISO time cannot beat a later SQLite time on the same day, an older
+  batch cannot lower a newer value, a newer batch still advances it, and the
+  same instant in a different format keeps its stored representation.
 
 * `behavior/provider-application-errors.test.mjs` — API-Football's HTTP 200
   `errors` payload is classified instead of being treated as success (D-01):
@@ -85,7 +106,9 @@ Their cases moved to `behavior/` and now run in CI:
   re-checked with its updated round and kickoff, so a stale snapshot alone
   cannot bind a conflicting candidate.
 
-Three defects (D-07, D-08, D-10) remain open and expected red.
+Two defects (D-08, D-10) remain open and expected red. D-08's public
+per-competition `last_synced_at` is blocked on a schema change; the proposal is
+[`docs/phase0/matches-per-competition-sync-proposal.md`](../../docs/phase0/matches-per-competition-sync-proposal.md).
 
 The remaining fixture-identity limits (no explicit season column, no
 provider-supplied update time, no unresolved queue) and the proposed schema are
@@ -111,8 +134,8 @@ npm run test:matches:defects    # red expectations, reports REPRODUCED per case
 A single case can always be run on its own:
 
 ```sh
-node --test tests/matches/defects/d07-public-503-cache.test.mjs
-node scripts/check-matches-defects.mjs D-07   # or --list
+node --test tests/matches/defects/d08-last-synced-per-competition.test.mjs
+node scripts/check-matches-defects.mjs D-08   # or --list
 ```
 
 ## How a defect counts as reproduced
@@ -159,11 +182,12 @@ The classifier has its own positive/negative unit tests in
   timestamp. A round/season conflict or an ambiguous candidate set keeps the
   rows separate but is not queued for review; see
   [`docs/phase0/matches-fixture-identity-proposal.md`](../../docs/phase0/matches-fixture-identity-proposal.md).
-* **An older batch can move `last_synced_at` / `updated_at` backwards.** Both
-  are written from the run's `completedAt`, so replaying a stale payload after
-  a newer run lowers them even though the fixture row is not otherwise
-  damaged. This is a display/observability concern tracked with D-08
-  (per-competition last sync), not fixed here.
+* **The public `last_synced_at` is still run-global.** The fixture timestamps
+  only move forward now, but the public value is derived from fully successful
+  sync runs with no competition association, so another competition's success
+  can label stale data. Fixing it needs `competition_sync_state`; see
+  [`docs/phase0/matches-per-competition-sync-proposal.md`](../../docs/phase0/matches-per-competition-sync-proposal.md).
+  The migration is not implemented, so D-08 remains reproducible.
 * **A partial-only batch may leave the public `last_synced_at` unchanged.**
   A `partial` run still stores its successful fixtures and failure reasons, but
   the public "last synced" value is derived from fully successful sync records;
@@ -186,8 +210,9 @@ The classifier has its own positive/negative unit tests in
   errors, throttling or a real remote migration.
 * No workerd/Wrangler coverage: `cron`, Cloudflare bindings and `wrangler dev`
   are not exercised.
-* No page/UI coverage: only `/api/matches`, not `app/matches/**` rendering,
-  empty states or M-41 provider attribution.
+* Page coverage is limited to response headers and the unavailable/empty marker:
+  `behavior/public-error-caching.test.mjs` renders `/matches/:slug`, but empty
+  states and M-41 provider attribution are still untested.
 * Provider payloads are fixtures; real API field drift and rate limiting are
   out of scope.
 
