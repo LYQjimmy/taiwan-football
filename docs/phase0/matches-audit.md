@@ -362,11 +362,13 @@ D-10（M-04）已修復：
 - 賽季選擇改為 `apiFootballSeasonsForWindow`：回傳所有 `start`／`end`
   與 42 天視窗重疊的年份（含邊界日期），不再只取 `current` 或年份最大者。
 - **請求去重與 fixture 歸屬是兩件事**：請求計畫以 `leagueId:season` 去重；
-  同一 league id 被多個賽事引用時只發一次，但結果會為每個引用該任務的
-  賽事各複製一份。`fixtures` 仍只有單一 `competition_id` 外鍵，現有 schema
-  **不支援**同一 fixture 的多重歸屬（沒有 fixture ↔ competition 關聯表）；
-  共用 league id 時會產生多列，各自指向不同賽事，而非共享一列。重複的
-  目錄賽季也收斂為一次請求。
+  同一 league id 被多個賽事引用時只發一次，payload 會為每個引用該任務的
+  賽事各產生一份結果。但 ingest 以 provider fixture ID 查找既有資料列
+  （`fixturesByProvider`），相同 provider fixture ID 只會指向**單一**
+  `fixtures` 資料列，且 UPDATE 不會改寫 `competition_id`。因此該列保留最初
+  寫入的 `competition_id`；現有 schema 沒有 fixture ↔ competition 關聯表，
+  **不支援多重歸屬，也不能保證跨賽事產生多列**。重複的目錄賽季仍收斂為
+  一次請求。
 - 任一必要賽季失敗時，該賽事為 `partial`（其他賽季或供應商成功）或
   `failed`（全部失敗），不會誤報完整成功；成功賽季的 fixtures 仍寫入，
   且不推進完整成功時間。所有重疊賽季都回合法空資料時仍是完整成功。

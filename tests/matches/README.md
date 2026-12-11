@@ -101,11 +101,13 @@ D-10 (M-04) are fixed. Their cases moved to `behavior/` and now run in CI:
   season still makes one request, and seasons that do not overlap are never
   requested. Duplicate catalog years and league IDs shared by two competitions
   collapse into one **request-plan** entry; each referencing competition still
-  receives its own result copy. That is not multi-attribution: `fixtures` has a
-  single `competition_id`, so a genuinely shared fixture is stored once per
-  competition and the schema has no fixture ↔ competition link table. A legal
-  empty response from all seasons is a full success, a fixture returned by two
-  overlapping seasons is stored once, and one failed season makes the
+  receives its own payload result. That is not multi-attribution: ingest looks
+  fixtures up by provider fixture ID, so the same API-Football fixture ID maps
+  to a single `fixtures` row and keeps its existing `competition_id` (the
+  update never rewrites it). The schema has no fixture ↔ competition link
+  table, so cross-competition rows and multiple attribution are not guaranteed.
+  A legal empty response from all seasons is a full success, a fixture returned
+  by two overlapping seasons is stored once, and one failed season makes the
   competition `partial` with no full-success time while the other season's
   fixtures still reach `/api/matches`. The suite also covers a 51-result
   two-season payload (38 API-Football + 13 football-data), distinct fixtures
