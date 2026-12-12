@@ -107,6 +107,11 @@ export function citedFacts(category: Identity["category"], claims: Partial<Facts
 
 // The event may retain an earlier progress milestone for transition checks.
 // Bind it to the revision, but only expose milestones supported by this edition.
-export function claimBinding(text: string, position: number, headline: boolean, progress: Facts["transfer_status"]) {
-  return JSON.stringify({ field: "summary", text, position, headline, progress });
+export function claimBinding(text: string, position: number, headline: boolean, progress: Facts["transfer_status"],
+  retained: { bid?: string; scope?: string } = {}) {
+  // Internal continuity markers never add a citation or a public claim.
+  return JSON.stringify({
+    field: "summary", text, position, headline, progress,
+    retained: retained.bid || retained.scope ? retained : undefined,
+  });
 }

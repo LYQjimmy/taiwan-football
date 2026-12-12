@@ -190,6 +190,47 @@ function publicClub(event: EventCandidateProposal) {
   return event.to_club ?? (event.category !== "transfer" && event.clubs.length === 1 ? event.clubs[0] : null);
 }
 
+// A later edition can omit an established fact. Only a real citation in an
+// installed edition of this event can supply the historical comparison.
+async function loadTransferHistory(database: D1Database, existing: ExistingEvent, event: EventCandidateProposal) {
+  type HistoricalClaim = AssertionForArticle & {
+    caption_raw: string;
+    revision_number: number;
+    cited_text: string;
+  };
+  const history = await database.prepare(`SELECT s.assertion_id, s.source, s.subject_text, s.predicate,
+      s.object_text, s.modality, s.evidence_excerpt, v.caption_raw, r.revision_number,
+      json_extract(CASE WHEN json_valid(ae.supported_claim) THEN ae.supported_claim END, '$.text') AS cited_text
+    ${evidenceRelations}
+    JOIN article_evidence ae ON ae.assertion_id = s.assertion_id
+    JOIN article_revisions r ON r.article_revision_id = ae.article_revision_id
+    JOIN news_articles a ON a.article_id = r.article_id AND a.event_id = es.event_id
+    WHERE es.event_id = ? AND ${eligibleEvidence} AND es.source_role <> 'pending_revision'
+      AND json_extract(CASE WHEN json_valid(ae.supported_claim) THEN ae.supported_claim END, '$.field') = 'summary'
+      AND json_type(CASE WHEN json_valid(r.used_assertion_ids_json) THEN r.used_assertion_ids_json END) = 'array'
+      AND instr(r.summary, json_extract(CASE WHEN json_valid(ae.supported_claim) THEN ae.supported_claim END, '$.text')) > 0
+      AND r.revision_number <= a.current_revision_number AND r.article_status = 'published'
+      AND r.published_at IS NOT NULL AND s.assertion_id IN (
+        SELECT value FROM json_each(CASE WHEN json_valid(r.used_assertion_ids_json) THEN r.used_assertion_ids_json ELSE '[]' END)
+        WHERE type = 'text')
+    ORDER BY r.revision_number DESC`).bind(existing.event_id).all<HistoricalClaim>();
+
+  // Recover omitted fields from older editions written before retention was
+  // introduced. Never combine different editions to guess the current round.
+  let bidRevision: number | undefined;
+  existing.bidEvidence = [];
+  for (const item of history.results ?? []) {
+    const claim = supportedClaim(event, item, item.caption_raw);
+    if (!claim || claim.text !== item.cited_text) continue;
+    if (claim.facts.agreement_scope) existing.agreement_scope ??= claim.facts.agreement_scope;
+    if (!claim.facts.bid_status) continue;
+    bidRevision ??= item.revision_number;
+    if (item.revision_number !== bidRevision) continue;
+    existing.bid_status ??= claim.facts.bid_status;
+    if (existing.bid_status === claim.facts.bid_status) existing.bidEvidence.push(item);
+  }
+}
+
 async function stageEvent(database: D1Database, row: PendingRevision, event: EventCandidateProposal,
   assertions: AssertionForArticle[], runId: string, needsReview: boolean) {
   const eventKey = buildEventKey(event, row.source_published_at);
@@ -200,24 +241,21 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
     .bind(eventKey, window).first<ExistingEvent>();
   const now = new Date().toISOString();
   const eventId = existing?.event_id ?? crypto.randomUUID();
-  if (existing && differingFinalBids(existing.bid_status, event.bid_status)) {
-    // Compare against evidence actually cited by the current version, never an
-    // arbitrary past bid or the newly submitted assertion.
-    const prior = await database.prepare(`SELECT s.assertion_id, s.source, s.subject_text, s.predicate,
-      s.object_text, s.modality, s.evidence_excerpt, raw.caption_raw
-      FROM news_articles a
-      JOIN article_revisions r ON r.article_id = a.article_id AND r.revision_number = a.current_revision_number
-      JOIN article_evidence ae ON ae.article_revision_id = r.article_revision_id
-      JOIN event_sources es ON es.event_id = a.event_id AND es.assertion_id = ae.assertion_id
-      JOIN source_assertions s ON s.assertion_id = es.assertion_id AND s.assertion_status = 'active'
-      JOIN raw_post_revisions raw ON raw.revision_id = s.revision_id
-      JOIN raw_posts post ON post.raw_post_id = raw.raw_post_id AND post.current_revision_id = raw.revision_id
-      WHERE a.event_id = ? AND raw.caption_raw IS NOT NULL AND post.unavailable_at IS NULL AND raw.unavailable_at IS NULL`)
-      .bind(existing.event_id).all<AssertionForArticle & { caption_raw: string }>();
-    existing.bidEvidence = prior.results ?? [];
-  }
   const candidates = [...new Set(event.assertion_indexes)].flatMap(i => assertions[i] ? [assertions[i]] : []);
-  const { action, selected, conflicts } = assessPublication(existing, event, row.source_published_at, candidates, row.caption_raw ?? "");
+  const caption = row.caption_raw ?? "";
+  let comparison = event;
+  if (existing && event.category === "transfer") {
+    // A missing extraction label must not bypass a documented opposite bid
+    // before the stale-message check. This does not add a public citation.
+    if (!event.bid_status || event.bid_status === "none") {
+      const decisions = new Set(candidates.map(a => supportedClaim(event, a, caption)?.facts.bid_status).filter(Boolean));
+      if (decisions.size === 1) comparison = { ...event, bid_status: [...decisions][0] ?? null };
+    }
+    if (differingFinalBids(existing.bid_status, comparison.bid_status) || !existing.bid_status || !existing.agreement_scope) {
+      await loadTransferHistory(database, existing, event);
+    }
+  }
+  const { action, selected, conflicts } = assessPublication(existing, comparison, row.source_published_at, candidates, caption);
   // Even a link to a needs_review assertion closes PUBLIC_EVENT. Leave ignored
   // input on its own processing run, without changing the current publication.
   if (action === "ignore") return { eventId, existing, blocked: false, publish: false, material: false, selected: [] };
@@ -315,9 +353,13 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
   if (currentUsed.length && assessPublication(previous, verified, row.source_published_at, currentUsed, row.caption_raw ?? "").action !== "publish")
     throw new AIProviderError("schema_invalid", false);
   const progress = retainedProgress(previous, verified);
+  const retained = {
+    bid: !facts.bid_status && previous?.bid_status ? previous.bid_status : undefined,
+    scope: !facts.agreement_scope && previous?.agreement_scope ? previous.agreement_scope : undefined,
+  };
   const bindings = new Map(ids.map((id, position) => {
     const text = byId.get(id)!.supported_claim;
-    return [id, claimBinding(text, position, text === proposal.value.title, progress)];
+    return [id, claimBinding(text, position, text === proposal.value.title, progress, retained)];
   }));
   const existing = await database.prepare(`SELECT a.article_id, a.current_revision_number,
     (SELECT article_revision_id FROM article_revisions WHERE article_id = a.article_id AND revision_number = a.current_revision_number) AS current_revision_id,
@@ -380,7 +422,8 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
       transfer_fee_json = ?, contract_length = ?, event_proposition = ?,
       primary_source = ?,
       updated_at = ? WHERE event_id = ? AND ${installed}`).bind(
-      row.source_published_at, progress, facts.bid_status, facts.agreement_scope, facts.transfer_outcome,
+      row.source_published_at, progress, facts.bid_status ?? retained.bid ?? null,
+      facts.agreement_scope ?? retained.scope ?? null, facts.transfer_outcome,
       facts.transfer_outcome === "completed" ? "confirmed" : "developing", event.official_basis,
       event.transfer_fee ? JSON.stringify(event.transfer_fee) : null, event.contract_length, event.event_proposition,
       byId.get(ids[0])!.source, now, eventId, revisionId,

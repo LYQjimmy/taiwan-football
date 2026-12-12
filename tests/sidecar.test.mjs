@@ -956,3 +956,105 @@ test("B-R02 pagination skips corrupt rows before counting valid editions", async
   assert.deepEqual(last.articles, [before[3]]);
   assert.equal(last.next_cursor, null);
 });
+
+for (const route of ["site", "sidecar"]) {
+  async function agreementAfterBid(t) {
+    const db = await migrations();
+    t.after(() => db.close());
+    await report(db, 2, "pending", { route, status: "bid", bid: "accepted",
+      wording: "Club B's second bid for Player A was accepted." });
+    assert.equal(current(db).bid_status, "accepted");
+    await report(db, 4, "pending", { route, feed: "433" });
+    assert.equal(versions(db), 2);
+    const [article] = (await (await call(db, "/api/news")).json()).articles;
+    assert.equal(article.transfer.status, "agreement");
+    assert.equal(article.transfer.bid_status, null);
+    assert.deepEqual(article.sources.map(source => source.name), ["433"]);
+    assert.equal((await (await call(db, "/api/news?source=fabriziorom")).json()).articles.length, 0);
+    assert.deepEqual((await (await call(db, "/api/news/" + article.id)).json()).article, article);
+    return db;
+  }
+
+  for (const day of [3, 5]) {
+    test("B-R05 accepted then agreement still conflicts with second rejection on " + route + " day " + day, async t => {
+      const db = await agreementAfterBid(t);
+      await report(db, day, "pending", { route, status: "bid", bid: "rejected",
+        wording: "Club B's second bid for Player A was rejected." });
+      assert.equal(current(db).review_state, "needs_review");
+      assert.equal(current(db).bid_status, "accepted");
+      assert.equal(conflicts(db), 1);
+      assert.equal(versions(db), 2);
+      await visibility(db, false);
+    });
+  }
+
+  for (const reason of ["unknown round", "retracted", "unavailable", "missing citation"]) {
+    test("B-R05 ambiguous history requires review without a conflict on " + route + ": " + reason, async t => {
+      const db = await agreementAfterBid(t);
+      if (reason === "retracted") db.exec("UPDATE source_assertions SET assertion_status='retracted' WHERE source='fabriziorom'");
+      if (reason === "unavailable") db.exec("UPDATE raw_post_revisions SET unavailable_at='now' WHERE revision_id IN (SELECT revision_id FROM source_assertions WHERE source='fabriziorom')");
+      if (reason === "missing citation") db.exec("DELETE FROM article_evidence WHERE article_revision_id IN (SELECT article_revision_id FROM article_revisions WHERE revision_number=1)");
+      const round = reason === "unknown round" ? "" : "second ";
+      await report(db, 3, "pending", { route, status: "bid", bid: "rejected",
+        wording: "Club B's " + round + "bid for Player A was rejected." });
+      assert.equal(current(db).review_state, "needs_review");
+      assert.equal(current(db).bid_status, "accepted");
+      assert.equal(conflicts(db), 0);
+      assert.equal(versions(db), 2);
+      await visibility(db, false);
+    });
+  }
+
+  test("B-R05 a late documented rejection still conflicts when the model omits the bid label on " + route, async t => {
+    const db = await agreementAfterBid(t);
+    await report(db, 3, "pending", { route, status: "bid", bid: "none",
+      wording: "Club B's second bid for Player A was rejected." });
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(current(db).bid_status, "accepted");
+    assert.equal(conflicts(db), 1);
+    await visibility(db, false);
+  });
+
+  test("B-R05 an old edition with lost internal status still checks cited history on " + route, async t => {
+    const db = await agreementAfterBid(t);
+    db.exec(`UPDATE news_events SET bid_status = NULL;
+      UPDATE article_evidence SET supported_claim = json_remove(supported_claim, '$.retained')`);
+    await report(db, 5, "pending", { route, status: "bid", bid: "rejected",
+      wording: "Club B's second bid for Player A was rejected." });
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(conflicts(db), 1);
+    assert.equal(versions(db), 2);
+    await visibility(db, false);
+  });
+
+  test("B-R05 no evidence for stale rejection leaves a later agreement visible on " + route, async t => {
+    const db = await agreementAfterBid(t);
+    await report(db, 3, "pending", { route, status: "bid", bid: "rejected",
+      wording: "Club B is interested in Player A." });
+    assert.equal(current(db).review_state, "auto_approved");
+    assert.equal(current(db).bid_status, "accepted");
+    assert.equal(conflicts(db), 0);
+    assert.equal(versions(db), 2);
+    const [article] = (await (await call(db, "/api/news")).json()).articles;
+    assert.equal(article.transfer.status, "agreement");
+    assert.equal(article.transfer.bid_status, null);
+  });
+  test("B-R05 retains bid and scope through compatible multi-source editions on " + route, async t => {
+    const db = await agreementAfterBid(t);
+    assert.equal(current(db).bid_status, "accepted");
+    await report(db, 5, "pending", { route, wording: "Player A agreed personal terms with Club B." });
+    assert.equal(current(db).agreement_scope, "personal_terms");
+    await report(db, 6, "pending", { route, selectEvidence: all => all });
+    assert.equal(versions(db), 4);
+    assert.equal(current(db).bid_status, "accepted");
+    assert.equal(current(db).agreement_scope, "personal_terms");
+    for (const source of ["433", "fabriziorom"]) {
+      const [article] = (await (await call(db, "/api/news?source=" + source)).json()).articles;
+      assert.equal(article.transfer.bid_status, null);
+      assert.equal(article.transfer.agreement_scope, null);
+      assert.equal(article.sources.length, 2);
+      assert.deepEqual((await (await call(db, "/api/news/" + article.id)).json()).article, article);
+    }
+    await visibility(db, true);
+  });
+}

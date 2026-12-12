@@ -100,6 +100,7 @@ function verifiedRow(row: PublicRow): PublicRow | null {
   const citations = JSON.parse(row.citations_json) as Citation[];
   const ordered: string[] = [];
   const frames = [];
+  const bindings = [];
   let headline = false;
   let legacyCount = 0;
   for (const citation of citations) {
@@ -114,8 +115,8 @@ function verifiedRow(row: PublicRow): PublicRow | null {
       // Older editions only recorded summary text. Only a single distinct
       // sentence can unambiguously reconstruct both fields without ordering.
       if (binding.text !== claim.text || row.title !== claim.text || row.summary !== claim.text) return null;
-    } else if (claimBinding(claim.text, position, claim.text === row.title, row.transfer_status) !== citation.binding) {
-      return null;
+    } else {
+      bindings.push({ text: claim.text, position, encoded: citation.binding });
     }
     if (!legacy && position === 0 && citation.source !== row.primary_source) return null;
     headline ||= claim.text === row.title;
@@ -126,12 +127,21 @@ function verifiedRow(row: PublicRow): PublicRow | null {
   if (!headline || [...new Set(ordered)].join("") !== row.summary) return null;
   const facts = citedFacts(row.category, frames);
   if (!facts || row.transfer_outcome !== facts.transfer_outcome ||
-      (row.bid_status !== facts.bid_status && !(legacyCount && row.bid_status === "none" && !facts.bid_status)) ||
-      row.agreement_scope !== facts.agreement_scope ||
+      (facts.bid_status && row.bid_status !== facts.bid_status) ||
+      (facts.agreement_scope && row.agreement_scope !== facts.agreement_scope) ||
       row.event_state !== (facts.transfer_outcome === "completed" ? "confirmed" : "developing")) return null;
+  if (legacyCount && ((row.bid_status !== facts.bid_status && row.bid_status !== "none") ||
+      row.agreement_scope !== facts.agreement_scope)) return null;
+  const retained = {
+    bid: !facts.bid_status && row.bid_status ? row.bid_status : undefined,
+    scope: !facts.agreement_scope && row.agreement_scope ? row.agreement_scope : undefined,
+  };
+  for (const { text, position, encoded } of bindings) {
+    if (claimBinding(text, position, text === row.title, row.transfer_status, retained) !== encoded) return null;
+  }
   if (row.transfer_status !== facts.transfer_status &&
       (!facts.transfer_outcome || facts.transfer_outcome === "pending" || legacyCount > 0)) return null;
-  return { ...row, transfer_status: facts.transfer_status, bid_status: facts.bid_status };
+  return { ...row, transfer_status: facts.transfer_status, bid_status: facts.bid_status, agreement_scope: facts.agreement_scope };
 }
 
 function decodeCursor(value: string | null): { publishedAt: string; id: string } | null {
