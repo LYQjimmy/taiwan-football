@@ -21,6 +21,7 @@ type PublicFixtureRow = {
 export type UpcomingFixtureResult = {
   fixtures: PublicFixture[];
   lastSyncedAt: string | null;
+  lastDataReceivedAt: string | null;
   unavailable: boolean;
 };
 
@@ -61,19 +62,23 @@ export async function listUpcomingFixtures(
       disruptionCutoff,
       safeLimit,
     ).all<PublicFixtureRow>()).results ?? [];
-    // Per-competition last sync needs storage the current schema does not have;
-    // see docs/phase0/matches-per-competition-sync-proposal.md. Until that
-    // migration lands this is the latest run-wide success, which can be newer
-    // than this competition's own data, so D-08 remains open. Deriving it from
-    // `fixtures.last_synced_at` would be wrong: legitimate empty data has no
-    // fixture row, and a partial success would still move it.
-    const lastSync = await database.prepare(`
-      SELECT completed_at
-      FROM fixture_sync_runs
-      WHERE competitions_succeeded > 0
-      ORDER BY completed_at DESC
+    // Per-competition state lives in `competition_sync_state`. `lastSyncedAt`
+    // is the last *full* success (including legitimate empty data), while
+    // `lastDataReceivedAt` may be newer after a partial run. Neither borrows
+    // another competition's timestamp, and the internal attempt status/error
+    // summary never leaves the database.
+    const syncState = await database.prepare(`
+      SELECT state.last_succeeded_at AS last_succeeded_at,
+        state.last_data_received_at AS last_data_received_at
+      FROM competitions AS c
+      LEFT JOIN competition_sync_state AS state
+        ON state.competition_id = c.competition_id
+      WHERE c.slug = ?
       LIMIT 1
-    `).first<{ completed_at: string }>();
+    `).bind(competitionSlug).first<{
+      last_succeeded_at: string | null;
+      last_data_received_at: string | null;
+    }>();
 
     return {
       fixtures: rows.map((row) => ({
@@ -94,11 +99,17 @@ export async function listUpcomingFixtures(
           logoUrl: row.away_logo_url,
         },
       })),
-      lastSyncedAt: lastSync?.completed_at ?? null,
+      lastSyncedAt: syncState?.last_succeeded_at ?? null,
+      lastDataReceivedAt: syncState?.last_data_received_at ?? null,
       unavailable: false,
     };
   } catch {
-    return { fixtures: [], lastSyncedAt: null, unavailable: true };
+    return {
+      fixtures: [],
+      lastSyncedAt: null,
+      lastDataReceivedAt: null,
+      unavailable: true,
+    };
   }
 }
 

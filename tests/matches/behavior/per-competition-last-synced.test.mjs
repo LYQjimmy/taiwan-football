@@ -1,7 +1,7 @@
-// Defect D-08 (audit M-19): the public page and API label data with the most
-// recent *global* sync run. If LaLiga is three days stale but the Premier
-// League synced an hour ago, the LaLiga page still claims the fresher
-// timestamp, so a stalled competition looks healthy.
+// D-08 (audit M-19): the public page and API label data with the most recent
+// *global* sync run. If LaLiga is three days stale but the Premier League
+// synced an hour ago, the LaLiga page still claims the fresher timestamp, so a
+// stalled competition looks healthy.
 //
 // The public `last_synced_at` must be the moment that *this* competition last
 // returned valid data. Sync attempts, partial successes, failures and other
@@ -10,17 +10,12 @@
 // competition must report null, and replaying an older batch must not move the
 // value backwards.
 //
-// Existing storage cannot represent this per competition:
-//   * `fixture_sync_runs` has no competition column and only run-wide counters;
-//   * `fixtures.last_synced_at` is per fixture, so a legitimate empty result
-//     has no row, and a partial success would still move it;
-//   * `competitions.updated_at` is NOT NULL with a CURRENT_TIMESTAMP default, so
-//     a never-synced competition would look synced at migration time.
-// The minimal schema proposal is
-// docs/phase0/matches-per-competition-sync-proposal.md. This case stays red
-// until that migration is approved and applied. Because the defect runner
-// requires exactly one failing test per case, every scenario is evaluated here
-// and reported through a single aggregated assertion.
+// Fixed by migration 0003 (`competition_sync_state`) and the per-competition
+// write/read paths. Extended coverage lives in
+// `per-competition-sync-state.test.mjs` (attempt/data/error fields, ordering,
+// replay, equal timestamps, write failure) and `sync-state-page.test.mjs`.
+// Because this regression mirrors the original defect, every scenario is
+// evaluated here and reported through a single aggregated assertion.
 import assert from "node:assert/strict";
 import test, { after, before } from "node:test";
 import {
@@ -183,7 +178,7 @@ test("D-08: last synced time must belong to the requested competition", async ()
     failures,
     [],
     [
-      "LaLiga must report its own last sync; the public value is still run-global.",
+      "The public last_synced_at must be the requested competition's own full success.",
       ...failures,
     ].join("\n"),
   );

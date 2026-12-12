@@ -8,6 +8,14 @@ import type {
   NormalizedTeam,
 } from "./types";
 
+// Bounded payload contract. A two-season catalog currently produces at most
+// 38 API-Football results (19 league IDs x 2 seasons) + 13 football-data
+// results = 51. The limit is deliberately larger so catalog growth is not a
+// breaking change, while still rejecting unbounded arrays. The ingest route's
+// 2 MB body cap remains the primary size guard.
+export const MAX_MATCH_SYNC_RESULTS = 200;
+export const MAX_MATCH_SYNC_FIXTURES_PER_RESULT = 1_500;
+
 const TEAM_ALIASES: Readonly<Record<string, string>> = {
   "internazionale milano": "inter milan",
   "inter": "inter milan",
@@ -269,7 +277,12 @@ function parseResult(value: unknown): CompetitionSyncResult | null {
   if (value.provider === "football_data" && !competition.footballDataCode && value.supported) {
     return null;
   }
-  if (!Array.isArray(value.fixtures) || value.fixtures.length > 1_500) return null;
+  if (
+    !Array.isArray(value.fixtures) ||
+    value.fixtures.length > MAX_MATCH_SYNC_FIXTURES_PER_RESULT
+  ) {
+    return null;
+  }
   const fixtures = value.fixtures.map((fixture) =>
     parseFixture(fixture, competition.id, value.provider as "api_football" | "football_data"),
   );
@@ -298,7 +311,7 @@ export function parseMatchSyncPayload(value: unknown): MatchSyncPayload {
     !Number.isInteger(value.requestCounts.apiFootball) ||
     !Number.isInteger(value.requestCounts.footballData) ||
     !Array.isArray(value.results) ||
-    value.results.length > 50
+    value.results.length > MAX_MATCH_SYNC_RESULTS
   ) {
     throw new Error("invalid_sync_payload");
   }

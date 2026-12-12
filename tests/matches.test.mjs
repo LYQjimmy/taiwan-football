@@ -290,7 +290,7 @@ test("incremental D1 migration preserves News V1 and creates optimized match tab
   database.close();
 });
 
-test("sidecar keeps provider keys in headers and stays within the free daily quota", async () => {
+test("sidecar keeps provider keys in headers and records the single/double-season request envelope", async () => {
   const sidecar = await readFile(path.join(root, "matches-sidecar/src/index.ts"), "utf8");
   const config = await readFile(path.join(root, "matches-sidecar/wrangler.jsonc"), "utf8");
   const providerLeagueCount = catalog.COMPETITIONS.reduce(
@@ -301,11 +301,33 @@ test("sidecar keeps provider keys in headers and stays within the free daily quo
   const secondaryCount = catalog.COMPETITIONS.filter(
     (competition) => competition.footballDataCode,
   ).length;
-  const apiFootballRequestsPerRun = 1 + providerLeagueCount;
-  const footballDataRequestsPerRun = secondaryCount;
-  assert.equal(apiFootballRequestsPerRun * 4, 80);
-  assert.ok(apiFootballRequestsPerRun * 4 <= 100);
-  assert.equal(footballDataRequestsPerRun * 4, 24);
+
+  // API-Football provider requests per run: one /leagues plus one /fixtures
+  // per league ID per overlapping season.
+  const apiFootballSingle = 1 + providerLeagueCount;
+  const apiFootballDouble = 1 + providerLeagueCount * 2;
+  // Worker subrequests: provider calls plus the final ingest POST.
+  const workerSingle = apiFootballSingle + secondaryCount + 1;
+  const workerDouble = apiFootballDouble + secondaryCount + 1;
+  // The /leagues call and the first /fixtures call run back to back; every
+  // later /fixtures call waits 7 s. Fixture requests are 19 / 38, so the
+  // pacing is 18 / 37 gaps.
+  const throttleSingle = (providerLeagueCount - 1) * 7;
+  const throttleDouble = (providerLeagueCount * 2 - 1) * 7;
+
+  assert.equal(providerLeagueCount, 19);
+  assert.equal(workerSingle, 27);
+  assert.equal(workerDouble, 46);
+  assert.equal(throttleSingle, 126);
+  assert.equal(throttleDouble, 259);
+  // 80/day is the single-season API-Football rate. 156/day is only the
+  // double-season assumption for all four rounds; it is not an absolute cap.
+  assert.equal(apiFootballSingle * 4, 80);
+  assert.equal(apiFootballDouble * 4, 156);
+  assert.ok(apiFootballDouble * 4 > 100);
+  // Cloudflare's free subrequest limit is 50 per invocation.
+  assert.ok(workerDouble <= 50);
+  assert.equal(secondaryCount * 4, 24);
   assert.match(sidecar, /"x-apisports-key": key/);
   assert.match(sidecar, /"X-Auth-Token": key/);
   assert.match(sidecar, /authorization: `Bearer \$\{token\}`/);

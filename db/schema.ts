@@ -441,3 +441,29 @@ export const fixtureSyncRuns = sqliteTable(
     ),
   ],
 );
+
+// Per-competition sync state. `last_succeeded_at` is the public
+// `last_synced_at`; `last_data_received_at` records the last run that produced
+// at least one successful provider result (including legitimate empty data).
+// All timestamps are nullable because `NULL` means "never observed"; they are
+// never backfilled from run-wide history.
+export const competitionSyncState = sqliteTable(
+  "competition_sync_state",
+  {
+    competitionId: text("competition_id")
+      .primaryKey()
+      .references(() => competitions.competitionId),
+    lastAttemptedAt: text("last_attempted_at"),
+    lastSucceededAt: text("last_succeeded_at"),
+    lastDataReceivedAt: text("last_data_received_at"),
+    lastAttemptStatus: text("last_attempt_status"),
+    lastErrorSummary: text("last_error_summary"),
+    updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+  },
+  (table) => [
+    check(
+      "competition_sync_state_status_check",
+      sql`${table.lastAttemptStatus} IN ('succeeded','partial','failed')`,
+    ),
+  ],
+);
