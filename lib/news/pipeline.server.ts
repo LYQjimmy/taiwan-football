@@ -19,6 +19,8 @@ import {
   buildEventKey,
   deterministicEligibility,
   enforceAnalysisInvariants,
+  publicClub,
+  unsafeNewsData,
   transferWindowFor,
 } from "./rules";
 
@@ -186,12 +188,6 @@ async function persistAssertions(database: D1Database, row: PendingRevision, run
   }));
 }
 
-// Personnel and competition reports can supply a single club without
-// describing a transfer destination. Preserve the original event key.
-function publicClub(event: EventCandidateProposal) {
-  return event.to_club ?? (event.category !== "transfer" && event.clubs.length === 1 ? event.clubs[0] : null);
-}
-
 // A later edition can omit an established fact. Only a real citation in an
 // installed edition of this event can supply the historical comparison.
 async function loadTransferHistory(database: D1Database, existing: ExistingEvent, event: EventCandidateProposal) {
@@ -342,6 +338,7 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
     event: { ...event, assertion_indexes: [], event_proposition: assertions.map(a => a.draft.supported_claim).join("") },
     assertions: assertions.map(a => ({ ...a.draft })),
   });
+  if (unsafeNewsData(proposal.value)) throw new AIProviderError("schema_invalid", false);
   const ids = proposal.value.used_assertion_ids;
   const byId = new Map(assertions.map(({ draft, origin, facts }) => [draft.assertion_id, { ...draft, origin, facts }]));
   const used = ids.map(id => byId.get(id));
@@ -489,6 +486,11 @@ export async function processRevision(database: D1Database, row: PendingRevision
   const claim = existingClaim ?? await claimProcessingRun(database, row, provider);
   if (!claim) return;
   summary.attempted += 1;
+  if (unsafeNewsData(input)) {
+    await markRun(database, claim.runId, "needs_review", { errorClass: "unsafe_input" });
+    summary.needsReview += 1;
+    return;
+  }
   if (!eligibility.eligible) {
     await markRun(database, claim.runId, "succeeded");
     await database.prepare("UPDATE raw_posts SET processed = 1 WHERE raw_post_id = ? AND current_revision_id = ?").bind(row.raw_post_id, row.revision_id).run();
@@ -564,6 +566,10 @@ export async function prepareSidecarTasks(options: {
     const claim = await claimProcessingRun(options.database, row, options.provider);
     if (!claim) continue;
     const input: RawPostAIInput = { source: row.source, source_post_timestamp: row.source_published_at, caption: row.caption_raw ?? "" };
+    if (unsafeNewsData(input)) {
+      await markRun(options.database, claim.runId, "needs_review", { errorClass: "unsafe_input" });
+      continue;
+    }
     if (!deterministicEligibility(input).eligible) {
       await markRun(options.database, claim.runId, "succeeded");
       await options.database.prepare("UPDATE raw_posts SET processed = 1 WHERE raw_post_id = ? AND current_revision_id = ?")

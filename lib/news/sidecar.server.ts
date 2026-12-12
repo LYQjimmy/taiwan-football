@@ -6,7 +6,7 @@ import { AIProviderError } from "../ai/gemini.server";
 import type { GeminiErrorClass } from "../ai/gemini-error";
 import type { PublicInstagramPost } from "../meta-instagram.server";
 import { upsertRawPosts } from "../raw-posts.server";
-import { buildEventKey, enforceAnalysisInvariants } from "./rules";
+import { buildEventKey, enforceAnalysisInvariants, unsafeAnalysis, unsafeNewsData } from "./rules";
 import { updateSourceHealth } from "./source-health.server";
 import {
   sidecarDraftEvidence,
@@ -84,10 +84,16 @@ function safeError(value: unknown): SafeError {
   return { error_class: row.error_class as GeminiErrorClass, retryable: row.retryable, http_status: httpStatus, google_code: googleCode, google_status: googleStatus };
 }
 
+// Scan the entire payload before the parser projects it onto known keys.
+function sidecarAnalysis(value: unknown) {
+  return unsafeNewsData(value) ? unsafeAnalysis() : parseRawPostAnalysis(value);
+}
+
 function preparedArticle(value: unknown): PreparedArticle {
   const row = object(value);
   exactKeys(row, ["event_key", "title", "summary", "used_assertion_ids", "usage"]);
-  return { ...parseArticleProposal(row), event_key: requiredString(row.event_key, 2000), usage: usage(row.usage) };
+  const { title, summary, used_assertion_ids } = row;
+  return { ...parseArticleProposal({ title, summary, used_assertion_ids }), event_key: requiredString(row.event_key, 2000), usage: usage(row.usage) };
 }
 
 async function runtimeEnvironment(): Promise<RuntimeEnvironment> {
@@ -263,7 +269,7 @@ export async function prepareArticleEvidence(value: unknown, database: D1Databas
   const runId = requiredString(row.run_id, 100);
   const pending = await processingRow(database, runId, requiredString(row.revision_id, 200));
   if (pending?.status !== "processing") throw new Error("run_not_claimed");
-  const analysis = enforceAnalysisInvariants({ source: pending.source, source_post_timestamp: pending.source_published_at, caption: pending.caption_raw ?? "" }, parseRawPostAnalysis(row.analysis));
+  const analysis = enforceAnalysisInvariants({ source: pending.source, source_post_timestamp: pending.source_published_at, caption: pending.caption_raw ?? "" }, sidecarAnalysis(row.analysis));
   return sidecarDraftEvidence(database, pending, analysis, runId);
 }
 
@@ -290,7 +296,7 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
       // The worker can finish its analysis before drafting fails. Revalidate
       // that evidence through the same staging path as the Sites provider.
       if (result.analysis != null) {
-        const analysis = parseRawPostAnalysis(result.analysis);
+        const analysis = sidecarAnalysis(result.analysis);
         if (!Array.isArray(result.articles) || result.articles.length !== 0) throw new Error("schema_invalid");
         const provider = new PrecomputedProvider(analysis, usage(result.usage), new Map(), pending.source_published_at, providerError);
         await processRevision(database, pending, provider, summary, { runId, retryCount: pending.retry_count });
@@ -303,7 +309,7 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
       continue;
     }
     if (!Array.isArray(result.articles)) throw new Error("schema_invalid");
-    const analysis = parseRawPostAnalysis(result.analysis);
+    const analysis = sidecarAnalysis(result.analysis);
     const input: RawPostAIInput = { source: pending.source, source_post_timestamp: pending.source_published_at, caption: pending.caption_raw ?? "" };
     const enforced = enforceAnalysisInvariants(input, analysis);
     let provider: PrecomputedProvider;
