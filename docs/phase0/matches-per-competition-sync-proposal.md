@@ -207,5 +207,6 @@ These are covered by
 * `tests/matches/behavior/sync-state-page.test.mjs` — page labels, never-synced
   copy, internal fields absent from HTML.
 
-No remote migration was executed in this phase, and D-10 (M-04) remains
-reproducible.
+No remote migration was executed in this phase. D-10 (M-04) is fixed in
+Phase 1A-5, outside this proposal's scope; its regression lives in
+`tests/matches/behavior/multi-season-requests.test.mjs`.

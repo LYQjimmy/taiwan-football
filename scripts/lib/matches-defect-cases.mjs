@@ -8,19 +8,12 @@
 //
 // Keep this list in sync with tests/matches/defects/. When a defect is fixed,
 // move its test to tests/matches/behavior/ and delete the entry here.
+//
+// The list is currently empty: D-01 through D-10 are fixed. An empty list is
+// reported explicitly by scripts/check-matches-defects.mjs; it never counts as
+// a reproduction.
 
-export const CASES = [
-  {
-    id: "D-10",
-    audit: "M-04",
-    title: "only one of several season-overlapping requests is sent",
-    file: "tests/matches/defects/d10-season-overlap.test.mjs",
-    expect: {
-      kind: "assertion",
-      pattern: /both overlapping seasons must be requested/,
-    },
-  },
-];
+export const CASES = [];
 
 export function describeExpectation(expectation) {
   if (!expectation) return "no expectation declared";

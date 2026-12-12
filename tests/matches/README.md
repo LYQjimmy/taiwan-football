@@ -3,7 +3,8 @@
 Phase 1A-1 test foundation for the matches pipeline, extended in Phase 1A-2
 when D-02 and D-05 were fixed, in Phase 1A-2b when D-03 and D-04 were fixed,
 in Phase 1A-3 when D-01, D-06 and D-09 were fixed, in Phase 1A-4 when
-D-07 was fixed, and in Phase 1A-4b when D-08 was fixed. Everything here runs
+D-07 was fixed, in Phase 1A-4b when D-08 was fixed, and in Phase 1A-5 when
+D-10 was fixed. Everything here runs
 offline: Vite's SSR module
 runner loads the real TypeScript modules, `node:sqlite` backs a minimal D1 shim
 through the same `__SITES_D1_TEST_DATABASE__` hook that `db/index.ts` already
@@ -25,8 +26,8 @@ Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audi
 ## Fixed defects
 
 D-02 (M-15/M-21), D-03 (M-22), D-04 (M-21/M-22), D-05 (M-16),
-D-01 (M-27), D-06 (M-11), D-07 (M-33), D-08 (M-19) and D-09 (M-30) are fixed.
-Their cases moved to `behavior/` and now run in CI:
+D-01 (M-27), D-06 (M-11), D-07 (M-33), D-08 (M-19), D-09 (M-30) and
+D-10 (M-04) are fixed. Their cases moved to `behavior/` and now run in CI:
 
 * `behavior/public-error-caching.test.mjs` — an outage is never cached
   (D-07/M-33): a 503 from `/api/matches` is `no-store` and carries no
@@ -94,6 +95,23 @@ Their cases moved to `behavior/` and now run in CI:
   All-succeeded (including legitimate empty data) and all-failed runs are
   covered too. The case pins the clock and the season dates, so it no longer
   depends on the year the suite runs in.
+* `behavior/multi-season-requests.test.mjs` — every API-Football season whose
+  dates overlap the 42-day window is requested, not just the current or latest
+  one (D-10/M-04). Exact boundary dates are inclusive, a window inside one
+  season still makes one request, and seasons that do not overlap are never
+  requested. Duplicate catalog years and league IDs shared by two competitions
+  collapse into one **request-plan** entry; each referencing competition still
+  receives its own payload result. That is not multi-attribution: ingest looks
+  fixtures up by provider fixture ID, so the same API-Football fixture ID maps
+  to a single `fixtures` row and keeps its existing `competition_id` (the
+  update never rewrites it). The schema has no fixture ↔ competition link
+  table, so cross-competition rows and multiple attribution are not guaranteed.
+  A legal empty response from all seasons is a full success, a fixture returned
+  by two overlapping seasons is stored once, and one failed season makes the
+  competition `partial` with no full-success time while the other season's
+  fixtures still reach `/api/matches`. The suite also covers a 51-result
+  two-season payload (38 API-Football + 13 football-data), distinct fixtures
+  from each season, and every required season failing.
 * `behavior/team-identity-shortname.test.mjs` — full name beats short name,
   Unicode/umlauts/affixes normalise, provider IDs and Chinese translations are
   preserved, replay is idempotent.
@@ -128,8 +146,10 @@ Their cases moved to `behavior/` and now run in CI:
   re-checked with its updated round and kickoff, so a stale snapshot alone
   cannot bind a conflicting candidate.
 
-One defect (D-10) remains open and expected red. The D-08 schema change is
-implemented as the additive migration
+The known-defect list is now **empty**: D-01 through D-10 are fixed and their
+cases live in `behavior/`. `npm run test:matches:defects` reports
+`Known-defect list is empty: 0 open cases` and never claims a reproduction. The
+D-08 schema change is implemented as the additive migration
 [`drizzle/0003_competition_sync_state.sql`](../../drizzle/0003_competition_sync_state.sql);
 remote migration still requires explicit human authorization.
 
@@ -151,15 +171,15 @@ No migration is implemented here.
 ```sh
 npm run test:matches:behavior   # green expectations, also part of scripts/check-local.mjs
 npm run test:matches:tooling    # classifier unit tests, also part of scripts/check-local.mjs
-npm run test:matches:defects    # red expectations, reports REPRODUCED per case
+npm run test:matches:defects    # red expectations; currently an explicit empty list
 ```
 
-A single case can always be run on its own:
-
-```sh
-node --test tests/matches/defects/d10-season-overlap.test.mjs
-node scripts/check-matches-defects.mjs D-10   # or --list
-```
+With no open defects the reproduction runner exits 0 only after printing that
+the list is empty. `node scripts/check-matches-defects.mjs --list` does the same.
+When a new defect is found, add its case to
+`scripts/lib/matches-defect-cases.mjs` and its file to `tests/matches/defects/`;
+a single case can then be run with `node --test <file>` or
+`node scripts/check-matches-defects.mjs D-XX`.
 
 ## How a defect counts as reproduced
 
@@ -229,6 +249,23 @@ The classifier has its own positive/negative unit tests in
   worker always uses the production 7 s gap. `runScheduledMatchSync` accepts an
   optional third argument so the offline end-to-end case can fan out to seven
   mocked leagues without waiting; no production caller passes it.
+* **Multi-season overlap multiplies provider requests.** Before D-10 a round
+  issued 1 `/leagues` + 19 `/fixtures` = 20 API-Football requests. Requesting
+  every overlapping season adds one request per additional season per league
+  ID: with two overlapping seasons everywhere it is 1 + 38 = 39 per round,
+  i.e. 156/day if all four rounds hit that shape. 156 is a **double-season
+  assumption, not an absolute cap**: the planner has no hard season-count
+  limit, so more overlapping catalog years would add more requests. Counting
+  the 6 football-data calls and the ingest POST, Worker subrequests are 27
+  (single season) / 46 (double); pacing is 126 s / 259 s (18 / 37 gaps of
+  7 s). The planner de-duplicates identical league/season pairs but has no
+  daily ledger, remaining-quota check or budget-refusal behaviour; full quota
+  governance remains Phase 1A-6.
+* **The payload result cap is bounded, not 50.** `parseMatchSyncPayload`
+  accepts up to `MAX_MATCH_SYNC_RESULTS = 200` results; the previous 50-result
+  cap rejected the legal two-season shape of 38 API-Football + 13
+  football-data = 51 results with HTTP 400. Each result still allows at most
+  1,500 fixtures and the ingest route still enforces its 2 MB body limit.
 * The D1 shim is not real D1: it covers the SQL used by ingest, not network
   errors, throttling or a real remote migration.
 * No workerd/Wrangler coverage: `cron`, Cloudflare bindings and `wrangler dev`

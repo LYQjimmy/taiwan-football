@@ -7,13 +7,22 @@
 // and crashes without a TAP summary must be rejected.
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { CASES } from "../../../scripts/lib/matches-defect-cases.mjs";
 import {
   classifyOutcome,
   extractFailure,
   parseTapSummary,
 } from "../../../scripts/lib/matches-defect-classifier.mjs";
+
+const ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../..",
+);
 
 function summaryBlock(overrides = {}) {
   const values = {
@@ -422,26 +431,31 @@ test("parses and extracts TAP fields", () => {
   assert.match(failure.text, /reported provider_competition_missing/);
 });
 
-test("every declared case has a well-formed expectation", () => {
-  assert.equal(CASES.length, 1);
-  assert.deepEqual(
-    CASES.map((item) => item.id),
-    ["D-10"],
-  );
-  assert.equal(new Set(CASES.map((item) => item.id)).size, CASES.length);
-  for (const item of CASES) {
-    assert.match(item.id, /^D-\d{2}$/);
-    assert.ok(item.file.startsWith("tests/matches/defects/"), item.id);
-    assert.ok(item.expect, `${item.id} has no expectation`);
-    if (item.expect.kind === "assertion") {
-      assert.ok(item.expect.pattern instanceof RegExp, `${item.id} pattern`);
-    } else {
-      assert.equal(item.expect.kind, "sqlite", item.id);
-      assert.equal(typeof item.expect.constraint, "string", item.id);
-    }
-  }
+test("the known-defect list is empty and reported explicitly", () => {
+  assert.deepEqual(CASES, []);
   // Fixed defects now live in tests/matches/behavior/.
-  for (const id of ["D-01", "D-02", "D-03", "D-04", "D-05", "D-06", "D-07", "D-08", "D-09"]) {
+  for (const id of [
+    "D-01", "D-02", "D-03", "D-04", "D-05",
+    "D-06", "D-07", "D-08", "D-09", "D-10",
+  ]) {
     assert.equal(CASES.some((item) => item.id === id), false, id);
   }
+
+  const result = spawnSync(
+    process.execPath,
+    ["scripts/check-matches-defects.mjs"],
+    { cwd: ROOT, encoding: "utf8", windowsHide: true },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Known-defect list is empty: 0 open cases/);
+  assert.doesNotMatch(result.stdout, /reproduced \(red as expected\)/);
+
+  const report = JSON.parse(readFileSync(
+    path.join(ROOT, ".test-results", "matches-defects.json"),
+    "utf8",
+  ));
+  assert.equal(report.total, 0);
+  assert.equal(report.reproduced, 0);
+  assert.deepEqual(report.cases, []);
+  assert.match(report.note, /list is empty/i);
 });
