@@ -839,3 +839,120 @@ for (const sql of [
   db.exec(sql);
   await visibility(db, false);
 });
+
+for (const route of ["site", "sidecar"]) {
+  for (const status of ["here_we_go", "negotiations", "bid"]) {
+    test("B-R01 could join cannot establish " + status + " on " + route, async t => {
+      const db = await migrations(); t.after(() => db.close());
+      await report(db, 1, "pending", { route, status, wording: "Player A could join Club B." });
+      const { articles } = await (await call(db, "/api/news")).json();
+      assert.ok(articles.every(a => !a.transfer.status || a.transfer.status === "rumour"));
+      assert.notEqual(current(db).transfer_status, status);
+    assert.equal(articles[0]?.transfer.bid_status ?? null, null);
+    });
+  }
+  test("B-R01 unselected personal terms cannot establish scope on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const first = "Player A and Club B reached an agreement.";
+    const second = "Player A agreed personal terms with Club B.";
+    await report(db, 1, "pending", { route, wording: first + " " + second, excerpt: first,
+      transform(analysis) {
+        analysis.assertions.push({ ...analysis.assertions[0], predicate: "personal_terms", evidence_excerpt: second });
+        Object.assign(analysis.event_candidates[0], { assertion_indexes: [0, 1], agreement_scope: "personal_terms" });
+      },
+      selectEvidence: all => all.filter(a => a.predicate === "pending"),
+    });
+    const { articles } = await (await call(db, "/api/news")).json();
+    assert.ok(articles.every(a => !a.transfer.agreement_scope));
+  });
+  test("B-R01 entity in unrelated sentence cannot establish origin on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending", { route, status: "rumour", wording: "Player A could join Club B. Club C won.",
+      transform(analysis) { analysis.event_candidates[0].from_club = "Club C"; } });
+    assert.equal((await (await call(db, "/api/news")).json()).articles.length, 0);
+  });
+  test("B-R01 internal progress survives but is not cited as current on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending", { route, status: "here_we_go", wording: "Player A to Club B, here we go!" });
+    await report(db, 2, "completed", { route, status: null });
+    assert.equal(current(db).transfer_status, "here_we_go");
+    const [article] = (await (await call(db, "/api/news")).json()).articles;
+    assert.equal(article.transfer.outcome, "completed");
+    assert.equal(article.transfer.status, null);
+  });
+}
+for (const change of [
+  "article_revisions SET title='UnverifiedHeadline'",
+  "article_revisions SET summary=summary || '另有無據合約。'",
+  "news_events SET transfer_status='here_we_go'",
+  "news_events SET transfer_outcome='completed'",
+  "news_events SET bid_status='accepted'",
+  "news_events SET agreement_scope='full_agreement'",
+  "news_events SET to_club_text='Club Z'",
+  "news_events SET transfer_fee_json='{}'",
+  "news_events SET person_text='Player Z'",
+  "news_events SET event_state='confirmed'",
+]) test("B-R02 reject changed version: " + change, async t => {
+  const db = await migrations(); t.after(() => db.close());
+  await report(db, 1, "pending");
+  await report(db, 2, "pending", { feed: "433", selectEvidence: all => all });
+  await visibility(db, true);
+  db.exec("UPDATE " + change);
+  await visibility(db, false);
+  assert.equal((await (await call(db, "/api/news?source=433")).json()).articles.length, 0);
+});
+
+for (const route of ["site", "sidecar"]) {
+  test("B-R01 unselected bid cannot upgrade a rumour on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const first = "Player A could join Club B.";
+    const second = "Club B's bid for Player A was accepted.";
+    await report(db, 1, "pending", { route, status: "bid", bid: "accepted", wording: first + " " + second, excerpt: first,
+      transform(analysis) {
+        analysis.assertions.push({ ...analysis.assertions[0], predicate: "accepted", evidence_excerpt: second });
+        analysis.event_candidates[0].assertion_indexes = [0, 1];
+      },
+      selectEvidence: all => all.filter(a => a.predicate === "pending"),
+    });
+    assert.equal(versions(db), 0);
+    assert.equal(db.prepare("SELECT status FROM processing_runs").get().status, "needs_review");
+  });
+
+  test("B-R02 changing a title to another cited sentence hides the edition on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const first = "Player A and Club B reached an agreement.";
+    const second = "Player A agreed personal terms with Club B.";
+    await report(db, 1, "pending", { route, wording: first + " " + second, excerpt: first,
+      transform(analysis) {
+        analysis.assertions.push({ ...analysis.assertions[0], predicate: "personal_terms", evidence_excerpt: second });
+        analysis.event_candidates[0].assertion_indexes = [0, 1];
+      },
+      selectEvidence: all => all,
+    });
+    await visibility(db, true);
+    const [article] = (await (await call(db, "/api/news")).json()).articles;
+    assert.equal(article.transfer.agreement_scope, "personal_terms");
+    const alternative = article.summary.replace(article.title, "");
+    assert.ok(alternative && alternative !== article.title);
+    db.prepare("UPDATE article_revisions SET title=?").run(alternative);
+    await visibility(db, false);
+  });
+}
+test("B-R02 pagination skips corrupt rows before counting valid editions", async t => {
+  const db = await migrations(); t.after(() => db.close());
+  for (const letter of ["A", "B", "C", "D"]) {
+    await report(db, 1, "pending", { status: "rumour", subject: "Player " + letter,
+      wording: "Player " + letter + " could join Club B.",
+      transform(analysis) { analysis.event_candidates[0].players = ["Player " + letter]; },
+    });
+  }
+  const before = (await (await call(db, "/api/news")).json()).articles;
+  assert.equal(before.length, 4);
+  db.prepare("UPDATE article_revisions SET title='invalid' WHERE article_id IN (?,?)").run(before[0].id, before[1].id);
+  const page = (await (await call(db, "/api/news?limit=1")).json());
+  assert.deepEqual(page.articles, [before[2]]);
+  assert.ok(page.next_cursor);
+  const last = await (await call(db, "/api/news?limit=1&cursor=" + encodeURIComponent(page.next_cursor))).json();
+  assert.deepEqual(last.articles, [before[3]]);
+  assert.equal(last.next_cursor, null);
+});

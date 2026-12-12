@@ -1,5 +1,5 @@
 import "server-only";
-import { eligibleEvidence, evidenceRelations, supportedClaim } from "./article-evidence";
+import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, supportedClaim } from "./article-evidence";
 
 import { PENDING_ARTICLE, PUBLIC_EVENT, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
 import { getD1 } from "../../db";
@@ -184,6 +184,12 @@ async function persistAssertions(database: D1Database, row: PendingRevision, run
   }));
 }
 
+// Personnel and competition reports can supply a single club without
+// describing a transfer destination. Preserve the original event key.
+function publicClub(event: EventCandidateProposal) {
+  return event.to_club ?? (event.category !== "transfer" && event.clubs.length === 1 ? event.clubs[0] : null);
+}
+
 async function stageEvent(database: D1Database, row: PendingRevision, event: EventCandidateProposal,
   assertions: AssertionForArticle[], runId: string, needsReview: boolean) {
   const eventKey = buildEventKey(event, row.source_published_at);
@@ -225,7 +231,7 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
       first_source_published_at, last_source_published_at, review_state, created_at, updated_at
     ) VALUES (?, ?, ?, 'developing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
       eventId, event.category, event.subcategory, row.source, event.players[0] ?? null, event.from_club,
-      event.to_club, event.competitions[0] ?? null, window, event.event_proposition, eventKey,
+      publicClub(event), event.competitions[0] ?? null, window, event.event_proposition, eventKey,
       row.source_published_at, row.source_published_at, blocked ? "needs_review" : "auto_approved", now, now,
     ));
   }
@@ -267,15 +273,17 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
 
 async function eventEvidence(database: D1Database, eventId: string, event: EventCandidateProposal, revisionId: string, selected: AssertionForArticle[]) {
   // The current renderer cannot establish monetary, duration or official claims.
-  if (event.transfer_fee || event.contract_length || event.official_basis) return [];
+  if (event.transfer_fee || event.contract_length || event.official_basis || event.subcategory ||
+      event.from_club || event.players.length > 1 || event.competitions.length > 1 ||
+      event.clubs.some(club => club !== publicClub(event))) return [];
   const approvedIds = new Set(selected.map(a => a.assertion_id));
   const rows = await database.prepare(`SELECT s.assertion_id,s.subject_text,s.predicate,s.object_text,s.modality,s.evidence_excerpt,s.source,
     s.revision_id,v.caption_raw ${evidenceRelations} WHERE es.event_id=? AND ${eligibleEvidence}`)
     .bind(eventId).all<AssertionForArticle & { revision_id: string; caption_raw: string }>();
   const evidence = (rows.results ?? []).flatMap(({ caption_raw, revision_id, ...a }) => {
     if (revision_id === revisionId && !approvedIds.has(a.assertion_id)) return [];
-    const claim = supportedClaim(event, a, caption_raw);
-    return claim ? [{ ...a, evidence_excerpt: claim.excerpt, supported_claim: claim.text, current_input: revision_id === revisionId }] : [];
+    const claim = supportedClaim({ ...event, to_club: publicClub(event) }, a, caption_raw);
+    return claim ? [{ ...a, evidence_excerpt: claim.excerpt, supported_claim: claim.text, facts: claim.facts, current_input: revision_id === revisionId }] : [];
   });
   const currentClaims = new Set(evidence.filter(a => a.current_input).map(a => a.supported_claim));
   return evidence.filter(a => currentClaims.has(a.supported_claim));
@@ -295,14 +303,22 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
   if (!ids.length || ids.length > 30 || new Set(ids).size !== ids.length ||
     used.some(a => !a) || ((!previous || material) && !used.some(a => a?.current_input))) throw new AIProviderError("schema_invalid", false);
   const claims = [...new Set(ids.map(id => byId.get(id)!.supported_claim))];
-  if (event.category === "transfer" && event.transfer_status === "agreement" &&
-    (!event.transfer_outcome || event.transfer_outcome === "pending") && (!event.bid_status || event.bid_status === "none") &&
-    !claims.some(text => text.includes("達成協議"))) throw new AIProviderError("schema_invalid", false);
-  if (!claims.includes(proposal.value.title) || proposal.value.summary !== claims.join(""))
+  const facts = citedFacts(event.category, ids.map(id => byId.get(id)!.facts));
+  if (!facts || !claims.includes(proposal.value.title) || proposal.value.summary !== claims.join("") ||
+      (event.transfer_outcome && event.transfer_outcome !== facts.transfer_outcome) ||
+      (event.bid_status && event.bid_status !== "none" && event.bid_status !== facts.bid_status) ||
+      (event.agreement_scope && event.agreement_scope !== "unknown" && event.agreement_scope !== facts.agreement_scope)) {
     throw new AIProviderError("schema_invalid", false);
+  }
+  const verified = { ...event, ...facts };
   const currentUsed = selected.filter(a => ids.includes(a.assertion_id));
-  if (currentUsed.length && assessPublication(previous, event, row.source_published_at, currentUsed, row.caption_raw ?? "").action !== "publish")
+  if (currentUsed.length && assessPublication(previous, verified, row.source_published_at, currentUsed, row.caption_raw ?? "").action !== "publish")
     throw new AIProviderError("schema_invalid", false);
+  const progress = retainedProgress(previous, verified);
+  const bindings = new Map(ids.map((id, position) => {
+    const text = byId.get(id)!.supported_claim;
+    return [id, claimBinding(text, position, text === proposal.value.title, progress)];
+  }));
   const existing = await database.prepare(`SELECT a.article_id, a.current_revision_number,
     (SELECT article_revision_id FROM article_revisions WHERE article_id = a.article_id AND revision_number = a.current_revision_number) AS current_revision_id,
     (SELECT used_assertion_ids_json FROM article_revisions WHERE article_id = a.article_id AND revision_number = a.current_revision_number) AS current_used_assertion_ids_json
@@ -317,7 +333,7 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
           .bind(existing.current_revision_id).all<{ assertion_id: string; supported_claim: string; title: string; summary: string }>();
         if (rows.results?.length === ids.length && rows.results.every(r => byId.has(r.assertion_id) &&
           r.title === proposal.value.title && r.summary === proposal.value.summary &&
-          r.supported_claim === JSON.stringify({ field: "summary", text: byId.get(r.assertion_id)!.supported_claim }))) return proposal.usage;
+          r.supported_claim === bindings.get(r.assertion_id))) return proposal.usage;
       }
     } catch {
       // A malformed legacy evidence list is replaced by a valid revision below.
@@ -332,8 +348,11 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
   const gate = `EXISTS (SELECT 1 FROM news_events e WHERE e.event_id = ? AND ${PUBLIC_EVENT}
     AND (SELECT COUNT(DISTINCT s.assertion_id) ${evidenceRelations} WHERE es.event_id=e.event_id AND ${eligibleEvidence}
       AND s.assertion_id IN (SELECT value FROM json_each(?))) = ?
+    AND e.category = ? AND e.person_text IS ? AND e.to_club_text IS ? AND e.competition_text IS ?
+    AND e.from_club_text IS NULL AND e.subcategory IS NULL
     AND e.last_source_published_at = ? AND NOT EXISTS (${PENDING_ARTICLE} AND (held.revision_id <> ? OR ? = 0)))`;
-  const guard = [eventId, evidenceKey, ids.length, previous?.last_source_published_at ?? row.source_published_at, row.revision_id, material ? 1 : 0];
+  const guard = [eventId, evidenceKey, ids.length, event.category, event.players[0] ?? null, publicClub(event),
+    event.competitions[0] ?? null, previous?.last_source_published_at ?? row.source_published_at, row.revision_id, material ? 1 : 0];
   const installed = "EXISTS (SELECT 1 FROM article_revisions WHERE article_revision_id = ?)";
   const statements = [
     existing
@@ -355,17 +374,14 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
     ),
     ...proposal.value.used_assertion_ids.map((assertionId) => database.prepare(`INSERT INTO article_evidence (
       article_revision_id, assertion_id, supported_claim
-    ) SELECT ?, ?, ? WHERE ${installed}`).bind(revisionId, assertionId, JSON.stringify({ field: "summary", text: byId.get(assertionId)!.supported_claim }), revisionId)),
+    ) SELECT ?, ?, ? WHERE ${installed}`).bind(revisionId, assertionId, bindings.get(assertionId)!, revisionId)),
     database.prepare(`UPDATE news_events SET last_source_published_at = ?, transfer_status = ?,
-      bid_status = CASE WHEN ? = 'none' AND bid_status IS NOT NULL THEN bid_status ELSE COALESCE(?, bid_status) END,
-      agreement_scope = CASE WHEN ? = 'unknown' THEN agreement_scope ELSE COALESCE(?, agreement_scope) END,
-      transfer_outcome = COALESCE(?, transfer_outcome), event_state = ?, official_basis = ?,
+      bid_status = ?, agreement_scope = ?, transfer_outcome = ?, event_state = ?, official_basis = ?,
       transfer_fee_json = ?, contract_length = ?, event_proposition = ?,
       primary_source = ?,
       updated_at = ? WHERE event_id = ? AND ${installed}`).bind(
-      row.source_published_at, retainedProgress(previous, event), event.bid_status, event.bid_status,
-      event.agreement_scope, event.agreement_scope, event.transfer_outcome,
-      event.transfer_outcome === "completed" ? "confirmed" : "developing", event.official_basis,
+      row.source_published_at, progress, facts.bid_status, facts.agreement_scope, facts.transfer_outcome,
+      facts.transfer_outcome === "completed" ? "confirmed" : "developing", event.official_basis,
       event.transfer_fee ? JSON.stringify(event.transfer_fee) : null, event.contract_length, event.event_proposition,
       byId.get(ids[0])!.source, now, eventId, revisionId,
     ),
