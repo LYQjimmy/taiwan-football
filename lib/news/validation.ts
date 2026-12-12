@@ -65,7 +65,7 @@ function assertion(value: unknown): SourceAssertionProposal {
 function eventCandidate(value: unknown): EventCandidateProposal {
   const row = object(value);
   const assertionIndexes = row.assertion_indexes;
-  if (!Array.isArray(assertionIndexes) || assertionIndexes.some((item) => !Number.isInteger(item) || Number(item) < 0)) {
+  if (!Array.isArray(assertionIndexes) || new Set(assertionIndexes).size !== assertionIndexes.length || assertionIndexes.some((item) => !Number.isInteger(item) || Number(item) < 0)) {
     throw new Error("schema_invalid");
   }
   let transferFee: EventCandidateProposal["transfer_fee"] = null;
@@ -122,9 +122,11 @@ export function parseRawPostAnalysis(value: unknown): RawPostAnalysis {
 
 export function parseArticleProposal(value: unknown): ArticleProposal {
   const row = object(value);
+  const ids = stringArray(row.used_assertion_ids, 30);
+  if (!ids.length || new Set(ids).size !== ids.length || ids.some((id, i) => id !== (row.used_assertion_ids as string[])[i])) throw new Error("schema_invalid");
   return {
     title: string(row.title, 120),
     summary: string(row.summary, 600),
-    used_assertion_ids: stringArray(row.used_assertion_ids, 30),
+    used_assertion_ids: ids,
   };
 }

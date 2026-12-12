@@ -1,5 +1,5 @@
 import { getD1 } from "../../../../../db";
-import { authorizeSidecar, finishSidecarCycle, prepareSidecarCycle, readSidecarJson } from "../../../../../lib/news/sidecar.server";
+import { authorizeSidecar, prepareArticleEvidence, finishSidecarCycle, prepareSidecarCycle, readSidecarJson } from "../../../../../lib/news/sidecar.server";
 
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
 
@@ -19,6 +19,7 @@ export async function POST(request: Request) {
     const action = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>).action : null;
     const result = action === "prepare"
       ? await prepareSidecarCycle(body, await getD1())
+      : action === "evidence" ? await prepareArticleEvidence(body, await getD1())
       : action === "results"
         ? await finishSidecarCycle(body, await getD1())
         : (() => { throw new Error("schema_invalid"); })();
