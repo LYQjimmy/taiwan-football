@@ -30,6 +30,7 @@ for (const writerFailure of [false, true]) test("scheduled sidecar sends verifie
     if (url.pathname.endsWith("/ingest")) {
       const body = JSON.parse(init.body);
       if (body.action === "prepare") return Response.json({ status: "ok", result: { observed_posts: 0, tasks: [{ run_id: "run-1", revision_id: "rev-1", source: "fabriziorom", source_post_timestamp: "2026-08-09T13:00:00.000Z", caption: "Player A could join Club B" }] } });
+      if (body.action === "evidence") return Response.json({ result: [{ event_key: "fixture-event", assertions: [{ assertion_id: "stable-fixture-id", supported_claim: "Player A 可能加盟 Club B。" }] }] });
       finalPayload = body;
       return Response.json({ status: "ok", result: { succeeded: 1 } });
     }
@@ -40,8 +41,9 @@ for (const writerFailure of [false, true]) test("scheduled sidecar sends verifie
       if (system.includes("source-assertion extraction engine")) return geminiResponse({ assertions: analysis.assertions });
       if (system.includes("event proposal engine")) return geminiResponse({ event_candidates: analysis.event_candidates });
       if (system.includes("extraction engine")) return geminiResponse(analysis);
+      assert.deepEqual(JSON.parse(body.contents[0].parts[0].text), {assertions:[{assertion_id:"stable-fixture-id",supported_claim:"Player A 可能加盟 Club B。"}]});
       if (writerFailure) return Response.json({ error: { code: 503, status: "UNAVAILABLE" } }, { status: 503 });
-      return geminiResponse({ title: "Player A 可能加盟 Club B", summary: "消息指出 Player A 可能加盟 Club B，目前仍屬傳聞。", used_assertion_ids: ["assertion_0"] });
+      return geminiResponse({ title: "Player A 可能加盟 Club B。", summary: "Player A 可能加盟 Club B。", used_assertion_ids: ["stable-fixture-id"] });
     }
     throw new Error("unexpected fetch");
   };
@@ -71,12 +73,12 @@ for (const writerFailure of [false, true]) test("scheduled sidecar sends verifie
   assert.match(metaCalls[1].fields, /media\.limit\(12\)\.after\(cursor_ABC-123\)/);
   assert.doesNotMatch(metaCalls[1].fields, /["']/);
   assert.equal(calls.filter((call) => call.host === "generativelanguage.googleapis.com").length, 5);
-  assert.equal(calls.filter((call) => call.host.endsWith(".chatgpt.site")).length, 3);
+  assert.equal(calls.filter((call) => call.host.endsWith(".chatgpt.site")).length, 4);
   assert.ok(calls.filter((call) => call.host.endsWith(".chatgpt.site")).every((call) => call.authorization));
   assert.equal(finalPayload.action, "results");
   assert.equal(finalPayload.ai_probe.ok, true);
   assert.equal(finalPayload.results[0].analysis.decision, "keep");
-  assert.deepEqual(finalPayload.results[0].articles[0].used_assertion_indexes, [0]);
+  assert.deepEqual(finalPayload.results[0].articles[0].used_assertion_ids, ["stable-fixture-id"]);
 });
 
 test("Meta 4xx never retries with a query credential", async () => {

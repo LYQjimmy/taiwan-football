@@ -92,10 +92,12 @@ test("sidecar ingestion preserves a good cursor and completes the existing news 
     assertions: [{ assertion_type: "transfer", subject_text: "Player A", predicate: "could_join", object_text: "Club B", modality: "possible", evidence_excerpt: "Player A could join Club B", confidence: 0.95 }],
     event_candidates: [{ category: "transfer", subcategory: null, players: ["Player A"], clubs: ["Club B"], competitions: [], from_club: null, to_club: "Club B", transfer_status: "rumour", bid_status: "none", transfer_outcome: "pending", agreement_scope: null, official_basis: null, transfer_fee: null, contract_length: null, event_proposition: "Player A could join Club B", assertion_indexes: [0] }],
   };
+  const snapshot = await call(database, "/api/internal/news-sidecar/ingest", { method: "POST", body: { action: "evidence", lease_token: state.lease_token, run_id: task.run_id, revision_id: task.revision_id, analysis } });
+  const [draft] = (await snapshot.json()).result;
   const finishedResponse = await call(database, "/api/internal/news-sidecar/ingest", { method: "POST", body: {
     action: "results", lease_token: state.lease_token, ai_probe: { ok: true, error: null }, results: [{
       run_id: task.run_id, revision_id: task.revision_id, analysis,
-      articles: [{ event_index: 0, title: "Player A 可能加盟 Club B", summary: "消息指出 Player A 可能加盟 Club B，目前仍屬傳聞。", used_assertion_indexes: [0], usage: { inputTokens: 10, outputTokens: 20 } }],
+        articles: [{ event_key: draft.event_key, title: draft.assertions[0].supported_claim, summary: draft.assertions[0].supported_claim, used_assertion_ids: [draft.assertions[0].assertion_id], usage: { inputTokens: 10, outputTokens: 20 } }],
       usage: { inputTokens: 30, outputTokens: 40 }, error: null,
     }],
   } });
@@ -140,7 +142,7 @@ test("sidecar source is Free-plan compatible, has no public fetch handler, and u
 });
 
 // Synthetic reports through the built Worker, including both authenticated ingestion phases.
-async function report(db, day, outcome, { status = "agreement", bid = "none", decision = "keep", wording, excerpt, subject = "Player A", extra = [], route = "sidecar", writerFailure = false, feed = "fabriziorom" } = {}) {
+async function report(db, day, outcome, { status = "agreement", bid = "none", decision = "keep", wording, excerpt, subject = "Player A", extra = [], route = "sidecar", transform, retryOrder, siteWriter, selectEvidence, beforeResults, writerFailure = false, feed = "fabriziorom" } = {}) {
   const id = "fixture_" + db.prepare("SELECT count(*) n FROM raw_posts").get().n;
   const caption = wording ?? ({
     completed: "Player A has completed the transfer to Club B.",
@@ -172,38 +174,56 @@ async function report(db, day, outcome, { status = "agreement", bid = "none", de
   const articles = decision === "keep" ? analysis.event_candidates.map((_, event_index) => ({
     event_index, title: "FixtureHeadline" + day + "-" + event_index, summary: caption, used_assertion_indexes: [0], usage,
   })) : [];
+  transform?.(analysis, articles);
+  if (retryOrder) {
+    const first = await ingest({ action: "evidence", run_id: task.run_id, revision_id: task.revision_id, analysis });
+    retryOrder(analysis, articles, first);
+  }
   if (route === "site") {
     const { processRevision } = await sitePipeline();
     const row = db.prepare("SELECT p.raw_post_id,p.source,r.revision_id,r.content_hash,r.caption_raw,r.source_published_at FROM raw_posts p JOIN raw_post_revisions r ON p.current_revision_id=r.revision_id WHERE r.revision_id=?").get(task.revision_id);
     const summary = { attempted: 0, succeeded: 0, needsReview: 0, rejected: 0, retryable: 0 };
     await processRevision(d1(db), row, { provider: "test", model: "test",
       analyzeRawPost: async () => ({ value: analysis, usage }),
-      async writeArticle({ assertions }) {
+      async writeArticle({ assertions, event }) {
+        if (siteWriter) return { value: siteWriter(assertions, event), usage };
         if (writerFailure) throw new Error("synthetic writer failure");
-        return { value: { ...articles[0], used_assertion_ids: [assertions[0].assertion_id] }, usage };
+        const used = selectEvidence ? selectEvidence(assertions, event) : assertions.filter(a => a.current_input);
+        const claims = [...new Set(used.map(a => a.supported_claim))];
+        return { value: { title: claims[0], summary: claims.join(""), used_assertion_ids: used.map(a => a.assertion_id) }, usage };
       },
     }, summary, { runId: task.run_id, retryCount: 0 });
+    await ingest({ action: "results", ai_probe: null, results: [] });
     return summary;
   }
   if (writerFailure) return ingest({ action: "results", ai_probe: null, results: [{ run_id: task.run_id,
     revision_id: task.revision_id, analysis, articles: [], usage, error: {
       error_class: "schema_invalid", retryable: false, http_status: null, google_code: null, google_status: null,
     } }] });
-  return ingest({ action: "results", ai_probe: null, results: [{ run_id: task.run_id, revision_id: task.revision_id,
-    analysis, articles, usage, error: null }] });
+  const drafts = await ingest({ action: "evidence", run_id: task.run_id, revision_id: task.revision_id, analysis });
+  const preparedArticles = drafts.map(draft => {
+    const eventIndex = analysis.event_candidates.findIndex(e => draft.event_key.split("|")[1] === e.players[0].toLowerCase());
+    const used = selectEvidence ? selectEvidence(draft.assertions, analysis.event_candidates[eventIndex]) :
+      articles[eventIndex].used_assertion_indexes.map(i => draft.assertions.find(a => a.current_input &&
+        analysis.assertions[i]?.evidence_excerpt.includes(a.evidence_excerpt.replace(/[.!]$/u, "")) && a.subject_text === analysis.assertions[i]?.subject_text));
+    const claims = [...new Set(used.map(a => a?.supported_claim ?? "無法驗證"))];
+    return { event_key: draft.event_key, title: claims[0], summary: claims.join(""), used_assertion_ids: used.map(a => a?.assertion_id ?? "foreign"), usage };
+  });
+  beforeResults?.(preparedArticles, db);
+  return ingest({ action: "results", ai_probe: null, results: [{ run_id: task.run_id, revision_id: task.revision_id, analysis, articles: preparedArticles, usage, error: null }] });
 }
 
 const current = db => db.prepare("SELECT * FROM news_events").get();
 const versions = db => db.prepare("SELECT count(*) n FROM article_revisions").get().n;
 
 async function visibility(db, visible) {
-  const { article_id: id } = db.prepare("SELECT article_id FROM news_articles").get();
+  const { article_id: id, title } = db.prepare("SELECT a.article_id,r.title FROM news_articles a JOIN article_revisions r ON r.article_id=a.article_id AND r.revision_number=a.current_revision_number").get();
   for (const path of ["/api/news", "/api/news?source=fabriziorom", "/api/news/" + id, "/transfer-news", "/transfer-news/" + id]) {
     const response = await call(db, path, { auth: null });
     const body = await response.text();
-    assert.equal(body.includes("FixtureHeadline"), visible, path);
+    assert.equal(body.includes(title), visible, path);
     if (path.startsWith("/api/")) assert.equal(response.status, !visible && path.endsWith(id) ? 404 : 200);
-    if (visible && path === "/transfer-news/" + id) assert.match(body, /<title>[^<]*FixtureHeadline/);
+    if (visible && path === "/transfer-news/" + id) assert.ok(body.includes("<title>" + title));
     assert.match(response.headers.get("cache-control") ?? "", /no-store/, path);
   }
 }
@@ -259,8 +279,8 @@ test("TCS-004 agreement can collapse, stale pending cannot reopen it", async t =
   assert.equal(versions(db), 2);
   const list = await (await call(db, "/transfer-news", { auth: null })).text();
   assert.match(list, /談判破裂/);
-  assert.match(list, /FixtureHeadline4-0/);
-  assert.doesNotMatch(list, /FixtureHeadline3-0/);
+  assert.match(list, /交易破局/);
+  assert.doesNotMatch(list, /可能加盟/);
   assert.equal(db.prepare("SELECT count(*) n FROM article_revisions r JOIN article_revisions old ON old.article_revision_id=r.previous_revision_id WHERE old.revision_number=1").get().n, 1);
   await visibility(db, true);
 });
@@ -349,7 +369,7 @@ test("TCS-004.a skipping a stale candidate preserves the next precomputed articl
   await report(db, 2, "pending", { wording: "Player A and Player C could join Club B.",
     extra: [{ players: ["Player C"], transfer_status: "here_we_go" }] });
   assert.deepEqual(db.prepare("SELECT title FROM article_revisions ORDER BY title").all().map(r => r.title),
-    ["FixtureHeadline2-1", "FixtureHeadline4-0"]);
+    ["Player A 與 Club B 已達成協議。", "Player C 可能加盟 Club B。"]);
 });
 
 test("TCS-003 final write rechecks review after staging", async t => {
@@ -655,3 +675,386 @@ test("R-05 an unrelated acceptance in the bid sentence is insufficient", async t
   assert.equal(versions(db), 1);
   await visibility(db, false);
 });
+
+for (const route of ["site", "sidecar"]) test("TCS-002 current edition alone controls list, detail and filter: " + route, async t => {
+  const db = await migrations(); t.after(() => db.close());
+  await report(db, 1, "pending", { route });
+  await report(db, 2, "pending", { route, feed: "433" });
+  const id = db.prepare("SELECT article_id FROM news_articles").get().article_id;
+  const articles = (await (await call(db, "/api/news")).json()).articles;
+  assert.deepEqual(articles.map(a => a.sources.map(s => s.name)), [["433"]]);
+  assert.equal(articles[0].source, "433");
+  assert.deepEqual((await (await call(db, "/api/news/" + id)).json()).article, articles[0]);
+  assert.equal((await (await call(db, "/api/news?source=fabriziorom")).json()).articles.length, 0);
+  assert.equal((await (await call(db, "/api/news?source=433")).json()).articles.length, 1);
+  db.exec("UPDATE source_assertions SET assertion_status='retracted' WHERE source='433'");
+  assert.equal((await (await call(db, "/api/news")).json()).articles.length, 0);
+  assert.equal((await call(db, "/api/news/" + id)).status, 404);
+});
+
+for (const route of ["site", "sidecar"]) test("TCS-002.a foreign citation from same post: " + route, async t => {
+  const db = await migrations(); t.after(() => db.close());
+  const one = "Player A could join Club B.", two = "Player C could join Club D.";
+  await report(db, 1, "pending", {
+    route, status: "rumour", wording: one + " " + two, excerpt: one,
+    transform(analysis, articles) {
+      analysis.assertions.push({ ...analysis.assertions[0], subject_text: "Player C", object_text: "Club D", evidence_excerpt: two });
+      articles[0].used_assertion_indexes = [1];
+    },
+    beforeResults(articles) { articles[0].used_assertion_ids = [db.prepare("SELECT assertion_id FROM source_assertions WHERE subject_text='Player C'").get().assertion_id]; },
+    siteWriter(assertions) {
+      assert.ok(assertions.every(a => a.subject_text !== "Player C"));
+      const foreign = db.prepare("SELECT assertion_id FROM source_assertions WHERE subject_text='Player C'").get();
+      return { title: two, summary: two, used_assertion_ids: [foreign?.assertion_id ?? "missing"] };
+    }
+  });
+  assert.equal(versions(db), 0);
+});
+
+for (const route of ["site", "sidecar"]) {
+  test("TCS-002 both actual citations then one, on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending", { route });
+    await report(db, 2, "pending", { route, feed: "433", selectEvidence: all => all });
+    const row = db.prepare("SELECT * FROM article_revisions WHERE revision_number=2").get();
+    const used = JSON.parse(row.used_assertion_ids_json);
+    const evidence = db.prepare("SELECT * FROM article_evidence WHERE article_revision_id=?").all(row.article_revision_id);
+    assert.equal(used.length, 2);
+    assert.deepEqual(new Set(evidence.map(e => e.assertion_id)), new Set(used));
+    const id = row.article_id;
+    for (const path of ["/api/news", "/api/news?source=433", "/api/news?source=fabriziorom", "/api/news/" + id]) {
+      const body = await (await call(db, path)).json(), article = body.article ?? body.articles[0];
+      assert.deepEqual(new Set(article.sources.map(s => s.name)), new Set(["433", "fabriziorom"]));
+      assert.ok(article.sources.some(s => s.name === article.source));
+    }
+    await report(db, 3, "pending", { route, feed: "433" });
+    assert.equal(versions(db), 3);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM news_articles").get().n, 1);
+    assert.equal((await (await call(db, "/api/news?source=fabriziorom")).json()).articles.length, 0);
+  });
+
+  for (const swap of [false, true]) test("TCS-002.a shuffled two-event retry on " + route + ", swapped citations=" + swap, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const one = "Player A could join Club B.", two = "Player C could join Club D.";
+    const initial = new Map();
+    await report(db, 1, "pending", {
+      route, status: "rumour", wording: one + " " + two, excerpt: one,
+      transform(analysis, articles) {
+        analysis.assertions.push({ ...analysis.assertions[0], subject_text: "Player C", object_text: "Club D", evidence_excerpt: two });
+        analysis.event_candidates.push({ ...analysis.event_candidates[0], players: ["Player C"], clubs: ["Club D"], to_club: "Club D", event_proposition: two, assertion_indexes: [1] });
+        articles.push({ ...articles[0], event_index: 1, used_assertion_indexes: [1] });
+      },
+      retryOrder(analysis, articles, first) {
+        for (const draft of first) {
+          assert.equal(draft.assertions.length, 1);
+          const a = draft.assertions[0]; initial.set(a.subject_text, a.assertion_id);
+        }
+        analysis.assertions.reverse();
+        for (const event of analysis.event_candidates) event.assertion_indexes = event.assertion_indexes.map(i => 1 - i);
+        analysis.event_candidates.reverse();
+        articles.reverse();
+        for (const article of articles) article.used_assertion_indexes = article.used_assertion_indexes.map(i => 1 - i);
+      },
+      selectEvidence(assertions, event) {
+        assert.equal(assertions.length, 1);
+        assert.equal(assertions[0].assertion_id, initial.get(event.players[0]));
+        if (!swap) return assertions;
+        const other = event.players[0] === "Player A" ? "Player C" : "Player A";
+        return [{...assertions[0], assertion_id:initial.get(other)}];
+      },
+      beforeResults(articles) { articles.reverse(); }
+    });
+    const rows = db.prepare("SELECT e.person_text,r.title,r.used_assertion_ids_json,ae.assertion_id,ae.supported_claim FROM news_articles a JOIN news_events e ON e.event_id=a.event_id JOIN article_revisions r ON r.article_id=a.article_id JOIN article_evidence ae ON ae.article_revision_id=r.article_revision_id").all();
+    assert.equal(initial.size, 2);
+    assert.equal(rows.length, swap ? 0 : 2);
+    for (const row of rows) {
+      assert.deepEqual(JSON.parse(row.used_assertion_ids_json), [initial.get(row.person_text)]);
+      assert.equal(row.assertion_id, initial.get(row.person_text));
+      assert.ok(row.title.includes(row.person_text));
+    }
+  });
+
+  for (const problem of ["empty", "duplicate", "blank", "out of range", "unsupported", "inactive"]) {
+    test("TCS-002.a rejects " + problem + " on " + route, async t => {
+      const db = await migrations(); t.after(() => db.close());
+      function tamper(article) {
+        const ids = article.used_assertion_ids;
+        if (problem === "empty") ids.length = 0;
+        if (problem === "duplicate") ids.push(ids[0]);
+        if (problem === "blank") ids[0] = " ";
+        if (problem === "out of range") ids[0] = "assertion_999";
+        if (problem === "unsupported") article.summary += "轉會費為九千萬元。";
+        if (problem === "inactive") db.prepare("UPDATE source_assertions SET assertion_status='superseded' WHERE assertion_id=?").run(ids[0]);
+        return article;
+      }
+      await report(db, 1, "pending", {
+        route,
+        siteWriter([a]) { return tamper({ title: a.supported_claim, summary: a.supported_claim, used_assertion_ids: [a.assertion_id] }); },
+        beforeResults(articles) { tamper(articles[0]); }
+      });
+      assert.equal(versions(db), 0);
+      assert.equal((await (await call(db, "/api/news")).json()).articles.length, 0);
+      assert.equal(db.prepare("SELECT status FROM processing_runs").get().status, "needs_review");
+    });
+  }
+}
+
+for (const route of ["site", "sidecar"]) {
+  test("TCS-002.a each assertion points to its own supported sentence on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const first = "Player A and Club B reached an agreement.";
+    const second = "Player A agreed personal terms with Club B.";
+    await report(db, 1, "pending", {
+      route, wording: first + " " + second, excerpt: first,
+      transform(analysis) {
+        analysis.assertions.push({ ...analysis.assertions[0], predicate: "personal_terms", evidence_excerpt: second });
+        analysis.event_candidates[0].assertion_indexes = [0, 1];
+      },
+      selectEvidence: all => all,
+    });
+    const rows = db.prepare("SELECT r.summary, ae.supported_claim, s.predicate FROM article_revisions r JOIN article_evidence ae USING(article_revision_id) JOIN source_assertions s USING(assertion_id)").all();
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      const claim = JSON.parse(row.supported_claim);
+      assert.equal(claim.field, "summary");
+      assert.ok(row.summary.includes(claim.text));
+      assert.notEqual(claim.text, row.summary);
+      assert.equal(claim.text.includes("個人條件"), row.predicate === "personal_terms");
+    }
+  });
+}
+for (const sql of [
+  "UPDATE article_revisions SET used_assertion_ids_json='[]'",
+  "UPDATE article_revisions SET used_assertion_ids_json='invalid'",
+  "DELETE FROM article_evidence",
+  "UPDATE article_evidence SET supported_claim='unverified'",
+  "UPDATE raw_post_revisions SET unavailable_at='now'",
+  "UPDATE raw_posts SET current_revision_id=NULL",
+  "UPDATE source_assertions SET source='433'",
+  "UPDATE event_sources SET source_role='needs_review'",
+]) test("TCS-002.a hides damaged or unavailable evidence: " + sql, async t => {
+  const db = await migrations(); t.after(() => db.close());
+  await report(db, 1, "pending");
+  await visibility(db, true);
+  db.exec(sql);
+  await visibility(db, false);
+});
+
+for (const route of ["site", "sidecar"]) {
+  for (const status of ["here_we_go", "negotiations", "bid"]) {
+    test("B-R01 could join cannot establish " + status + " on " + route, async t => {
+      const db = await migrations(); t.after(() => db.close());
+      await report(db, 1, "pending", { route, status, wording: "Player A could join Club B." });
+      const { articles } = await (await call(db, "/api/news")).json();
+      assert.ok(articles.every(a => !a.transfer.status || a.transfer.status === "rumour"));
+      assert.notEqual(current(db).transfer_status, status);
+    assert.equal(articles[0]?.transfer.bid_status ?? null, null);
+    });
+  }
+  test("B-R01 unselected personal terms cannot establish scope on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const first = "Player A and Club B reached an agreement.";
+    const second = "Player A agreed personal terms with Club B.";
+    await report(db, 1, "pending", { route, wording: first + " " + second, excerpt: first,
+      transform(analysis) {
+        analysis.assertions.push({ ...analysis.assertions[0], predicate: "personal_terms", evidence_excerpt: second });
+        Object.assign(analysis.event_candidates[0], { assertion_indexes: [0, 1], agreement_scope: "personal_terms" });
+      },
+      selectEvidence: all => all.filter(a => a.predicate === "pending"),
+    });
+    const { articles } = await (await call(db, "/api/news")).json();
+    assert.ok(articles.every(a => !a.transfer.agreement_scope));
+  });
+  test("B-R01 entity in unrelated sentence cannot establish origin on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending", { route, status: "rumour", wording: "Player A could join Club B. Club C won.",
+      transform(analysis) { analysis.event_candidates[0].from_club = "Club C"; } });
+    assert.equal((await (await call(db, "/api/news")).json()).articles.length, 0);
+  });
+  test("B-R01 internal progress survives but is not cited as current on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending", { route, status: "here_we_go", wording: "Player A to Club B, here we go!" });
+    await report(db, 2, "completed", { route, status: null });
+    assert.equal(current(db).transfer_status, "here_we_go");
+    const [article] = (await (await call(db, "/api/news")).json()).articles;
+    assert.equal(article.transfer.outcome, "completed");
+    assert.equal(article.transfer.status, null);
+  });
+}
+for (const change of [
+  "article_revisions SET title='UnverifiedHeadline'",
+  "article_revisions SET summary=summary || '另有無據合約。'",
+  "news_events SET transfer_status='here_we_go'",
+  "news_events SET transfer_outcome='completed'",
+  "news_events SET bid_status='accepted'",
+  "news_events SET agreement_scope='full_agreement'",
+  "news_events SET to_club_text='Club Z'",
+  "news_events SET transfer_fee_json='{}'",
+  "news_events SET person_text='Player Z'",
+  "news_events SET event_state='confirmed'",
+]) test("B-R02 reject changed version: " + change, async t => {
+  const db = await migrations(); t.after(() => db.close());
+  await report(db, 1, "pending");
+  await report(db, 2, "pending", { feed: "433", selectEvidence: all => all });
+  await visibility(db, true);
+  db.exec("UPDATE " + change);
+  await visibility(db, false);
+  assert.equal((await (await call(db, "/api/news?source=433")).json()).articles.length, 0);
+});
+
+for (const route of ["site", "sidecar"]) {
+  test("B-R01 unselected bid cannot upgrade a rumour on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const first = "Player A could join Club B.";
+    const second = "Club B's bid for Player A was accepted.";
+    await report(db, 1, "pending", { route, status: "bid", bid: "accepted", wording: first + " " + second, excerpt: first,
+      transform(analysis) {
+        analysis.assertions.push({ ...analysis.assertions[0], predicate: "accepted", evidence_excerpt: second });
+        analysis.event_candidates[0].assertion_indexes = [0, 1];
+      },
+      selectEvidence: all => all.filter(a => a.predicate === "pending"),
+    });
+    assert.equal(versions(db), 0);
+    assert.equal(db.prepare("SELECT status FROM processing_runs").get().status, "needs_review");
+  });
+
+  test("B-R02 changing a title to another cited sentence hides the edition on " + route, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const first = "Player A and Club B reached an agreement.";
+    const second = "Player A agreed personal terms with Club B.";
+    await report(db, 1, "pending", { route, wording: first + " " + second, excerpt: first,
+      transform(analysis) {
+        analysis.assertions.push({ ...analysis.assertions[0], predicate: "personal_terms", evidence_excerpt: second });
+        analysis.event_candidates[0].assertion_indexes = [0, 1];
+      },
+      selectEvidence: all => all,
+    });
+    await visibility(db, true);
+    const [article] = (await (await call(db, "/api/news")).json()).articles;
+    assert.equal(article.transfer.agreement_scope, "personal_terms");
+    const alternative = article.summary.replace(article.title, "");
+    assert.ok(alternative && alternative !== article.title);
+    db.prepare("UPDATE article_revisions SET title=?").run(alternative);
+    await visibility(db, false);
+  });
+}
+test("B-R02 pagination skips corrupt rows before counting valid editions", async t => {
+  const db = await migrations(); t.after(() => db.close());
+  for (const letter of ["A", "B", "C", "D"]) {
+    await report(db, 1, "pending", { status: "rumour", subject: "Player " + letter,
+      wording: "Player " + letter + " could join Club B.",
+      transform(analysis) { analysis.event_candidates[0].players = ["Player " + letter]; },
+    });
+  }
+  const before = (await (await call(db, "/api/news")).json()).articles;
+  assert.equal(before.length, 4);
+  db.prepare("UPDATE article_revisions SET title='invalid' WHERE article_id IN (?,?)").run(before[0].id, before[1].id);
+  const page = (await (await call(db, "/api/news?limit=1")).json());
+  assert.deepEqual(page.articles, [before[2]]);
+  assert.ok(page.next_cursor);
+  const last = await (await call(db, "/api/news?limit=1&cursor=" + encodeURIComponent(page.next_cursor))).json();
+  assert.deepEqual(last.articles, [before[3]]);
+  assert.equal(last.next_cursor, null);
+});
+
+for (const route of ["site", "sidecar"]) {
+  async function agreementAfterBid(t) {
+    const db = await migrations();
+    t.after(() => db.close());
+    await report(db, 2, "pending", { route, status: "bid", bid: "accepted",
+      wording: "Club B's second bid for Player A was accepted." });
+    assert.equal(current(db).bid_status, "accepted");
+    await report(db, 4, "pending", { route, feed: "433" });
+    assert.equal(versions(db), 2);
+    const [article] = (await (await call(db, "/api/news")).json()).articles;
+    assert.equal(article.transfer.status, "agreement");
+    assert.equal(article.transfer.bid_status, null);
+    assert.deepEqual(article.sources.map(source => source.name), ["433"]);
+    assert.equal((await (await call(db, "/api/news?source=fabriziorom")).json()).articles.length, 0);
+    assert.deepEqual((await (await call(db, "/api/news/" + article.id)).json()).article, article);
+    return db;
+  }
+
+  for (const day of [3, 5]) {
+    test("B-R05 accepted then agreement still conflicts with second rejection on " + route + " day " + day, async t => {
+      const db = await agreementAfterBid(t);
+      await report(db, day, "pending", { route, status: "bid", bid: "rejected",
+        wording: "Club B's second bid for Player A was rejected." });
+      assert.equal(current(db).review_state, "needs_review");
+      assert.equal(current(db).bid_status, "accepted");
+      assert.equal(conflicts(db), 1);
+      assert.equal(versions(db), 2);
+      await visibility(db, false);
+    });
+  }
+
+  for (const reason of ["unknown round", "retracted", "unavailable", "missing citation"]) {
+    test("B-R05 ambiguous history requires review without a conflict on " + route + ": " + reason, async t => {
+      const db = await agreementAfterBid(t);
+      if (reason === "retracted") db.exec("UPDATE source_assertions SET assertion_status='retracted' WHERE source='fabriziorom'");
+      if (reason === "unavailable") db.exec("UPDATE raw_post_revisions SET unavailable_at='now' WHERE revision_id IN (SELECT revision_id FROM source_assertions WHERE source='fabriziorom')");
+      if (reason === "missing citation") db.exec("DELETE FROM article_evidence WHERE article_revision_id IN (SELECT article_revision_id FROM article_revisions WHERE revision_number=1)");
+      const round = reason === "unknown round" ? "" : "second ";
+      await report(db, 3, "pending", { route, status: "bid", bid: "rejected",
+        wording: "Club B's " + round + "bid for Player A was rejected." });
+      assert.equal(current(db).review_state, "needs_review");
+      assert.equal(current(db).bid_status, "accepted");
+      assert.equal(conflicts(db), 0);
+      assert.equal(versions(db), 2);
+      await visibility(db, false);
+    });
+  }
+
+  test("B-R05 a late documented rejection still conflicts when the model omits the bid label on " + route, async t => {
+    const db = await agreementAfterBid(t);
+    await report(db, 3, "pending", { route, status: "bid", bid: "none",
+      wording: "Club B's second bid for Player A was rejected." });
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(current(db).bid_status, "accepted");
+    assert.equal(conflicts(db), 1);
+    await visibility(db, false);
+  });
+
+  test("B-R05 an old edition with lost internal status still checks cited history on " + route, async t => {
+    const db = await agreementAfterBid(t);
+    db.exec(`UPDATE news_events SET bid_status = NULL;
+      UPDATE article_evidence SET supported_claim = json_remove(supported_claim, '$.retained')`);
+    await report(db, 5, "pending", { route, status: "bid", bid: "rejected",
+      wording: "Club B's second bid for Player A was rejected." });
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(conflicts(db), 1);
+    assert.equal(versions(db), 2);
+    await visibility(db, false);
+  });
+
+  test("B-R05 no evidence for stale rejection leaves a later agreement visible on " + route, async t => {
+    const db = await agreementAfterBid(t);
+    await report(db, 3, "pending", { route, status: "bid", bid: "rejected",
+      wording: "Club B is interested in Player A." });
+    assert.equal(current(db).review_state, "auto_approved");
+    assert.equal(current(db).bid_status, "accepted");
+    assert.equal(conflicts(db), 0);
+    assert.equal(versions(db), 2);
+    const [article] = (await (await call(db, "/api/news")).json()).articles;
+    assert.equal(article.transfer.status, "agreement");
+    assert.equal(article.transfer.bid_status, null);
+  });
+  test("B-R05 retains bid and scope through compatible multi-source editions on " + route, async t => {
+    const db = await agreementAfterBid(t);
+    assert.equal(current(db).bid_status, "accepted");
+    await report(db, 5, "pending", { route, wording: "Player A agreed personal terms with Club B." });
+    assert.equal(current(db).agreement_scope, "personal_terms");
+    await report(db, 6, "pending", { route, selectEvidence: all => all });
+    assert.equal(versions(db), 4);
+    assert.equal(current(db).bid_status, "accepted");
+    assert.equal(current(db).agreement_scope, "personal_terms");
+    for (const source of ["433", "fabriziorom"]) {
+      const [article] = (await (await call(db, "/api/news?source=" + source)).json()).articles;
+      assert.equal(article.transfer.bid_status, null);
+      assert.equal(article.transfer.agreement_scope, null);
+      assert.equal(article.sources.length, 2);
+      assert.deepEqual((await (await call(db, "/api/news/" + article.id)).json()).article, article);
+    }
+    await visibility(db, true);
+  });
+}

@@ -6,9 +6,10 @@ import { AIProviderError } from "../ai/gemini.server";
 import type { GeminiErrorClass } from "../ai/gemini-error";
 import type { PublicInstagramPost } from "../meta-instagram.server";
 import { upsertRawPosts } from "../raw-posts.server";
-import { enforceAnalysisInvariants } from "./rules";
+import { buildEventKey, enforceAnalysisInvariants } from "./rules";
 import { updateSourceHealth } from "./source-health.server";
 import {
+  sidecarDraftEvidence,
   markRun,
   prepareSidecarTasks,
   processRevision,
@@ -36,13 +37,7 @@ type SafeError = {
   google_code: number | null;
   google_status: string | null;
 };
-type ArticleByIndex = {
-  event_index: number;
-  title: string;
-  summary: string;
-  used_assertion_indexes: number[];
-  usage: AIUsage;
-};
+type PreparedArticle = ArticleProposal & { event_key: string; usage: AIUsage };
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("schema_invalid");
@@ -89,16 +84,10 @@ function safeError(value: unknown): SafeError {
   return { error_class: row.error_class as GeminiErrorClass, retryable: row.retryable, http_status: httpStatus, google_code: googleCode, google_status: googleStatus };
 }
 
-function articleByIndex(value: unknown): ArticleByIndex {
+function preparedArticle(value: unknown): PreparedArticle {
   const row = object(value);
-  exactKeys(row, ["event_index", "title", "summary", "used_assertion_indexes", "usage"]);
-  if (!Number.isInteger(row.event_index) || Number(row.event_index) < 0) throw new Error("schema_invalid");
-  if (!Array.isArray(row.used_assertion_indexes) || !row.used_assertion_indexes.length || row.used_assertion_indexes.length > 30 || row.used_assertion_indexes.some((item) => !Number.isInteger(item) || Number(item) < 0)) throw new Error("schema_invalid");
-  const validated = parseArticleProposal({ title: row.title, summary: row.summary, used_assertion_ids: row.used_assertion_indexes.map(String) });
-  return {
-    event_index: Number(row.event_index), title: validated.title, summary: validated.summary,
-    used_assertion_indexes: row.used_assertion_indexes.map(Number), usage: usage(row.usage),
-  };
+  exactKeys(row, ["event_key", "title", "summary", "used_assertion_ids", "usage"]);
+  return { ...parseArticleProposal(row), event_key: requiredString(row.event_key, 2000), usage: usage(row.usage) };
 }
 
 async function runtimeEnvironment(): Promise<RuntimeEnvironment> {
@@ -231,17 +220,13 @@ export async function prepareSidecarCycle(value: unknown, database?: D1Database)
 class PrecomputedProvider implements AIProvider {
   readonly provider = "gemini";
   readonly model = GEMINI_NEWS_MODEL;
-  constructor(private readonly analysis: RawPostAnalysis, private readonly analysisUsage: AIUsage, private readonly articles: ArticleByIndex[], private readonly writerError?: AIProviderError) {}
+  constructor(private readonly analysis: RawPostAnalysis, private readonly analysisUsage: AIUsage, private readonly articles: Map<string, PreparedArticle>, private readonly publishedAt: string, private readonly writerError?: AIProviderError) { }
   async analyzeRawPost(): Promise<{ value: RawPostAnalysis; usage: AIUsage }> { return { value: this.analysis, usage: this.analysisUsage }; }
   async writeArticle(input: { event: EventCandidateProposal; assertions: AssertionForArticle[] }): Promise<{ value: ArticleProposal; usage: AIUsage }> {
     if (this.writerError) throw this.writerError;
-    // A skipped candidate still occupies its original slot. Never consume its article for another event.
-    const index = this.analysis.event_candidates.indexOf(input.event);
-    const article = this.articles[index];
-    if (!article || article.event_index !== index) throw new AIProviderError("schema_invalid", false);
-    const ids = article.used_assertion_indexes.map((index) => input.assertions[index]?.assertion_id);
-    if (ids.some((id) => !id)) throw new AIProviderError("schema_invalid", false);
-    return { value: parseArticleProposal({ title: article.title, summary: article.summary, used_assertion_ids: ids }), usage: article.usage };
+    const article = this.articles.get(buildEventKey(input.event, this.publishedAt));
+    if (!article) throw new AIProviderError("schema_invalid", false);
+    return { value: article, usage: article.usage };
   }
 }
 
@@ -271,6 +256,17 @@ async function processingRow(database: D1Database, runId: string, revisionId: st
   ).first<PendingRevision & { retry_count: number; status: string }>();
 }
 
+export async function prepareArticleEvidence(value: unknown, database: D1Database) {
+  const row = object(value);
+  exactKeys(row, ["action", "lease_token", "run_id", "revision_id", "analysis"]);
+  if (!await validLease(database, requiredString(row.lease_token, 100))) throw new Error("lease_invalid");
+  const runId = requiredString(row.run_id, 100);
+  const pending = await processingRow(database, runId, requiredString(row.revision_id, 200));
+  if (pending?.status !== "processing") throw new Error("run_not_claimed");
+  const analysis = enforceAnalysisInvariants({ source: pending.source, source_post_timestamp: pending.source_published_at, caption: pending.caption_raw ?? "" }, parseRawPostAnalysis(row.analysis));
+  return sidecarDraftEvidence(database, pending, analysis, runId);
+}
+
 export async function finishSidecarCycle(value: unknown, database?: D1Database) {
   database ??= await getD1();
   const row = object(value);
@@ -296,7 +292,7 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
       if (result.analysis != null) {
         const analysis = parseRawPostAnalysis(result.analysis);
         if (!Array.isArray(result.articles) || result.articles.length !== 0) throw new Error("schema_invalid");
-        const provider = new PrecomputedProvider(analysis, usage(result.usage), [], providerError);
+        const provider = new PrecomputedProvider(analysis, usage(result.usage), new Map(), pending.source_published_at, providerError);
         await processRevision(database, pending, provider, summary, { runId, retryCount: pending.retry_count });
         continue;
       }
@@ -308,12 +304,21 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
     }
     if (!Array.isArray(result.articles)) throw new Error("schema_invalid");
     const analysis = parseRawPostAnalysis(result.analysis);
-    const articles = result.articles.map(articleByIndex);
     const input: RawPostAIInput = { source: pending.source, source_post_timestamp: pending.source_published_at, caption: pending.caption_raw ?? "" };
     const enforced = enforceAnalysisInvariants(input, analysis);
-    const expected = enforced.decision === "keep" && enforced.assertions.length > 0 ? enforced.event_candidates.length : 0;
-    if (articles.length !== expected || articles.some((article, index) => article.event_index !== index)) throw new Error("schema_invalid");
-    const provider = new PrecomputedProvider(enforced, usage(result.usage), articles);
+    let provider: PrecomputedProvider;
+    try {
+      const articles = result.articles.map(preparedArticle);
+      const keys = new Set(enforced.event_candidates.map(e => buildEventKey(e, pending.source_published_at)));
+      const byKey = new Map(articles.map(a => [a.event_key, a]));
+      if (byKey.size !== articles.length || articles.some(a => !keys.has(a.event_key))) throw new Error("schema_invalid");
+      provider = new PrecomputedProvider(enforced, usage(result.usage), byKey, pending.source_published_at);
+    } catch {
+      // An invalid draft still carries valid analysis. Stage it and retain the
+      // R-06 hold before recording the review outcome.
+      provider = new PrecomputedProvider(enforced, usage(result.usage), new Map(), pending.source_published_at,
+        new AIProviderError("schema_invalid", false));
+    }
     await processRevision(database, pending, provider, summary, { runId, retryCount: pending.retry_count });
   }
   const now = new Date().toISOString();
