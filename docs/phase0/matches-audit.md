@@ -165,6 +165,8 @@ Cron (4×/day, 17 分)
 
 因此本文件只主張「單賽季排程配置會用掉每日額度的 80%；雙賽季假設下為 156%，但 156 不是絕對上限」，不主張「帳戶已用掉 80 次」。
 
+額度治理的架構設計見 [`matches-quota-governance-design.md`](./matches-quota-governance-design.md)（Phase 1A-6a，**只含設計**：未改程式、schema、migration 或部署設定）。該文件把 100/日、60-20-10-10 分配都視為**未經授權驗證的情境假設**，並說明為何 4 輪×19 個 league 的排程無法同時符合「每日 60 次」的預算。
+
 | ID | 問題 | 位置 | 嚴重度 |
 | --- | --- | --- | --- |
 | M-08 | 只有 6/13 有第二來源；歐霸、歐協聯、歐國聯、歐國盃、美洲盃、亞洲盃、世界盃資格賽在 API-Football 失敗或額度耗盡時**完全沒有備援**。 | `catalog.ts`、`sidecar/index.ts:342-350` | High |
@@ -529,7 +531,7 @@ Skip 的 1 項是 `preview build defaults to noindex…`，屬既有設計（正
 | --- | --- | --- | --- |
 | 1 | **離線行為測試基線**：以 mock `fetch`＋fake clock＋`node:sqlite`（或 D1 adapter）建立 sidecar／ingest／route 測試；先寫失敗測試（T-01–T-09、錯誤分類、idempotency、署名） | M-21–M-23、M-30–M-32、M-41 | 不需要 key 或真實 API，就能把風險變成可回歸的紅燈 |
 | 2 | **身分正規化與去重修正**：alias 系統化、shortName 不優先、同名球隊加國家／賽事範圍、非拉丁 key fallback、36h 僅候選＋佐證規則、`dedup_unresolved` 佇列 | M-13、M-15–M-17、M-21、M-22 | 直接造成重複賽事與錯誤中文名；測試 1 已就位 |
-| 3 | **每日額度帳與錯誤分類**：daily ledger（排程＋重試＋手動）、重試保留量、預算不足拒絕執行、`/leagues` 檢查 `errors`、429/5xx backoff、缺 key 早退 | M-09–M-11、M-24–M-27 | 排程已佔 80%，沒有總帳就一定會撞 429 |
+| 3 | **每日額度帳與錯誤分類**：daily ledger（排程＋重試＋手動）、重試保留量、預算不足拒絕執行、`/leagues` 檢查 `errors`、429/5xx backoff、缺 key 早退（設計見 [`matches-quota-governance-design.md`](./matches-quota-governance-design.md)） | M-09–M-11、M-24–M-27 | 排程已佔 80%，沒有總帳就一定會撞 429 |
 | 4 | **賽季邊界與覆蓋**：跨季多 season、football-data 視窗裁切或 season 參數、補 `EC`、7 項無備援的產品決策 | M-02、M-04–M-08 | 賽季交界與非歐洲賽事會缺資料 |
 | 5 | **署名與授權落地**：可見署名、移除反向斷言、隊徽替代或同意紀錄、條款快照 | M-41–M-43 | 目前直接不合規，且屬上線阻塞 |
 | 6 | **資料治理**：`fixtures` 唯一鍵、retention／下架、per-competition last sync、migration seed 13 筆、run 記錄與資料同交易 | M-12、M-19、M-31、M-34、M-35 | 長期正確性與可追溯 |
