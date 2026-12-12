@@ -265,6 +265,7 @@ export const articleRevisions = sqliteTable(
     schemaVersion: text("schema_version").notNull(),
     generatedAt: text("generated_at").notNull(),
     publishedAt: text("published_at"),
+    publicSnapshotJson: text("public_snapshot_json"),
   },
   (table) => [
     uniqueIndex("article_revisions_article_number_unique").on(
