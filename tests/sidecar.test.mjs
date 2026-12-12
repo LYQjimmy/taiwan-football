@@ -17,7 +17,9 @@ const { default: worker } = await import(workerUrl.href);
 async function migrations() {
   const database = new DatabaseSync(":memory:");
   database.exec("PRAGMA foreign_keys = ON");
-  for (const name of ["0000_lush_power_pack.sql", "0001_news_system_v1.sql"]) {
+  const { entries } = JSON.parse(await readFile(path.join(root, "drizzle/meta/_journal.json"), "utf8"));
+  for (const { tag } of entries) {
+    const name = tag + ".sql";
     database.exec((await readFile(path.join(root, "drizzle", name), "utf8")).replaceAll("--> statement-breakpoint", ""));
   }
   return database;
@@ -480,6 +482,9 @@ test("R-01 a multi-report excerpt cannot borrow another player's denial", async 
   await report(db, 2, "completed", {
     wording: "Player A has completed the transfer to Club B. Player C denies any agreement with Club D.",
   });
+  const { public_snapshot_json } = db.prepare("SELECT public_snapshot_json FROM article_revisions WHERE revision_number=2").get();
+  assert.doesNotMatch(public_snapshot_json, /Player C|Club D/);
+  assert.equal(JSON.parse(public_snapshot_json).evidence[0].evidence_excerpt, "Player A has completed the transfer to Club B.");
   assert.equal(conflicts(db), 0);
   assert.equal(current(db).transfer_outcome, "completed");
   await visibility(db, true);
@@ -812,6 +817,12 @@ for (const route of ["site", "sidecar"]) {
       },
       selectEvidence: all => all,
     });
+    const { evidence } = JSON.parse(db.prepare("SELECT public_snapshot_json FROM article_revisions").get().public_snapshot_json);
+    assert.equal(evidence.length, 2);
+    for (const item of evidence) {
+      assert.equal(item.fields.includes("transfer.agreement_scope"), item.evidence_excerpt === second);
+      assert.equal(item.fields.includes("title"), item.supported_claim === evidence[0].supported_claim);
+    }
     const rows = db.prepare("SELECT r.summary, ae.supported_claim, s.predicate FROM article_revisions r JOIN article_evidence ae USING(article_revision_id) JOIN source_assertions s USING(assertion_id)").all();
     assert.equal(rows.length, 2);
     for (const row of rows) {
@@ -1048,13 +1059,157 @@ for (const route of ["site", "sidecar"]) {
     assert.equal(versions(db), 4);
     assert.equal(current(db).bid_status, "accepted");
     assert.equal(current(db).agreement_scope, "personal_terms");
+    const snapshots = db.prepare("SELECT public_snapshot_json FROM article_revisions ORDER BY revision_number").all()
+      .map(row => JSON.parse(row.public_snapshot_json));
+    assert.equal(snapshots[0].article.transfer.bid_status, "accepted");
+    assert.ok(snapshots[0].evidence[0].fields.includes("transfer.bid_status"));
+    assert.equal(snapshots[2].article.transfer.agreement_scope, "personal_terms");
+    assert.ok(snapshots[2].evidence[0].fields.includes("transfer.agreement_scope"));
+    assert.doesNotMatch(JSON.stringify(snapshots[3]), /accepted|personal_terms|retained/);
     for (const source of ["433", "fabriziorom"]) {
       const [article] = (await (await call(db, "/api/news?source=" + source)).json()).articles;
       assert.equal(article.transfer.bid_status, null);
       assert.equal(article.transfer.agreement_scope, null);
       assert.equal(article.sources.length, 2);
+      assert.deepEqual(snapshots[3].article, article);
       assert.deepEqual((await (await call(db, "/api/news/" + article.id)).json()).article, article);
     }
     await visibility(db, true);
   });
 }
+
+for (const route of ["site", "sidecar"]) {
+  test(`snapshot: ${route} preserves the first edition independently after a change of outcome and source`, async t => {
+    const db = await migrations();
+    t.after(() => db.close());
+    await report(db, 1, "pending", { route });
+    const [first] = (await (await call(db, "/api/news")).json()).articles;
+    assert.equal(first.transfer.outcome, "pending");
+    await report(db, 2, "collapsed", { route, status: "negotiations", feed: "433" });
+    const [second] = (await (await call(db, "/api/news")).json()).articles;
+    assert.equal(second.transfer.outcome, "collapsed");
+    assert.equal(second.source, "433");
+    const editions = db.prepare("SELECT * FROM article_revisions ORDER BY revision_number").all();
+    assert.equal(editions.length, 2);
+    // Joining the old edition to today's event would silently rewrite its outcome.
+    assert.equal(current(db).transfer_outcome, "collapsed");
+    const original = JSON.parse(editions[0].public_snapshot_json);
+    assert.equal(original.article.transfer.outcome, "pending");
+    assert.equal(original.event_id, current(db).event_id);
+    assert.equal(original.event_key, current(db).event_key);
+    assert.equal(original.transfer_window, current(db).transfer_window);
+    assert.equal(original.published_at, editions[0].published_at);
+    assert.equal(original.article_revision_id, editions[0].article_revision_id);
+    assert.equal(original.revision_number, 1);
+    assert.equal(original.format_version, 1);
+    assert.deepEqual(original.article, first);
+    assert.deepEqual(JSON.parse(editions[1].public_snapshot_json).article, second);
+  });
+}
+
+for (const route of ["site", "sidecar"]) {
+  test(`snapshot: ${route} binds only U in citation order and replays without rewriting the edition`, async t => {
+    const db = await migrations();
+    t.after(() => db.close());
+    await report(db, 1, "pending", { route });
+    const ordered = all => all.sort((a, b) => a.source.localeCompare(b.source));
+    await report(db, 2, "pending", { route, feed: "433", selectEvidence: ordered });
+    const latest = () => db.prepare("SELECT * FROM article_revisions ORDER BY revision_number DESC LIMIT 1").get();
+    const row = latest();
+    const snapshot = JSON.parse(row.public_snapshot_json);
+    assert.equal(row.revision_number, 2);
+    assert.deepEqual(snapshot.evidence.map(c => c.source), ["433", "fabriziorom"]);
+    assert.equal(snapshot.article.source, "433");
+    assert.deepEqual(snapshot.evidence.map(c => c.assertion_id).sort(), JSON.parse(row.used_assertion_ids_json));
+    for (const [i, citation] of snapshot.evidence.entries()) {
+      const original = db.prepare(`SELECT ae.supported_claim, s.raw_post_id, s.revision_id, s.evidence_excerpt, v.content_hash,
+        v.source_permalink, v.source_published_at FROM article_evidence ae JOIN source_assertions s USING(assertion_id)
+        JOIN raw_post_revisions v ON v.revision_id=s.revision_id WHERE ae.article_revision_id=? AND ae.assertion_id=?`)
+        .get(row.article_revision_id, citation.assertion_id);
+      for (const key of ["raw_post_id", "revision_id", "evidence_excerpt", "content_hash"]) assert.equal(citation[key], original[key]);
+      assert.equal(citation.permalink, original.source_permalink);
+      assert.equal(citation.published_at, original.source_published_at);
+      assert.equal(citation.supported_claim, JSON.parse(original.supported_claim).text);
+      assert.equal(citation.fields.includes("source"), i === 0);
+      for (const field of ["title", "summary", "players", "clubs", "transfer.status", "transfer.to_club", "transfer.outcome"]) {
+        assert.ok(citation.fields.includes(field), field);
+      }
+    }
+    // Replay the exact citation sequence despite an extra eligible but unused post.
+    const result = await report(db, 3, "pending", { route, selectEvidence: all => ordered(all.filter(a => !a.current_input)) });
+    assert.equal(result.succeeded, 1);
+    assert.equal(versions(db), 2);
+    assert.deepEqual(latest(), row);
+    const body = await (await call(db, "/api/news")).text();
+    assert.deepEqual(JSON.parse(body).articles, [snapshot.article]);
+    assert.doesNotMatch(body, /snapshot|assertion_id|content_hash|revision_id|evidence_excerpt/);
+    db.exec("UPDATE raw_posts SET unavailable_at='now' WHERE source='433'");
+    await visibility(db, false);
+    assert.deepEqual(latest(), row);
+  });
+
+  for (const failure of ["BEFORE INSERT ON article_evidence", "AFTER UPDATE OF primary_source ON news_events"]) {
+    test(`snapshot: ${route} rolls back the entire edition on failure ${failure}`, async t => {
+      const db = await migrations();
+      t.after(() => db.close());
+      await report(db, 1, "pending", { route });
+      const state = () => ["news_articles", "article_revisions", "article_evidence", "news_events"]
+        .map(table => db.prepare("SELECT * FROM " + table).all());
+      const before = state();
+      db.exec(`CREATE TRIGGER fail_batch ${failure} BEGIN SELECT RAISE(ABORT,'test rollback'); END`);
+      const result = await report(db, 2, "pending", { route, feed: "433" });
+      assert.equal(result.needsReview, 1);
+      assert.deepEqual(state(), before);
+      await visibility(db, true);
+    });
+  }
+}
+
+test("snapshot: damaged v1 editions never fall back to legacy or expose the stored JSON", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  await report(db, 1, "pending");
+  const saved = db.prepare("SELECT public_snapshot_json FROM article_revisions").get().public_snapshot_json;
+  const replace = db.prepare("UPDATE article_revisions SET public_snapshot_json=?");
+  const changed = edit => {
+    const value = JSON.parse(saved);
+    edit(value);
+    return JSON.stringify(value);
+  };
+  for (const broken of [null, "{", "{}", changed(s => s.format_version++), changed(s => s.article.title = "Injected"),
+    changed(s => s.event_id = "foreign"), changed(s => s.article.transfer.status = "official"),
+    changed(s => s.article.sources = []), changed(s => s.evidence[0].content_hash = "different"),
+    changed(s => s.evidence[0].fields = []), changed(s => s.evidence[0].revision_id = "foreign")]) {
+    replace.run(broken);
+    await visibility(db, false);
+  }
+  replace.run(saved);
+  await visibility(db, true);
+  db.exec("UPDATE raw_post_revisions SET source_permalink='https://www.instagram.com/p/other/'");
+  await visibility(db, false);
+});
+
+test("snapshot: a change of origin during generation cannot install a stale edition", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  const result = await report(db, 1, "pending", { route: "site", siteWriter([a]) {
+    db.exec("UPDATE raw_post_revisions SET source_permalink='https://www.instagram.com/p/other/'");
+    return { title: a.supported_claim, summary: a.supported_claim, used_assertion_ids: [a.assertion_id] };
+  } });
+  assert.equal(result.needsReview, 1);
+  assert.equal(versions(db), 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM news_articles").get().n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM article_evidence").get().n, 0);
+});
+
+test("snapshot: a two-sentence claim preserves the exact source separator", async t => {
+  const db = await migrations();
+  t.after(() => db.close());
+  const wording = "Player A agreed personal terms with Club B.\nThe opening bid was rejected.";
+  await report(db, 1, "pending", { route: "site", bid: "rejected", wording });
+  const { evidence } = JSON.parse(db.prepare("SELECT public_snapshot_json FROM article_revisions").get().public_snapshot_json);
+  assert.equal(evidence[0].evidence_excerpt, wording);
+  assert.ok(evidence[0].fields.includes("transfer.bid_status"));
+  assert.ok(evidence[0].fields.includes("transfer.agreement_scope"));
+  await visibility(db, true);
+});

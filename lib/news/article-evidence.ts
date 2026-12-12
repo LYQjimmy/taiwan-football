@@ -80,7 +80,12 @@ export function supportedClaim(event: Identity, assertion: AssertionForArticle, 
       }
       if (template && frame === "@p agreed personal terms with @c" && excerpt.includes(parts[index + 1]) &&
         /^the (?:opening|first) bid was rejected[.!]?$/iu.test(parts[index + 1] ?? "")) {
-        return { facts: { ...facts, bid_status: "rejected" as const }, text: player + " 與 " + club + " 已就個人條件達成協議，首輪報價遭拒。", excerpt: sentence + " " + parts[index + 1] };
+        // Preserve the actual separator in the archived two-sentence quote.
+        const next = parts[index + 1];
+        const start = excerpt.indexOf(sentence);
+        const end = excerpt.indexOf(next, start + sentence.length);
+        if (start < 0 || end < 0) return null;
+        return { facts: { ...facts, bid_status: "rejected" as const }, text: player + " 與 " + club + " 已就個人條件達成協議，首輪報價遭拒。", excerpt: excerpt.slice(start, end + next.length) };
       }
     }
     if (template) return { facts, text: template.replace(/@[pct]/gu, token => names.get(token)!), excerpt: sentence };

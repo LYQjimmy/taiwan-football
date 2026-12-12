@@ -1,4 +1,5 @@
 import "server-only";
+import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, type CitationOrigin } from "./public-snapshot";
 import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, supportedClaim } from "./article-evidence";
 
 import { PENDING_ARTICLE, PUBLIC_EVENT, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
@@ -31,6 +32,7 @@ export type PendingRevision = {
 };
 
 type ExistingArticle = {
+  published_at: string | null;
   article_id: string;
   current_revision_number: number;
   current_revision_id: string | null;
@@ -316,15 +318,20 @@ async function eventEvidence(database: D1Database, eventId: string, event: Event
       event.clubs.some(club => club !== publicClub(event))) return [];
   const approvedIds = new Set(selected.map(a => a.assertion_id));
   const rows = await database.prepare(`SELECT s.assertion_id,s.subject_text,s.predicate,s.object_text,s.modality,s.evidence_excerpt,s.source,
-    s.revision_id,v.caption_raw ${evidenceRelations} WHERE es.event_id=? AND ${eligibleEvidence}`)
-    .bind(eventId).all<AssertionForArticle & { revision_id: string; caption_raw: string }>();
-  const evidence = (rows.results ?? []).flatMap(({ caption_raw, revision_id, ...a }) => {
+    ${citationOrigin} origin_json,v.caption_raw ${evidenceRelations} WHERE es.event_id=? AND ${eligibleEvidence}`)
+    .bind(eventId).all<AssertionForArticle & { origin_json: string; caption_raw: string }>();
+  const evidence = (rows.results ?? []).flatMap(({ caption_raw, origin_json, ...a }) => {
+    const origin = JSON.parse(origin_json) as CitationOrigin;
+    const { revision_id } = origin;
     if (revision_id === revisionId && !approvedIds.has(a.assertion_id)) return [];
     const claim = supportedClaim({ ...event, to_club: publicClub(event) }, a, caption_raw);
-    return claim ? [{ ...a, evidence_excerpt: claim.excerpt, supported_claim: claim.text, facts: claim.facts, current_input: revision_id === revisionId }] : [];
+    return claim ? [{
+      origin, facts: claim.facts,
+      draft: { ...a, evidence_excerpt: claim.excerpt, supported_claim: claim.text, current_input: revision_id === revisionId },
+    }] : [];
   });
-  const currentClaims = new Set(evidence.filter(a => a.current_input).map(a => a.supported_claim));
-  return evidence.filter(a => currentClaims.has(a.supported_claim));
+  const currentClaims = new Set(evidence.filter(a => a.draft.current_input).map(a => a.draft.supported_claim));
+  return evidence.filter(a => currentClaims.has(a.draft.supported_claim));
 }
 
 async function persistArticle(database: D1Database, row: PendingRevision, previous: ExistingEvent | null, material: boolean, eventId: string, event: EventCandidateProposal, selected: AssertionForArticle[], provider: AIProvider): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
@@ -332,11 +339,11 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
   if (!assertions.length) throw new AIProviderError("schema_invalid", false);
   // Keep the validation snapshot independent of any mutations by a provider.
   const proposal = await provider.writeArticle({
-    event: { ...event, assertion_indexes: [], event_proposition: assertions.map(a => a.supported_claim).join("") },
-    assertions: assertions.map(a => ({ ...a })),
+    event: { ...event, assertion_indexes: [], event_proposition: assertions.map(a => a.draft.supported_claim).join("") },
+    assertions: assertions.map(a => ({ ...a.draft })),
   });
   const ids = proposal.value.used_assertion_ids;
-  const byId = new Map(assertions.map(a => [a.assertion_id, a]));
+  const byId = new Map(assertions.map(({ draft, origin, facts }) => [draft.assertion_id, { ...draft, origin, facts }]));
   const used = ids.map(id => byId.get(id));
   if (!ids.length || ids.length > 30 || new Set(ids).size !== ids.length ||
     used.some(a => !a) || ((!previous || material) && !used.some(a => a?.current_input))) throw new AIProviderError("schema_invalid", false);
@@ -361,7 +368,7 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
     const text = byId.get(id)!.supported_claim;
     return [id, claimBinding(text, position, text === proposal.value.title, progress, retained)];
   }));
-  const existing = await database.prepare(`SELECT a.article_id, a.current_revision_number,
+  const existing = await database.prepare(`SELECT a.article_id, a.published_at, a.current_revision_number,
     (SELECT article_revision_id FROM article_revisions WHERE article_id = a.article_id AND revision_number = a.current_revision_number) AS current_revision_id,
     (SELECT used_assertion_ids_json FROM article_revisions WHERE article_id = a.article_id AND revision_number = a.current_revision_number) AS current_used_assertion_ids_json
     FROM news_articles a WHERE a.event_id = ? LIMIT 1`).bind(eventId).first<ExistingArticle>();
@@ -385,33 +392,48 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
   const revisionNumber = (existing?.current_revision_number ?? 0) + 1;
   const revisionId = crypto.randomUUID();
   const now = new Date().toISOString();
+  const citations = ids.map(id => byId.get(id)!);
+  const edition = {
+    event_id: eventId, event_key: buildEventKey(event, row.source_published_at),
+    transfer_window: event.category === "transfer" ? transferWindowFor(row.source_published_at) : null,
+    article_id: articleId, article_revision_id: revisionId, revision_number: revisionNumber,
+    published_at: existing?.published_at ?? now, updated_at: now, revision_published_at: now,
+    category: event.category, person_text: event.players[0] ?? null, to_club_text: publicClub(event),
+    competition_text: event.competitions[0] ?? null, primary_source: citations[0].source,
+    title: proposal.value.title, summary: proposal.value.summary,
+  };
+  const snapshot = encodeSnapshot(edition, publicArticle(edition, facts, citations), citations);
   // Recheck after generation, inside the same D1 batch as the revision and public facts.
   // Every dependent write requires this fresh revision ID. A closed gate leaves no new version.
   const gate = `EXISTS (SELECT 1 FROM news_events e WHERE e.event_id = ? AND ${PUBLIC_EVENT}
     AND (SELECT COUNT(DISTINCT s.assertion_id) ${evidenceRelations} WHERE es.event_id=e.event_id AND ${eligibleEvidence}
-      AND s.assertion_id IN (SELECT value FROM json_each(?))) = ?
+      AND ${citationOrigin} IN (SELECT value FROM json_each(?))) = ?
+    AND e.event_key = ? AND e.transfer_window IS ?
     AND e.category = ? AND e.person_text IS ? AND e.to_club_text IS ? AND e.competition_text IS ?
     AND e.from_club_text IS NULL AND e.subcategory IS NULL
     AND e.last_source_published_at = ? AND NOT EXISTS (${PENDING_ARTICLE} AND (held.revision_id <> ? OR ? = 0)))`;
-  const guard = [eventId, evidenceKey, ids.length, event.category, event.players[0] ?? null, publicClub(event),
-    event.competitions[0] ?? null, previous?.last_source_published_at ?? row.source_published_at, row.revision_id, material ? 1 : 0];
+  const guard = [
+    eventId, JSON.stringify(citations.map(c => c.origin)), ids.length, edition.event_key, edition.transfer_window,
+    edition.category, edition.person_text, edition.to_club_text, edition.competition_text,
+    previous?.last_source_published_at ?? row.source_published_at, row.revision_id, material ? 1 : 0,
+  ];
   const installed = "EXISTS (SELECT 1 FROM article_revisions WHERE article_revision_id = ?)";
   const statements = [
     existing
       ? database.prepare(`UPDATE news_articles SET current_revision_number = ?, published_at = COALESCE(published_at, ?), updated_at = ?
-          WHERE article_id = ? AND article_status = 'published' AND current_revision_number = ? AND ${gate}`)
-        .bind(revisionNumber, now, now, articleId, existing.current_revision_number, ...guard)
+          WHERE article_id = ? AND article_status = 'published' AND current_revision_number = ? AND published_at IS ? AND ${gate}`)
+        .bind(revisionNumber, now, now, articleId, existing.current_revision_number, existing.published_at, ...guard)
       : database.prepare(`INSERT INTO news_articles (article_id, event_id, language, current_revision_number, article_status, published_at, created_at, updated_at)
         SELECT ?, ?, 'zh-Hant-TW', 1, 'published', ?, ?, ? WHERE ${gate}`).bind(articleId, eventId, now, now, now, ...guard),
     database.prepare(`INSERT INTO article_revisions (
       article_revision_id, article_id, revision_number, title, summary, body, article_status,
       used_assertion_ids_json, previous_revision_id, provider, model, prompt_version, schema_version,
-      generated_at, published_at
-    ) SELECT ?, ?, ?, ?, ?, NULL, 'published', ?, ?, ?, ?, ?, ?, ?, ?
+      generated_at, published_at, public_snapshot_json
+    ) SELECT ?, ?, ?, ?, ?, NULL, 'published', ?, ?, ?, ?, ?, ?, ?, ?, ?
       FROM news_articles WHERE article_id = ? AND current_revision_number = ? AND article_status = 'published' AND ${gate}`).bind(
       revisionId, articleId, revisionNumber, proposal.value.title, proposal.value.summary,
       evidenceKey, existing?.current_revision_id ?? null,
-      provider.provider, provider.model, ARTICLE_PROMPT_VERSION, NEWS_SCHEMA_VERSION, now, now,
+      provider.provider, provider.model, ARTICLE_PROMPT_VERSION, ARTICLE_SCHEMA_VERSION, now, now, snapshot,
       articleId, revisionNumber, ...guard,
     ),
     ...proposal.value.used_assertion_ids.map((assertionId) => database.prepare(`INSERT INTO article_evidence (
@@ -426,7 +448,7 @@ async function persistArticle(database: D1Database, row: PendingRevision, previo
       facts.agreement_scope ?? retained.scope ?? null, facts.transfer_outcome,
       facts.transfer_outcome === "completed" ? "confirmed" : "developing", event.official_basis,
       event.transfer_fee ? JSON.stringify(event.transfer_fee) : null, event.contract_length, event.event_proposition,
-      byId.get(ids[0])!.source, now, eventId, revisionId,
+      edition.primary_source, now, eventId, revisionId,
     ),
     database.prepare(`UPDATE event_sources SET source_role = 'corroborating'
       WHERE event_id = ? AND source_role = 'pending_revision' AND assertion_id IN
@@ -457,7 +479,7 @@ export async function sidecarDraftEvidence(database: D1Database, row: PendingRev
   const { drafts } = await stageRevision(database, row, proposal, runId);
   return Promise.all(drafts.map(async ({ event, staged }) => ({
     event_key: buildEventKey(event, row.source_published_at),
-    assertions: await eventEvidence(database, staged.eventId, event, row.revision_id, staged.selected),
+    assertions: (await eventEvidence(database, staged.eventId, event, row.revision_id, staged.selected)).map(a => a.draft),
   })));
 }
 

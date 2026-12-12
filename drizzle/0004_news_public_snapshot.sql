@@ -1,0 +1,1 @@
+ALTER TABLE `article_revisions` ADD `public_snapshot_json` text;

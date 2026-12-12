@@ -1,4 +1,5 @@
 import "server-only";
+import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, type EditionClaim } from "./public-snapshot";
 
 import type { AssertionForArticle, TransferStatus } from "./types";
 import { citedFacts, claimBinding, supportedClaim, eligibleEvidence, evidenceRelations } from "./article-evidence";
@@ -44,7 +45,14 @@ type PublicRow = {
   category: PublicNewsArticle["category"];
   subcategory: string | null;
   primary_source: string;
-  sources_json: string;
+  event_id: string;
+  event_key: string;
+  transfer_window: string | null;
+  article_revision_id: string;
+  revision_number: number;
+  revision_published_at: string;
+  schema_version: string;
+  public_snapshot_json: string | null;
   citations_json: string;
   event_state: string;
   published_at: string;
@@ -74,12 +82,12 @@ const exactEvidence = `json_type(${usedIds})='array' AND json_array_length(${use
     AND s.assertion_id IN (SELECT value FROM json_each(${usedIds}) WHERE type='text'))`;
 
 const BASE_SELECT = `SELECT
+  e.event_id, e.event_key, e.transfer_window, r.article_revision_id, r.revision_number,
+  r.published_at revision_published_at, r.schema_version, r.public_snapshot_json,
   a.article_id, r.title, r.summary, e.category, e.subcategory, e.primary_source, e.event_state,
   (SELECT json_group_array(json_object('assertion_id',s.assertion_id,'source',s.source,'subject_text',s.subject_text,
     'predicate',s.predicate,'object_text',s.object_text,'modality',s.modality,'evidence_excerpt',s.evidence_excerpt,
-    'caption',v.caption_raw,'binding',ae.supported_claim)) ${cited}) citations_json,
-  (SELECT json_group_array(json_object('name',name,'permalink',permalink,'published_at',published_at)) FROM
-    (SELECT s.source name,v.source_permalink permalink,MIN(v.source_published_at) published_at ${cited} GROUP BY s.source,v.source_permalink ORDER BY published_at,name,permalink)) sources_json,
+    'origin',${citationOrigin},'caption',v.caption_raw,'binding',ae.supported_claim)) ${cited}) citations_json,
   a.published_at, a.updated_at, e.person_text, e.from_club_text, e.to_club_text,
   e.competition_text, e.transfer_status, e.bid_status, e.transfer_outcome,
   e.agreement_scope, e.official_basis, e.transfer_fee_json, e.contract_length
@@ -88,9 +96,9 @@ JOIN article_revisions r ON r.article_id = a.article_id AND r.revision_number = 
 JOIN news_events e ON e.event_id = a.event_id
 WHERE r.body IS NULL AND a.article_status = 'published' AND r.article_status = 'published' AND a.published_at IS NOT NULL AND r.published_at IS NOT NULL AND ${exactEvidence} AND ${PUBLIC_EVENT} AND NOT EXISTS (${PENDING_ARTICLE})`;
 
-type Citation = AssertionForArticle & { caption: string; binding: string };
+type Citation = AssertionForArticle & { origin: EditionClaim["origin"]; caption: string; binding: string };
 
-function verifiedRow(row: PublicRow): PublicRow | null {
+function verifiedRow(row: PublicRow): PublicNewsArticle | null {
   if (row.person_text === "" || row.competition_text === "" || row.subcategory !== null || row.from_club_text !== null || row.official_basis !== null ||
       row.transfer_fee_json !== null || row.contract_length !== null) return null;
   const identity = {
@@ -99,7 +107,7 @@ function verifiedRow(row: PublicRow): PublicRow | null {
   };
   const citations = JSON.parse(row.citations_json) as Citation[];
   const ordered: string[] = [];
-  const frames = [];
+  const claims: EditionClaim[] = [];
   const bindings = [];
   let headline = false;
   let legacyCount = 0;
@@ -121,11 +129,11 @@ function verifiedRow(row: PublicRow): PublicRow | null {
     if (!legacy && position === 0 && citation.source !== row.primary_source) return null;
     headline ||= claim.text === row.title;
     ordered[position] = claim.text;
-    frames.push(claim.facts);
+    claims[position] = { origin: citation.origin, evidence_excerpt: claim.excerpt, supported_claim: claim.text, facts: claim.facts };
   }
   if (legacyCount && (legacyCount !== citations.length || !citations.some(c => c.source === row.primary_source))) return null;
   if (!headline || [...new Set(ordered)].join("") !== row.summary) return null;
-  const facts = citedFacts(row.category, frames);
+  const facts = citedFacts(row.category, claims.map(c => c.facts));
   if (!facts || row.transfer_outcome !== facts.transfer_outcome ||
       (facts.bid_status && row.bid_status !== facts.bid_status) ||
       (facts.agreement_scope && row.agreement_scope !== facts.agreement_scope) ||
@@ -141,7 +149,15 @@ function verifiedRow(row: PublicRow): PublicRow | null {
   }
   if (row.transfer_status !== facts.transfer_status &&
       (!facts.transfer_outcome || facts.transfer_outcome === "pending" || legacyCount > 0)) return null;
-  return { ...row, transfer_status: facts.transfer_status, bid_status: facts.bid_status, agreement_scope: facts.agreement_scope };
+  const article = publicArticle(row, facts, claims);
+  // A NULL pre-0004 row is valid only under its original live checks.
+  // Never reconstruct an archive from it or downgrade a damaged new edition.
+  if (row.schema_version === ARTICLE_SCHEMA_VERSION) {
+    if (legacyCount || row.public_snapshot_json !== encodeSnapshot(row, article, claims)) return null;
+  } else if (row.public_snapshot_json !== null || !["v1", "news-understanding-v1"].includes(row.schema_version)) {
+    return null;
+  }
+  return article;
 }
 
 function decodeCursor(value: string | null): { publishedAt: string; id: string } | null {
@@ -157,49 +173,9 @@ function decodeCursor(value: string | null): { publishedAt: string; id: string }
   }
 }
 
-function encodeCursor(row: PublicRow): string {
-  return btoa(JSON.stringify({ publishedAt: row.published_at, id: row.article_id }))
+function encodeCursor(row: PublicNewsArticle): string {
+  return btoa(JSON.stringify({ publishedAt: row.published_at, id: row.id }))
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function safeFee(value: string | null): Record<string, unknown> | null {
-  if (!value) return null;
-  try {
-    const parsed = JSON.parse(value);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-}
-
-function toDto(row: PublicRow): PublicNewsArticle {
-  const sources = JSON.parse(row.sources_json) as PublicNewsSource[];
-  const clubs = [...new Set([row.from_club_text, row.to_club_text].filter((value): value is string => Boolean(value)))];
-  return {
-    id: row.article_id,
-    title: row.title,
-    summary: row.summary,
-    category: row.category,
-    subcategory: row.subcategory,
-    source: row.primary_source,
-    published_at: row.published_at,
-    updated_at: row.updated_at,
-    players: row.person_text ? [row.person_text] : [],
-    clubs,
-    competitions: row.competition_text ? [row.competition_text] : [],
-    transfer: row.category === "transfer" ? {
-      from_club: row.from_club_text,
-      to_club: row.to_club_text,
-      status: row.transfer_status,
-      bid_status: row.bid_status,
-      outcome: row.transfer_outcome,
-      agreement_scope: row.agreement_scope,
-      official_basis: row.official_basis,
-      fee: safeFee(row.transfer_fee_json),
-      contract_length: row.contract_length,
-    } : null,
-    sources,
-  };
 }
 
 export type NewsQuery = {
@@ -223,7 +199,7 @@ export async function listPublishedNews(query: NewsQuery = {}, database?: D1Data
   }
   // Verify before counting rows toward a page. A damaged first batch must not
   // hide subsequent valid articles or cause an empty page with a stale cursor.
-  const rows: PublicRow[] = [];
+  const rows: PublicNewsArticle[] = [];
   let after = cursor;
   const batchSize = limit + 1;
   while (rows.length <= limit) {
@@ -246,7 +222,7 @@ export async function listPublishedNews(query: NewsQuery = {}, database?: D1Data
   }
   const page = rows.slice(0, limit);
   return {
-    articles: page.map(toDto),
+    articles: page,
     next_cursor: rows.length > limit ? encodeCursor(page[page.length - 1]) : null,
   };
 }
@@ -255,6 +231,5 @@ export async function getPublishedNewsArticle(id: string, database?: D1Database)
   if (!/^[0-9a-f-]{20,64}$/i.test(id)) return null;
   const db = database ?? await getD1();
   const row = await db.prepare(`${BASE_SELECT} AND a.article_id = ? LIMIT 1`).bind(id).first<PublicRow>();
-  const verified = row && verifiedRow(row);
-  return verified ? toDto(verified) : null;
+  return row && verifiedRow(row);
 }
