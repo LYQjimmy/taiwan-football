@@ -22,10 +22,13 @@ function stripBreakpoints(sql) {
   return sql.replaceAll("--> statement-breakpoint", "");
 }
 
-async function migratedDatabase() {
+async function migratedDatabase(through = Infinity) {
   const database = new DatabaseSync(":memory:");
   database.exec("PRAGMA foreign_keys = ON");
-  for (const migration of ["0000_lush_power_pack.sql", "0001_news_system_v1.sql"]) {
+  const { entries } = JSON.parse(await readFile(path.join(projectRoot, "drizzle/meta/_journal.json"), "utf8"));
+  for (const { idx, tag } of entries) {
+    if (idx > through) break;
+    const migration = tag + ".sql";
     database.exec(stripBreakpoints(await readFile(path.join(projectRoot, "drizzle", migration), "utf8")));
   }
   return database;
@@ -152,7 +155,7 @@ test("public Instagram endpoint is health-only and never calls Meta", async () =
 });
 
 test("public news DTO includes only published article fields", async () => {
-  const database = await migratedDatabase();
+  const database = await migratedDatabase(3);
   database.prepare("INSERT INTO raw_posts (raw_post_id,source,source_post_id,caption_raw,media_type,source_permalink,source_published_at,first_seen_at,last_seen_at,processed,content_hash,current_revision_id) VALUES ('raw1','fabriziorom','p1','SECRET RAW CAPTION','IMAGE','https://www.instagram.com/p/p1/','2026-08-09T01:00:00Z','x','x',1,'h1','rev1')").run();
   database.prepare("INSERT INTO raw_post_revisions (revision_id,raw_post_id,revision_number,content_hash,caption_raw,media_type,source_permalink,source_published_at,observed_at) VALUES ('rev1','raw1',1,'h1','SECRET RAW CAPTION','IMAGE','https://www.instagram.com/p/p1/','2026-08-09T01:00:00Z','x')").run();
   database.prepare("INSERT INTO source_assertions (assertion_id,raw_post_id,revision_id,source,assertion_type,subject_text,predicate,object_text,modality,evidence_excerpt,confidence) VALUES ('assert1','raw1','rev1','fabriziorom','transfer','Player A','negotiates','Club B','reported','Player A negotiates with Club B',1)").run();
@@ -162,6 +165,11 @@ test("public news DTO includes only published article fields", async () => {
   database.prepare("INSERT INTO article_revisions (article_revision_id,article_id,revision_number,title,summary,article_status,used_assertion_ids_json,provider,model,prompt_version,schema_version,generated_at,published_at) VALUES ('ar1','aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',1,'Player A 與 Club B 正在談判。','Player A 與 Club B 正在談判。','published','[\"assert1\"]','gemini','gemini-3.5-flash-lite','v1','v1','2026-08-09T03:00:00Z','2026-08-09T03:00:00Z')").run();
   database.prepare("UPDATE raw_post_revisions SET caption_raw='SECRET RAW CAPTION. Player A negotiates with Club B.'").run();
   database.prepare("INSERT INTO article_evidence VALUES ('ar1','assert1',?)").run(JSON.stringify({ field: "summary", text: "Player A 與 Club B 正在談判。" }));
+  const before = database.prepare("SELECT * FROM article_revisions").get();
+  assert.equal("public_snapshot_json" in before, false);
+  database.exec(await readFile(path.join(projectRoot, "drizzle/0004_news_public_snapshot.sql"), "utf8"));
+  const after = database.prepare("SELECT * FROM article_revisions").get();
+  assert.deepEqual({ ...after }, { ...before, public_snapshot_json: null });
   const response = await fetchWithD1("/api/news", database);
   const body = await response.text();
   const payload = JSON.parse(body);
@@ -187,4 +195,23 @@ test("Secrets and provider logic stay out of client assets, HTML and examples", 
     assert.match(text, /^import "server-only";/);
     assert.doesNotMatch(text, /console\.(?:log|info|warn|error|debug)/);
   }
+});
+
+test("0004 adds only nullable snapshot text on a fresh database and follows 0003 in Drizzle", async t => {
+  const db = await migratedDatabase(4);
+  t.after(() => db.close());
+  const column = db.prepare("PRAGMA table_info(article_revisions)").all().find(c => c.name === "public_snapshot_json");
+  assert.equal(column.type.toUpperCase(), "TEXT");
+  assert.equal(column.notnull, 0);
+  assert.equal(column.dflt_value, null);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  const meta = async name => JSON.parse(await readFile(path.join(projectRoot, "drizzle/meta", name + ".json"), "utf8"));
+  const previous = await meta("0003_snapshot"), next = await meta("0004_snapshot");
+  assert.equal((await meta("_journal")).entries[4].tag, "0004_news_public_snapshot");
+  assert.equal(next.prevId, previous.id);
+  const columns = next.tables.article_revisions.columns;
+  assert.equal(columns.public_snapshot_json.notNull, false);
+  assert.equal(columns.public_snapshot_json.type, "text");
+  delete columns.public_snapshot_json;
+  assert.deepEqual(next.tables, previous.tables);
 });
