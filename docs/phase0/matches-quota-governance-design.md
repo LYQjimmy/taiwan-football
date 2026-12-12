@@ -14,6 +14,7 @@ Branch: `feature/matches-p1a6a-design`, based on
 | --- | --- |
 | v1 | Initial design (D1 + Sites Worker + run envelope). |
 | v2 | R-01 `/status` formula; R-02 reservation idempotency, replay, lost response, conflicting parameters, cross-instance use; R-03 used / reserved / external separation, no aggregate-only release, purpose-counter reconciliation, limit decrease; R-04 two-phase claim (catalog then exact plan) and bootstrap, subrequest recount for every path; R-05 cross-instance lease, global pacing, fixed required-season set before any reduction. §9/§11 arithmetic and cron limits corrected; API-Football and football-data policies separated; test matrix extended. |
+| v3 | R-06 `/status` arithmetic unified (`requests.current` is used, headers are remaining); R-07 lease fencing and joint lease+reservation validation, no re-acquisition after expiry, Claim B denial still settles A, `counter_mismatch` guard, settlement atomicity and replay under a valid epoch, zero HTTP calls vs zero billable requests; R-08 no automatic reclamation of abnormal reservations in 1A-6b, lease expiry never refunds; R-09 `external_upper` as a conservative upper bound with monotonic observations and an explicit guarantee boundary. Mode A only; cross-day settlement, zero-overlap seasons, plan↔result mapping and per-path caps made explicit. |
 
 ---
 
@@ -251,7 +252,8 @@ retry ───────┘        │
                       │ 0. preflight (secrets, URL, subrequest budget)
                       ▼
               [needsObservation?] ──yes──► GET /status (free)
-                      │                        │ provider_used = limit_day − current
+                      │                        │ provider_used = requests.current
+                      │                        │ remaining     = limit_day − current
                       ▼                        ▼
               POST /quota/claim  { phase: 'catalog', provider, purpose,
                                    ownerToken, requested: 1, requestDigest,
@@ -266,13 +268,16 @@ retry ───────┘        │
                       │             report catalog_unavailable, stop
                       ▼
               requiredPlan = every (league, season) overlapping the 42-day window
-              planDigest   = hash(provider, day, requiredPlan)
+              planItems    = canonical JSON of requiredPlan
+              planDigest   = hash(provider, day, planItems)
+                      │  empty plan → no claim B, no fixtures, report
+                      │  no_required_seasons (legal empty success)
                       ▼
               POST /quota/claim  { phase: 'fixtures', requested: |requiredPlan|,
                                    planDigest, same ownerToken, observation? }
                       │  ← granted (exact set) | denied
-                      │     mode A: zero fixture calls, everything quota_denied
-                      │     mode B: claim the priority prefix only, report the rest
+                      │     Mode A only: zero fixture calls, everything
+                      │     quota_denied; envelope A is still settled
                       ▼
               for each planned item:
                    00:00 UTC reached?       → stop, mark quota_day_boundary
@@ -288,9 +293,13 @@ retry ───────┘        │
                      { reservationId: A, ownerToken, consumed: 1, ... },
                      { reservationId: B, ownerToken, consumed, planDigest, ... }
                    ]
+                   → settlement requires the owner to still hold the same
+                     lease epoch; otherwise 409 lease_lost and the reservation
+                     stays reserved
                    → each envelope settled exactly once in the same request
-                   → on failure both stay reserved; next preflight reconciles
-                     them (§7.5)
+                   → fixtures, run, state and ledger commit atomically
+                   → on failure nothing is written and both stay reserved
+                     until the end of their quota day (§7.4)
 ```
 
 Reservation ids are **deterministic**: `reservationId = hash(ownerToken,
@@ -304,15 +313,18 @@ inputs so a conflicting retry is detected (§7.2).
 | ID | Invariant |
 | --- | --- |
 | I-1 | No provider request is made unless an unconsumed unit was claimed **before** the request, in a durable store. |
-| I-2 | A claim is released only by an explicit settlement carrying a consumed count, or by an evidence-based release of an **expired, owner-dead** reservation (§7.4). Never by a timeout, restart or crash alone. |
-| I-3 | `used + reserved + external_used ≤ limit_total − safety_buffer` holds for every committed state in which `limit_total` is known, except when `overcommitted = 1` (a limit decrease or external spend has already broken it); in that state all new claims are denied. |
-| I-4 | A ledger day is append-only after it closes; only the same day may be corrected, and only through the rules in §7.5. |
+| I-2 | `reserved` decreases only through a legitimate settlement that carries a consumed count. There is **no automatic release** in 1A-6b: a timeout, crash, lease expiry or missing settlement leaves the units reserved until the end of their quota day. |
+| I-3 | `used + reserved + external_upper ≤ limit_total − safety_buffer` holds for every committed state in which `limit_total` is known, except when `overcommitted = 1`; in that state all new claims are denied. `external_upper` is the conservative upper bound from §7.5. |
+| I-4 | A ledger day is append-only after it closes; a settlement applies to its reservation's own day and never credits a later day. |
 | I-5 | Any doubt — missing secret, unreachable ledger, unknown limit (daily-enforced provider), unparsable provider answer — stops the run before the first provider call. |
-| I-6 | Every settlement and every ledger mutation is idempotent under replay; the same reservation can move `reserved → used` at most once. |
-| I-7 | The required-season set is computed and hashed **before** any budget reduction; anything not requested is reported as not attempted. |
+| I-6 | Every settlement and every ledger mutation is idempotent under replay **while the owner still holds the same lease epoch**; the same reservation can move `reserved → used` at most once. |
+| I-7 | The required-season set is computed and hashed **before** any claim for fixtures; anything not requested is reported as not attempted. |
+| I-8 | A reservation is valid only together with the lease epoch that created it. Once its lease expires — whether or not another owner takes over — the previous owner can neither spend, settle nor renew. |
+| I-9 | A provider observation is applied only if it is newer than the stored one. Stale `/status` or header values never overwrite a newer observation. |
+| I-10 | The guarantee is limited to callers that use this ledger. External clients sharing the same provider key are detected by reconciliation but cannot be controlled by it. |
 
 Because of I-2, the ledger can only ever be **over-conservative**: a lost
-settlement costs budget until reconciliation, and can never cause a second
+settlement costs budget for the rest of the day, and can never cause a second
 spend of the same unit.
 
 ---
@@ -332,8 +344,8 @@ CREATE TABLE `quota_ledger` (
   `limit_total`         integer,                   -- NULL only when enforcement = 'rate_only'
   `used`                integer NOT NULL DEFAULT 0,   -- confirmed ours
   `reserved`            integer NOT NULL DEFAULT 0,   -- ours, unsettled (may still be spent)
-  `external_used`       integer NOT NULL DEFAULT 0,   -- inferred: not ours
-  `released`            integer NOT NULL DEFAULT 0,   -- audit only, already removed from `reserved`
+  `external_upper`      integer NOT NULL DEFAULT 0,   -- conservative upper bound, not ours
+  `unused_returned`     integer NOT NULL DEFAULT 0,   -- returned by a legitimate settlement
   `used_schedule`       integer NOT NULL DEFAULT 0,
   `used_retry`          integer NOT NULL DEFAULT 0,
   `used_manual`         integer NOT NULL DEFAULT 0,
@@ -348,16 +360,20 @@ CREATE TABLE `quota_ledger` (
   `counter_mismatch`    integer NOT NULL DEFAULT 0,
   `updated_at`          text NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`provider`, `quota_day`),
-  CHECK (`used` >= 0 AND `reserved` >= 0 AND `external_used` >= 0 AND `released` >= 0),
+  CHECK (`used` >= 0 AND `reserved` >= 0 AND `external_upper` >= 0 AND `unused_returned` >= 0),
   -- The limit check is skipped while `overcommitted = 1`: an external client or a
   -- limit decrease can leave committed usage above the limit, and that state must
   -- be representable (it blocks new claims) instead of raising a constraint error.
   CHECK (`overcommitted` = 1 OR `limit_total` IS NULL
-         OR `used` + `reserved` + `external_used` <= `limit_total`),
-  CHECK (`used_schedule` + `used_retry` + `used_manual` = `used`),
-  CHECK (`reserved_schedule` + `reserved_retry` + `reserved_manual` = `reserved`),
+         OR `used` + `reserved` + `external_upper` <= `limit_total`),
+  -- The purpose-counter sums are NOT enforced as CHECK constraints on purpose:
+  -- a drift detected by a CHECK would abort the whole ingest batch and lose
+  -- fixture data. Instead the settlement/claim recompute `counter_mismatch`
+  -- (§7.3 statement 4) and that flag blocks every new claim, so the data is
+  -- kept and the fault is visible. The batch still writes totals that satisfy
+  -- `used >= 0`, `reserved >= 0`.
   CHECK (`enforcement` IN ('daily','rate_only')),
-  CHECK (`enforcement` = 'rate_only' OR `limit_total` IS NOT NULL OR `used` + `reserved` + `external_used` = 0)
+  CHECK (`enforcement` = 'rate_only' OR `limit_total` IS NOT NULL OR `used` + `reserved` + `external_upper` = 0)
 );
 ```
 
@@ -371,21 +387,22 @@ CREATE TABLE `quota_reservations` (
   `purpose`                  text NOT NULL CHECK (`purpose` IN ('schedule','retry','manual')),
   `phase`                    text NOT NULL CHECK (`phase` IN ('catalog','fixtures')),
   `owner_token`              text NOT NULL,          -- run instance that owns the envelope
+  `lease_epoch`              text NOT NULL,          -- acquired_at of the lease at claim time
   `requested`                integer NOT NULL CHECK (`requested` > 0),
   `request_digest`           text NOT NULL,          -- idempotency key over all claim inputs
   `plan_digest`              text,                   -- required for phase = 'fixtures'
+  `plan_items`               text,                   -- canonical JSON array, same phase
   `consumed`                 integer CHECK (`consumed` IS NULL OR `consumed` BETWEEN 0 AND `requested`),
   `provider_remaining_after` integer,
-  `state`                    text NOT NULL CHECK (`state` IN ('reserved','settled','abandoned')),
+  `state`                    text NOT NULL CHECK (`state` IN ('reserved','settled')),
   `debited`                  integer NOT NULL DEFAULT 0,   -- ledger debit applied
   `ledger_applied_at`        text,                          -- settlement applied to the ledger
   `run_id`                   text,
   `created_at`               text NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `expires_at`               text NOT NULL,
   `settled_at`               text,
-  `released_at`              text,
   FOREIGN KEY (`provider`, `quota_day`) REFERENCES `quota_ledger`(`provider`, `quota_day`),
-  CHECK (`phase` = 'catalog' OR `plan_digest` IS NOT NULL)
+  CHECK (`phase` = 'catalog' OR (`plan_digest` IS NOT NULL AND `plan_items` IS NOT NULL))
 );
 
 -- One envelope per phase per run instance. A replay uses the same deterministic
@@ -401,11 +418,12 @@ CREATE INDEX `quota_reservations_day_idx`    ON `quota_reservations`(`provider`,
 | Column | Meaning | Never means |
 | --- | --- | --- |
 | `used` | API-Football requests this project has confirmed it spent (football-data is audit-only, §7.5) | "remaining" |
-| `reserved` | Units claimed by an open envelope; the run may still spend them | "wasted" or "free to reuse" |
-| `external_used` | `max(0, provider_used − used − reserved)`; spend observed at the provider that is not attributable to us | "our spend" |
-| `released` | Envelopes that were proven unused and returned to the pool | Part of `reserved` |
+| `reserved` | Units claimed by an open envelope; the run may still spend them. Never reduced without a settlement. | "wasted" or "free to reuse" |
+| `external_upper` | `max(0, provider_used − used)`: a conservative **upper bound** on spend at the provider that the ledger cannot attribute to itself. It may double-count unsettled units. | "our spend" or an exact measurement |
+| `unused_returned` | Units given back by a legitimate settlement (`requested − consumed`); audit only | Part of `reserved` |
+| `lease_epoch` | `pipeline_leases.acquired_at` at the moment the reservation was created; the fence that binds a reservation to one lease | A user-visible id |
 | `enforcement` | `daily` for API-Football, `rate_only` for football-data | A per-provider constant in code |
-| `overcommitted` | Observed limit dropped below what is already committed; blocks new claims | A reason to cancel live reservations |
+| `overcommitted` | Observed limit or external upper bound leaves no room; blocks new claims | A reason to cancel live reservations |
 
 Rows: ≈ 4 scheduled reservations + a few manual per day, well under the 100 k
 rows written/day and 5 M rows read/day FREE limits. The ingest path already
@@ -415,40 +433,67 @@ chunks at 75 statements per `db.batch()` (`lib/matches/ingest.server.ts:55-59`).
 
 ## 7. Atomic reservation, settlement and reconciliation
 
-### 7.1 Cross-instance lease (R-05)
+### 7.1 Cross-instance lease and fencing (R-05, R-07)
 
 A Cron Trigger has no mutex, and a manual run can start while a scheduled run
 is in flight. The lease is acquired **inside the same transaction as the
 reservation**, so no extra subrequest is needed and no instance can reach the
-provider without holding it.
-
-Reuse the existing `pipeline_leases` table (`db/schema.ts:314-319`) with the
-fixed name `matches-sidecar-sync`:
+provider without holding it. `pipeline_leases` (`db/schema.ts:314-319`) is
+reused with the fixed name `matches-sidecar-sync`; its `acquired_at` is the
+**fence**.
 
 ```sql
--- 1. Acquire only if free or expired. One statement, no read-then-write.
+-- Acquire for a new owner (free/expired) or renew the current owner (not yet
+-- expired). The CURRENT owner cannot re-acquire its own expired lease: the
+-- WHERE clause requires a live lease for the same token, so a dead run cannot
+-- resurrect its spending right (and its old epoch) by claiming again.
 INSERT INTO pipeline_leases (lease_name, owner_token, acquired_at, expires_at)
 VALUES ('matches-sidecar-sync', ?owner, ?now, ?expires)
 ON CONFLICT(lease_name) DO UPDATE
-  SET owner_token = ?owner, acquired_at = ?now, expires_at = ?expires
-  WHERE pipeline_leases.expires_at < ?now
-    OR pipeline_leases.owner_token = ?owner
-RETURNING owner_token;
+  SET owner_token = ?owner,
+      -- Renewal keeps the fence; a different owner gets a new fence.
+      acquired_at = CASE WHEN pipeline_leases.owner_token = ?owner
+                         THEN pipeline_leases.acquired_at ELSE ?now END,
+      expires_at = ?expires
+  WHERE (pipeline_leases.expires_at < ?now
+         AND pipeline_leases.owner_token <> ?owner)
+     OR (pipeline_leases.owner_token = ?owner
+         AND pipeline_leases.expires_at >= ?now)
+RETURNING owner_token, acquired_at;
 ```
 
-`RETURNING` empty → another instance holds the lease → respond
-`{ granted: false, reason: 'sync_in_progress' }` and **make no provider call**.
+`RETURNING` empty → another instance holds a live lease, or **this owner's own
+lease already expired**. Respond `{ granted: false, reason: 'sync_in_progress' }`
+for a live foreign lease and `{ granted: false, reason: 'lease_expired' }` for
+the expired-own case, and **make no provider call**. A retry after expiry needs
+a fresh owner token — i.e. a new run — which takes over through the first
+clause and gets a new epoch. When a new owner takes over an expired lease, its
+`acquired_at` differs from every reservation created by the old owner, so the
+old owner's reservations become unsettleable (I-8).
+
+**Joint validation.** A reservation is never valid on its own. Every settlement
+requires all of:
+
+1. `quota_reservations.owner_token = ?owner`;
+2. `pipeline_leases.owner_token = ?owner`;
+3. `pipeline_leases.acquired_at = quota_reservations.lease_epoch` (the fence
+   stored when the reservation was created);
+4. `pipeline_leases.expires_at > ?now`.
+
+A lease takeover therefore invalidates every earlier envelope even if the old
+owner still has the token. The old owner cannot settle, cannot spend (the claim
+guard applies the same check), and cannot renew (the WHERE clause).
+
 Lease TTL is 20 min (> the 15 min cron wall and > the 259 s run); it is renewed
-between plan items only if the remaining plan could exceed the TTL (it cannot
-today, but the renewal is cheap and keeps the invariant true if the plan grows).
-A run releases the lease in its settlement; if settlement never arrives, the
-lease expires and the reservation is handled by §7.4.
+by claim B and, if needed, between plan items. The run releases the lease only
+after settlement, and only when no open reservation of that owner remains. If
+settlement never arrives, the lease expires and the reservation is **not**
+released (§7.4).
 
 The lease is also the **global rate-limit coordinator for this project**: with
 one run in flight, the provider sees a single 6–7 s request stream, which is the
 only way to stay under 10/min without a per-request round trip to D1. It does
-**not** control other clients using the same key; that is detected by
-reconciliation, not prevented.
+**not** control other clients using the same key (§7.5, I-10).
 
 ### 7.2 Claim (one `db.batch()`, one transaction)
 
@@ -467,50 +512,59 @@ INSERT INTO quota_ledger (provider, quota_day, enforcement, limit_total, observa
 VALUES (?p, ?d, ?enforcement, ?observationLimit, 'claim')
 ON CONFLICT (provider, quota_day) DO NOTHING;
 
--- 0b. Record the observation, if the caller supplied a fresh one (same UTC day,
---     observed < 10 min ago). `/status` supplies provider_used directly as
---     `requests.current` (USED), and provider_limit as `requests.limit_day`;
---     a header supplies provider_used as `limit - x-ratelimit-requests-remaining`.
---     `external_used` and `overcommitted` are recomputed from the same inputs.
+-- 0b. Record the observation only if it is NEWER than the stored one. A stale
+--     `/status` or header must never overwrite a newer observation (R-09).
+--     `/status`: provider_used = requests.current (USED), limit = limit_day.
+--     header:    provider_used = limit_day - x-ratelimit-requests-remaining.
+--     external_upper is an upper bound: it does NOT subtract `reserved`, so an
+--     unsettled reservation can make it look bigger. That is intentional.
 UPDATE quota_ledger
-SET provider_used = COALESCE(?observationUsed, provider_used),
+SET provider_used = ?observationUsed,
     provider_limit_seen = COALESCE(?observationLimit, provider_limit_seen),
     limit_total = CASE
       WHEN ?observationLimit IS NOT NULL AND enforcement = 'daily'
-        THEN ?observationLimit          -- provider is authoritative, up or down
+        THEN ?observationLimit
       ELSE limit_total END,
-    observed_at = COALESCE(?observedAt, observed_at),
-    observation_source = COALESCE(?observationSource, observation_source),
-    external_used = CASE
-      WHEN ?observationUsed IS NULL AND provider_used IS NULL THEN external_used
-      ELSE MAX(0, COALESCE(?observationUsed, provider_used) - used - reserved) END,
+    observed_at = ?observationAt,
+    observation_source = ?observationSource,
+    external_upper = MAX(0, ?observationUsed - used),
     overcommitted = CASE
-      WHEN ?observationLimit IS NULL AND ?observationUsed IS NULL THEN overcommitted
-      WHEN ?observationLimit IS NOT NULL
-       AND used + reserved
-           + MAX(0, COALESCE(?observationUsed, provider_used) - used - reserved)
-           > ?observationLimit THEN 1
+      WHEN enforcement = 'daily'
+       AND COALESCE(?observationLimit, limit_total) IS NOT NULL
+       AND used + reserved + MAX(0, ?observationUsed - used)
+           > COALESCE(?observationLimit, limit_total) THEN 1
       ELSE 0 END,
     updated_at = ?now
-WHERE provider = ?p AND quota_day = ?d;
+WHERE provider = ?p AND quota_day = ?d
+  AND ?hasObservation = 1
+  AND (observed_at IS NULL OR ?observationAt > observed_at);
 
--- 1. Lease (as above). If it returns nothing, the batch still commits 0a/0b;
+-- 1. Lease (as in §7.1). If it returns nothing, the batch still commits 0a/0b;
 --    the endpoint answers sync_in_progress and stops.
--- 2. Insert the reservation only if this owner holds the lease and the guard
---    passes. NOT EXISTS makes the insert idempotent by reservation id.
+-- 2. Insert the reservation only if this owner holds a live lease and every
+--    guard passes. The fence is READ from the lease row inside this same
+--    transaction, never supplied by the caller: a retry after a takeover
+--    therefore stores the new epoch, while an old reservation keeps the old one.
 INSERT INTO quota_reservations
-  (reservation_id, provider, quota_day, purpose, phase, owner_token, requested,
-   request_digest, plan_digest, state, expires_at)
-SELECT ?id, ?p, ?d, ?purpose, ?phase, ?owner, ?n, ?digest, ?plan, 'reserved', ?exp
+  (reservation_id, provider, quota_day, purpose, phase, owner_token, lease_epoch,
+   requested, request_digest, plan_digest, plan_items, state, expires_at)
+SELECT ?id, ?p, ?d, ?purpose, ?phase, ?owner,
+       (SELECT acquired_at FROM pipeline_leases
+        WHERE lease_name = 'matches-sidecar-sync'
+          AND owner_token = ?owner AND expires_at > ?now),
+       ?n, ?digest, ?plan, ?planItems, 'reserved', ?exp
 FROM quota_ledger
 WHERE provider = ?p AND quota_day = ?d
+  AND counter_mismatch = 0
   AND EXISTS (SELECT 1 FROM pipeline_leases
-              WHERE lease_name = 'matches-sidecar-sync' AND owner_token = ?owner)
+              WHERE lease_name = 'matches-sidecar-sync'
+                AND owner_token = ?owner
+                AND expires_at > ?now)
   AND (
         enforcement = 'rate_only'
         OR (overcommitted = 0
             AND limit_total IS NOT NULL
-            AND used + reserved + external_used + ?n <= limit_total - ?buffer)
+            AND used + reserved + external_upper + ?n <= limit_total - ?buffer)
       )
   AND CASE ?purpose
         WHEN 'schedule' THEN used_schedule + reserved_schedule + ?n <= ?cap_schedule
@@ -530,57 +584,79 @@ SET reserved = reserved + ?n,
 WHERE provider = ?p AND quota_day = ?d
   AND EXISTS (SELECT 1 FROM quota_reservations
               WHERE reservation_id = ?id AND state = 'reserved' AND debited = 0
-                AND owner_token = ?owner AND request_digest = ?digest);
+                AND owner_token = ?owner
+                AND lease_epoch = (SELECT acquired_at FROM pipeline_leases
+                                   WHERE lease_name = 'matches-sidecar-sync'
+                                     AND owner_token = ?owner
+                                     AND expires_at > ?now)
+                AND request_digest = ?digest);
 
 -- 4. Mark the debit applied (same transaction; a crash cannot split 3 and 4).
 UPDATE quota_reservations
 SET debited = 1
 WHERE reservation_id = ?id AND debited = 0
-  AND state = 'reserved' AND owner_token = ?owner AND request_digest = ?digest;
+  AND state = 'reserved' AND owner_token = ?owner
+  AND lease_epoch = (SELECT acquired_at FROM pipeline_leases
+                     WHERE lease_name = 'matches-sidecar-sync'
+                       AND owner_token = ?owner
+                       AND expires_at > ?now)
+  AND request_digest = ?digest;
 
--- 5. If the reservation was denied, release the lease we just took.
+-- 5. Release the lease ONLY when a catalog claim was denied and no open
+--    reservation of this owner remains. A denied FIXTURES claim must keep the
+--    lease so the catalog envelope can still be settled (R-07).
 DELETE FROM pipeline_leases
-WHERE lease_name = 'matches-sidecar-sync' AND owner_token = ?owner
-  AND NOT EXISTS (SELECT 1 FROM quota_reservations WHERE reservation_id = ?id);
+WHERE lease_name = 'matches-sidecar-sync'
+  AND owner_token = ?owner
+  AND ?phase = 'catalog'
+  AND NOT EXISTS (SELECT 1 FROM quota_reservations
+                  WHERE owner_token = ?owner AND state = 'reserved');
+
+-- 6. Return the row for the response. Reading it inside the batch costs no
+--    extra query and cannot race with another instance.
+SELECT reservation_id, owner_token, lease_epoch, request_digest, state,
+       requested, consumed, debited,
+       (SELECT acquired_at FROM pipeline_leases
+        WHERE lease_name = 'matches-sidecar-sync'
+          AND owner_token = ?owner AND expires_at > ?now) AS live_epoch
+FROM quota_reservations WHERE reservation_id = ?id;
 ```
 
-Then read the reservation row and answer:
+The endpoint answers from statement 6's row:
 
 | Observed row | Response |
 | --- | --- |
-| `state = 'reserved'`, digest and owner match | `granted: true` (idempotent replay returns the same envelope) |
-| `state = 'settled'` or `'abandoned'`, same id | `409 reservation_closed`; the grant cannot be replayed or re-debited |
+| `state = 'reserved'`, owner/digest/epoch match | `granted: true` (idempotent replay returns the same envelope) |
+| `state = 'settled'`, same id | `409 reservation_closed`; the grant cannot be replayed or re-debited |
+| row exists, but the lease expired or changed epoch | `409 lease_lost`; the reservation is never debited again |
 | row exists, digest or owner differs | `409 reservation_conflict`; no debit happened (statement 3 required equality) |
-| no row | `granted: false` + reason (`quota_denied`, `quota_unknown`, `overcommitted`, `cap_exceeded`, `sync_in_progress`) |
+| no row | `granted: false` + reason (`quota_denied`, `quota_unknown`, `overcommitted`, `cap_exceeded`, `counter_mismatch`, `sync_in_progress`) |
 
-Statement 2 also requires that this owner still holds `pipeline_leases`, so a
-caller that lost the lease between statements 1 and 2 cannot obtain a grant.
-Statement 1 runs before 2 in the same batch, which is why the lease check is
-satisfied for a legitimate claim; a denied claim deletes only its own lease in
-statement 5.
+**R-02/R-07 behaviours covered by this shape:**
 
-**R-02 behaviours covered by this shape:**
-
-* *Idempotent replay* — a retried claim with the same id and the same inputs
-  returns the original grant without a second debit (statements 2–4 are keyed
-  on `debited = 0` and `NOT EXISTS`).
+* *Idempotent replay under a valid lease* — a retried claim with the same id and
+  inputs returns the original grant without a second debit (statements 2–4 are
+  keyed on `debited = 0`, the live lease row and `NOT EXISTS`). No caller ever
+  supplies the fence, so a replay cannot inject a stale epoch.
 * *Lost response* — the caller cannot distinguish "lost response" from "never
-  sent", so it retries with the same `reservationId` and gets the same answer.
-  It must never mint a new id for a retry.
+  sent", so it retries with the same deterministic id and gets the same answer.
 * *Conflicting parameters* — same id with a different provider, day, purpose,
   count, owner or digest is a conflict, not a new grant.
-* *Two instances, one envelope* — the digest includes `ownerToken`; the second
-  owner cannot debit, cannot settle and cannot release. The lease stops the
-  second instance even earlier.
-* *Denied claims are not persisted* — a later retry re-evaluates. Idempotency
-  is a property of grants, not of refusals; this is documented so callers do
-  not cache a refusal as final.
+* *Two instances, one envelope* — a second owner cannot take a live lease; after
+  a takeover it has a different epoch and the old reservation cannot be spent or
+  settled. The old owner also cannot re-acquire an expired lease (§7.1), so it
+  can never regain a spending right it lost.
+* *Denied claims are not persisted* — a later retry re-evaluates. Idempotency is
+  a property of grants, not of refusals.
+* *Zero HTTP calls vs zero billable requests* — a claim denial means **zero
+  provider HTTP calls**. A run that only called the free `/status` made one HTTP
+  call and **zero billable requests**. The two phrases are not interchangeable.
 
 If the deployed SQLite build rejects `INSERT … SELECT` with an `ON CONFLICT`
 clause, the same guarantees hold with `NOT EXISTS` (used above); no version
 depends on UPSERT-with-SELECT.
 
-### 7.3 Settlement (exactly once, per envelope)
+### 7.3 Settlement (exactly once, per envelope, under the same lease)
 
 The sidecar appends both envelopes to the existing ingest request, so
 settlement costs no extra subrequest and is applied even when the catalog, some
@@ -589,43 +665,63 @@ competitions or football-data failed:
 ```
 payload.quota = [
   { phase: 'catalog',  reservationId, ownerToken, consumed: 1,
-    providerRemainingAfter, observation? },
+    providerRemainingAfter },
   { phase: 'fixtures', reservationId, ownerToken, consumed, planDigest,
-    providerRemainingAfter, observation? }
+    providerRemainingAfter }
 ]
 ```
 
-`consumed = 0` is valid for a fixtures envelope that was claimed but never
-used (for example a `00:00 UTC` stop immediately after the claim); the whole
-envelope is then released. `consumed = 1` for the catalog envelope even when
-`/leagues` returned an error, because the call was attempted (§7.5 rule 6).
+`consumed = 0` is valid for a fixtures envelope that was claimed but never used
+(for example a `00:00 UTC` stop immediately after the claim); the whole envelope
+is then returned via `unused_returned`. `consumed = 1` for the catalog envelope
+even when `/leagues` returned an error, because the call was attempted.
 
-`lib/matches/ingest.server.ts` settles each envelope in one batch (the
-statements below run once per entry):
+`lib/matches/ingest.server.ts` settles each envelope with these statements, all
+appended to the **same `db.batch()`** that writes fixtures, the run row and the
+competition state:
 
 ```sql
--- 1. Transition once. A replay finds state = 'settled' and matches nothing.
---    requested/purpose/provider/quota_day are taken from the ROW, not trusted
---    from the payload; the payload only supplies consumed + observation.
+-- 1. Transition once, but only while the owner still holds the SAME live lease
+--    epoch. A replay finds state='settled' and matches nothing; an expired or
+--    taken-over lease finds no row and the endpoint answers lease_lost.
 UPDATE quota_reservations
 SET state = 'settled', consumed = ?consumed, settled_at = ?now,
     provider_remaining_after = ?remaining, run_id = ?runId
 WHERE reservation_id = ?id AND state = 'reserved' AND owner_token = ?owner
-RETURNING requested, purpose, provider, quota_day;
+  AND quota_day = ?payloadDay
+  AND lease_epoch = (SELECT acquired_at FROM pipeline_leases
+                     WHERE lease_name = 'matches-sidecar-sync'
+                       AND owner_token = ?owner
+                       AND expires_at > ?now)
+RETURNING requested, purpose, provider, quota_day, lease_epoch;
 
 -- 2. Move reserved → used exactly once, keyed on ledger_applied_at.
+--    requested/purpose/provider/quota_day are read from the ROW with scalar
+--    subqueries (statement 1's RETURNING cannot be fed into statement 2 inside
+--    one batch), so the payload only supplies consumed + remaining. The
+--    provider/day in the WHERE come from the same row, which is why a payload
+--    for another day can never move a counter.
 UPDATE quota_ledger
-SET used = used + ?consumed,
-    reserved = reserved - ?requested,
-    used_schedule = used_schedule + CASE WHEN ?purpose = 'schedule' THEN ?consumed ELSE 0 END,
-    used_retry    = used_retry    + CASE WHEN ?purpose = 'retry'    THEN ?consumed ELSE 0 END,
-    used_manual   = used_manual   + CASE WHEN ?purpose = 'manual'   THEN ?consumed ELSE 0 END,
-    reserved_schedule = reserved_schedule - CASE WHEN ?purpose = 'schedule' THEN ?requested ELSE 0 END,
-    reserved_retry    = reserved_retry    - CASE WHEN ?purpose = 'retry'    THEN ?requested ELSE 0 END,
-    reserved_manual   = reserved_manual   - CASE WHEN ?purpose = 'manual'   THEN ?requested ELSE 0 END,
-    released = released + (?requested - ?consumed),
+SET used = used + (SELECT consumed FROM quota_reservations WHERE reservation_id = ?id),
+    reserved = reserved - (SELECT requested FROM quota_reservations WHERE reservation_id = ?id),
+    used_schedule = used_schedule + CASE WHEN (SELECT purpose FROM quota_reservations WHERE reservation_id = ?id) = 'schedule'
+                                         THEN (SELECT consumed FROM quota_reservations WHERE reservation_id = ?id) ELSE 0 END,
+    used_retry    = used_retry    + CASE WHEN (SELECT purpose FROM quota_reservations WHERE reservation_id = ?id) = 'retry'
+                                         THEN (SELECT consumed FROM quota_reservations WHERE reservation_id = ?id) ELSE 0 END,
+    used_manual   = used_manual   + CASE WHEN (SELECT purpose FROM quota_reservations WHERE reservation_id = ?id) = 'manual'
+                                         THEN (SELECT consumed FROM quota_reservations WHERE reservation_id = ?id) ELSE 0 END,
+    reserved_schedule = reserved_schedule - CASE WHEN (SELECT purpose FROM quota_reservations WHERE reservation_id = ?id) = 'schedule'
+                                         THEN (SELECT requested FROM quota_reservations WHERE reservation_id = ?id) ELSE 0 END,
+    reserved_retry    = reserved_retry    - CASE WHEN (SELECT purpose FROM quota_reservations WHERE reservation_id = ?id) = 'retry'
+                                         THEN (SELECT requested FROM quota_reservations WHERE reservation_id = ?id) ELSE 0 END,
+    reserved_manual   = reserved_manual   - CASE WHEN (SELECT purpose FROM quota_reservations WHERE reservation_id = ?id) = 'manual'
+                                         THEN (SELECT requested FROM quota_reservations WHERE reservation_id = ?id) ELSE 0 END,
+    unused_returned = unused_returned
+                      + ((SELECT requested FROM quota_reservations WHERE reservation_id = ?id)
+                       - (SELECT consumed  FROM quota_reservations WHERE reservation_id = ?id)),
     updated_at = ?now
-WHERE provider = ?p AND quota_day = ?d
+WHERE provider = (SELECT provider  FROM quota_reservations WHERE reservation_id = ?id)
+  AND quota_day = (SELECT quota_day FROM quota_reservations WHERE reservation_id = ?id)
   AND EXISTS (SELECT 1 FROM quota_reservations
               WHERE reservation_id = ?id AND state = 'settled'
                 AND ledger_applied_at IS NULL);
@@ -641,121 +737,183 @@ SET counter_mismatch = CASE
       WHEN used_schedule + used_retry + used_manual <> used
         OR reserved_schedule + reserved_retry + reserved_manual <> reserved THEN 1
       ELSE counter_mismatch END
-WHERE provider = ?p AND quota_day = ?d;
+WHERE provider = (SELECT provider  FROM quota_reservations WHERE reservation_id = ?id)
+  AND quota_day = (SELECT quota_day FROM quota_reservations WHERE reservation_id = ?id);
+
+-- 5. Release the lease only when no open reservation of this owner remains.
+DELETE FROM pipeline_leases
+WHERE lease_name = 'matches-sidecar-sync'
+  AND owner_token = ?owner
+  AND NOT EXISTS (SELECT 1 FROM quota_reservations
+                  WHERE owner_token = ?owner AND state = 'reserved');
+
+-- 6. Report the row so the endpoint can distinguish a replay (success) from
+--    day_mismatch, lease_lost or a missing id without another query.
+SELECT reservation_id, owner_token, lease_epoch, quota_day, state,
+       consumed, ledger_applied_at,
+       (SELECT acquired_at FROM pipeline_leases
+        WHERE lease_name = 'matches-sidecar-sync'
+          AND owner_token = ?owner AND expires_at > ?now) AS live_epoch
+FROM quota_reservations WHERE reservation_id = ?id;
 ```
+
+Response mapping for settlement (from statement 6):
+
+| Observation | Answer |
+| --- | --- |
+| `state = 'settled'` and `ledger_applied_at` set | success; idempotent replay, counters applied once |
+| row `quota_day` ≠ payload day | `409 day_mismatch`; nothing applied |
+| `lease_epoch` ≠ `live_epoch` or `live_epoch` NULL | `409 lease_lost`; stays `reserved` |
+| row missing | `404 reservation_not_found`; nothing applied |
+| `state = 'reserved'` after the batch | impossible in one transaction; treat as 500 and inspect |
+
+**Atomicity.** Settlement statements are appended to the **same final batch**
+as `fixture_sync_runs` and `competition_sync_state`. Since a `db.batch()` is one
+transaction and one query against the D1 50-query limit, ledger and run
+bookkeeping commit or roll back together. To keep them in one batch, the
+chunker subtracts the number of trailing bookkeeping + settlement statements
+from its 75-statement window, so the final batch always contains them together
+(the exact count depends on the number of competitions and envelopes and is
+computed, not hard-coded). Fixture rows in earlier chunks are **not** part of
+that transaction — that is the existing 1A-5 behaviour and is not changed or
+overstated here.
+
+If the final batch fails, none of it is written and both reservations stay
+`reserved`; the fixtures already written by earlier chunks remain, which is why
+the run row records what actually happened rather than being assumed.
+
+**Claim B denied.** The run still POSTs ingest with envelope A only; A is
+settled `consumed = 1`, the lease is released, and every planned item is
+reported `quota_denied`. The lease is not released by claim B's denial (§7.2
+statement 5), so this settlement is possible.
+
+**Cross-day settlement.** The settlement uses the reservation's own
+`quota_day`; the payload must carry the same day or it is rejected
+`day_mismatch`. A run that started before 00:00 UTC may therefore settle after
+it while its 20 min lease is still valid, and the spend lands on the day it was
+made. Once the lease expires, no settlement is possible: the units stay
+`reserved` on the old day and are never credited to the new day.
 
 `consumed` is the number of **attempted** provider calls (not successful ones):
 a `429`, a `500`, a timeout and a `200`-with-`errors` all count 1. The provider
 does not document partial charging and the conservative assumption is the safe
-one (§14, U-02). `consumed > requested` is rejected by the CHECK constraint and
-by the endpoint validator.
+one (§14). `consumed > requested` is rejected by the CHECK constraint and by the
+endpoint validator.
 
-If the ingest POST fails (network, 5xx, 2 MB rejection), the reservation stays
-`reserved`; nothing is refunded. The next preflight reconciles it. This is the
-intended asymmetry: lost evidence costs freshness, never correctness.
+If the ingest POST fails (network, 5xx, 2 MB rejection), nothing is written and
+the reservation stays `reserved`; there is no refund. This asymmetry is
+intended: lost evidence costs freshness for the rest of the day, never
+correctness.
 
-### 7.4 Release: evidence, never aggregation (R-03)
+### 7.4 No automatic recycling in 1A-6b (R-08)
 
-`/status` and headers only expose **totals**. A total lower than
-`used + reserved` cannot prove that a reservation was unused — the owner may
-still be spending it. Therefore release requires **all** of:
+1A-6b has **no** `abandoned` state, no expiry sweep, no gap-based release and no
+lease-expiry refund. The only way `reserved` decreases is a legitimate
+settlement carrying a consumed count (§7.3).
 
-1. `state = 'reserved'` and `expires_at < now`;
-2. the owner's lease is no longer held by that owner (it expired or was
-   released), i.e. the run cannot still be executing;
-3. a provider observation taken **after** `expires_at`;
-4. a measured surplus: `gap = used + reserved + external_used − provider_used > 0`.
+Consequences, accepted deliberately:
 
-Release then returns `min(gap, Σ expired, owner-dead reservations)`, oldest
-first, and only that many units. It never touches a live reservation, never
-uses a single aggregate to release a set, and never releases more than the
-observed surplus.
+* A dead Worker, an evicted isolate, a lost ingest POST, an expired lease or a
+  missing settlement leaves the envelope `reserved` until its `quota_day` ends.
+  Lease expiry does not return the units.
+* At 00:00 UTC the old row stays as an audit record. The new day starts a new
+  row with `used = reserved = external_upper = 0`. The old `reserved` is never
+  credited to the new day.
+* A crashed double-season run can cost up to 39 units for the rest of that day.
+  That is the price of never double-spending a unit.
 
-```sql
--- One reservation at a time, in the same batch as the observation.
-UPDATE quota_ledger
-SET reserved = reserved - r.requested,
-    reserved_schedule = reserved_schedule - CASE WHEN r.purpose = 'schedule' THEN r.requested ELSE 0 END,
-    reserved_retry    = reserved_retry    - CASE WHEN r.purpose = 'retry'    THEN r.requested ELSE 0 END,
-    reserved_manual   = reserved_manual   - CASE WHEN r.purpose = 'manual'   THEN r.requested ELSE 0 END,
-    released = released + r.requested,
-    updated_at = ?now
-FROM quota_reservations r
-WHERE r.reservation_id = ?id
-  AND r.state = 'abandoned' AND r.released_at IS NULL AND r.debited = 1
-  AND ?observedFresh = 1
-  AND used + reserved + external_used - r.requested >= provider_used;
-
-UPDATE quota_reservations SET released_at = ?now
-WHERE reservation_id = ?id AND state = 'abandoned' AND released_at IS NULL;
-```
-
-Marking a reservation `abandoned` is a separate, safe step: it records "the
-owner is gone" without changing any counter. Only the release above returns
-budget, and it is idempotent through `released_at`.
+Why not release: `/status` and headers expose **totals only**. A total lower
+than `used + reserved` cannot prove that a particular envelope was unused — the
+owner may still be spending it — and an aggregate release would let a stale or
+partially observed counter return live units. Evidence-based recycling needs
+per-envelope proof and is deferred to a separate review (1A-6d).
 
 The three buckets are therefore never conflated:
 
 | Bucket | Grows on | Shrinks on | Can block a run |
 | --- | --- | --- | --- |
 | `used` | settlement with `consumed` | never (same day) | yes |
-| `reserved` | claim | settlement, evidence-based release | yes |
-| `external_used` | provider observation above our total | provider observation below it | yes |
+| `reserved` | claim | settlement only | yes |
+| `external_upper` | newer provider observation above our usage | newer provider observation below it | yes |
 
-### 7.5 Reconciliation (R-01, R-03)
-
-Preconditions for using an observation: same UTC day, and no older than 10 min
-for a claim decision (older observations may still update `provider_used` for
-audit but do not gate the claim).
+### 7.5 Reconciliation (R-01, R-03, R-09)
 
 ```
-provider_used  = limit_day - requests.current         # /status: current is USED
-                 limit_day - x-ratelimit-requests-remaining   # header: value is REMAINING
-provider_limit = requests.limit_day
-                 x-ratelimit-requests-limit
-external_used  = max(0, provider_used - used - reserved)
+# /status: `requests.current` is the number of requests ALREADY USED.
+provider_used      = requests.current
+provider_limit     = requests.limit_day
+provider_remaining = requests.limit_day - requests.current
+
+# header: the value is REMAINING, so convert before storing.
+provider_used      = limit_day - x-ratelimit-requests-remaining
+provider_limit     = x-ratelimit-requests-limit
+
+# conservative upper bound, NOT an exact attribution:
+external_upper     = max(0, provider_used - used)
 ```
+
+`external_upper` deliberately does **not** subtract `reserved`. If an envelope
+is unsettled, its units may or may not have been spent; attributing the whole
+observed surplus above `used` to "external" is the conservative direction,
+because it can only block claims, never allow extra ones. It may double-count
+unsettled units, and that is accepted: the ledger can under-estimate
+availability by up to `reserved`, which costs freshness, never correctness. The
+claim guard, the DB CHECK and the availability formula all use the same
+expression so they can never disagree.
 
 Rules:
 
-1. **No downward correction of `used`.** If `provider_used < used`, the
-   provider simply charged fewer calls than we assumed (for example, it may not
-   charge errors). We do not rewrite `used`; we expose the surplus only through
-   `reserved` release (§7.4) and through the availability formula below. This
-   keeps every local number conservative.
-2. **Availability is the minimum of both views**, so an optimistic ledger can
+1. **Observations are monotonic.** An observation is applied only when its
+   `observed_at` is strictly newer than the stored value (fixed-width UTC
+   ISO-8601, lexicographically comparable). A stale `/status` or a late header
+   is discarded in full: it cannot update `provider_used`, `limit_total`,
+   `external_upper` or `overcommitted` (I-9). The claim SQL enforces this with
+   `observed_at IS NULL OR ?observationAt > observed_at`.
+2. **No downward correction of `used`.** If `provider_used < used`, the provider
+   charged fewer calls than assumed (for example, it may not charge errors). We
+   do not rewrite `used`; the difference only affects availability through the
+   minimum below. Every local number stays conservative.
+3. **Availability is the minimum of both views**, so an optimistic ledger can
    never outrun the provider:
 
    ```
-   available_ledger   = limit_total - used - reserved - external_used - buffer
-   available_provider = provider_remaining - buffer        (only if observation fresh)
+   available_ledger   = limit_total - used - reserved - external_upper - buffer
+   available_provider = provider_remaining - buffer   (only if the observation is newer)
    available          = min(available_ledger, available_provider)
    ```
 
-3. **Limit decrease** — an observed `limit_day` below the stored `limit_total`
+4. **Limit decrease** — an observed `limit_day` below the stored `limit_total`
    replaces it (provider is authoritative). Live reservations are **not**
    cancelled: they were granted under the old limit. If
-   `used + reserved + external_used > limit_total`, set `overcommitted = 1`,
+   `used + reserved + external_upper > limit_total`, set `overcommitted = 1`,
    deny all new claims for that day, and surface `limit_reduced` in the run
-   record. A limit increase is applied the same way and simply re-opens
-   capacity.
-4. **Day rollover** — a `provider_used` that *decreases* across an observation
+   record. A limit increase is applied the same way and re-opens capacity.
+5. **Day rollover** — a `provider_used` that *decreases* across a day boundary
    is evidence of a reset, not of spend returning. The new day gets a new row
-   with `used = reserved = external_used = 0`; the previous row is never
-   credited.
-5. **Header observations** update `provider_remaining`/`observed_at` only, and
-   never release reservations; they are too low-resolution to prove anything
-   about an individual envelope.
-6. **Missing headers** on a response are not an error: the request still counts
+   with `used = reserved = external_upper = 0`; the previous row is never
+   credited and its `reserved` stays as an audit value.
+6. **Header observations** update `provider_used`/`observed_at` only when they
+   are newer. They never reduce `reserved` (there is no release in 1A-6b) and
+   never override a newer `/status`.
+7. **Missing headers** on a response are not an error: the request still counts
    1. Only a missing or unparsable `/status` on a day with no ledger row is
    fatal (§8).
-7. **football-data** (`rate_only`) never gates a claim on a daily total and is
+8. **football-data** (`rate_only`) never gates a claim on a daily total and is
    **not claimed at all** in 1A-6b: there is no daily cap to protect, so a
    reservation would add a subrequest and a failure mode without preventing an
    outage. Its `X-RequestsAvailable` and `X-RequestCounter-Reset` feed the
-   per-minute wait decision, and only the last observation is recorded
+   per-minute wait decision, and only the newer observation is recorded
    (`provider_used`, `observed_at`, `observation_source = 'header'`) for audit.
    `used` is not incremented for this provider.
+
+**Guarantee scope (R-09).** The ledger controls only callers that obtain a
+claim from this project. An external client using the same API key can still
+spend the quota: `external_upper` detects it from the provider's total and
+blocks our claims once no room remains, but it cannot stop that client, and a
+provider firewall block remains possible. The guarantee is therefore: *this
+project never spends more than its ledger grants, and stops when the newest
+provider observation leaves no room* — not "the key can never exceed the daily
+limit".
 
 ### 7.6 Per-minute pacing
 
@@ -774,12 +932,16 @@ Rules:
 
 A run fixes its `quota_day` at preflight and sends it with both claims. If the
 clock reaches 00:00 UTC before claim B, the run stops, settles the catalog
-envelope against the old day, marks the remaining plan items
-`quota_day_boundary`, and does not claim or spend under the new day. A run never
-mixes two days' budgets, even though the two envelopes are settled in one
-ingest request: each settlement carries the `quota_day` recorded on its
-reservation, and `day_mismatch` is rejected. With the current cron only a manual
-run can hit this.
+envelope against the old day (the lease is still valid), marks the remaining
+plan items `quota_day_boundary`, and does not claim or spend under the new day.
+
+A settlement that arrives after 00:00 UTC is still applied to the reservation's
+own day, provided the lease has not expired (≤ 20 min after acquisition). The
+payload day must equal the reservation day, or the settlement is rejected
+`day_mismatch`. A run never mixes two days' budgets: the new day's row starts at
+zero and is never credited with the old day's unused amount. If the lease
+expired first, no settlement is possible and the old day keeps the units
+`reserved` (§7.4).
 
 ---
 
@@ -788,25 +950,33 @@ run can hit this.
 | Condition | Detection | Behaviour | Run status | Competition state |
 | --- | --- | --- | --- | --- |
 | Missing API-Football key | `env.API_FOOTBALL_KEY` empty | Stop before any request (already implemented) | `failed` / `missing_secret` | unchanged |
-| Ledger endpoint unreachable / 5xx / timeout | claim A not 2xx | **Zero** provider calls | `failed` / `quota_store_unavailable` | not attempted |
-| Another instance holds the lease | claim A returns `sync_in_progress` | **Zero** provider calls; no retry inside the run | `failed` / `sync_in_progress` | unchanged |
+| Ledger endpoint unreachable / 5xx / timeout | claim A not 2xx | **Zero provider HTTP calls** | `failed` / `quota_store_unavailable` | not attempted |
+| Another instance holds a live lease | claim A returns `sync_in_progress` | **Zero provider HTTP calls**; no retry inside the run | `failed` / `sync_in_progress` | unchanged |
+| This run's own lease already expired | claim returns `lease_expired` | **Zero provider HTTP calls**; the run must not retry with the same owner token | `failed` / `lease_expired` | unchanged |
 | Daily limit unknown (API-Football, no same-day row) | `limit_total` NULL after claim A created the row | Refuse; release the lease | `failed` / `quota_unknown` | not attempted |
-| Insufficient budget for the required plan | claim B `granted: false` | Catalog unit already spent; **zero fixture calls** (or an explicit, reported reduction, §10) | `failed` or `partial` / `quota_denied` | `failed` + `quota_denied` |
-| Catalog request fails | `/leagues` non-2xx or unparsable | Settle A with `consumed = 1`; no fixture claim; no fixtures | `failed` / `catalog_unavailable` | `failed` + `catalog_unavailable` |
-| Observed limit dropped below committed usage | `overcommitted = 1` | Refuse new claims for the day | `failed` / `limit_reduced` | not attempted |
+| Insufficient budget for the required plan | claim B `granted: false` | Catalog unit already spent; **zero fixture calls**; A settled | `failed` / `quota_denied` | `failed` + `quota_denied` |
+| Catalog request fails | `/leagues` non-2xx or unparsable | Settle A with `consumed = 1`; no claim B; no fixtures | `failed` / `catalog_unavailable` | `failed` + `catalog_unavailable` |
+| Observed limit dropped below committed usage | `overcommitted = 1` | Refuse new claims for the day; live reservations untouched | `failed` / `limit_reduced` | not attempted |
+| Stale observation | `observed_at` not newer | Discard it entirely; continue on the stored state | unchanged | unchanged |
 | Purpose cap reached (e.g. manual while schedule unused) | cap guard | Refuse that purpose only | `failed` / `cap_exceeded` | not attempted |
 | `/status` fails but a same-day row exists | observation error | Proceed on the ledger, tag the run | `partial` (degraded) | normal |
-| Provider `429` / per-minute limit | HTTP 429 or `errors.rateLimit` | Stop immediately; no in-run retry | `partial` / `quota_rate_limited` | remaining `failed` + `quota_rate_limited` |
-| Provider 200 + quota `errors` | `providerFailureClass` | Stop, reconcile | `partial` / `quota_provider_exhausted` | remaining `failed` |
+| Provider `429` / per-minute limit | HTTP 429 or `errors.rateLimit` | Stop immediately; no in-run retry; settle what was spent | `partial` / `quota_rate_limited` | remaining `failed` + `quota_rate_limited` |
+| Provider 200 + quota `errors` | `providerFailureClass` | Stop, reconcile, settle | `partial` / `quota_provider_exhausted` | remaining `failed` |
 | Auth / plan error | `errors.token` / `errors.plan` | Stop; do not mark competitions as "missing" | `failed` / `provider_auth` | `failed` + `provider_auth` |
 | Missing quota headers on a response | header lookup empty | Count the request as 1; do not infer remaining; continue | unchanged | unchanged |
-| Worker evicted mid-run | no settlement arrives | Reservation stays `reserved`; abandoned + evidence-based release later (§7.4) | last known | unchanged |
-| `00:00 UTC` reached mid-run | clock check before each request | Stop; defer remaining items | `partial` / `quota_day_boundary` | remaining not attempted |
-| Ingest POST fails after spend | non-2xx | Reservation stays `reserved`; no data written; reconciled later | `failed` | not attempted |
+| Lease expired or taken over before settlement | settlement finds no matching epoch | `409 lease_lost`; reservation stays `reserved` until day end | last known | unchanged |
+| Worker evicted mid-run | no settlement arrives | Reservation stays `reserved`; **no automatic release** (§7.4) | last known | unchanged |
+| `00:00 UTC` reached mid-run | clock check before each request | Stop; settle A on the old day; defer the rest | `partial` / `quota_day_boundary` | remaining not attempted |
+| Ingest POST fails after spend | non-2xx | Nothing written; reservation stays `reserved` until day end | `failed` | not attempted |
 | Counter self-check fails | `counter_mismatch = 1` | Refuse new claims for the day; report | `failed` / `quota_counter_mismatch` | not attempted |
+| Settlement does not match the stored plan | `plan_digest`, prefix or `consumed` check | `409 plan_mismatch` / `consumed_mismatch`; nothing written; reservation stays `reserved` | `failed` / `quota_plan_mismatch` | unchanged |
+| Purpose caps do not fit the limit | preflight sum of caps + buffer | Stop before any claim | `failed` / `cap_invalid` | not attempted |
+| External client spends the same key | newer observation, `external_upper` | Our claims stop when no room remains; the other client is **not** controlled (I-10) | `failed` / `quota_denied` | unchanged |
 
 A run may never end as `succeeded` if any required item was dropped for budget
-reasons (§10).
+reasons or was not requested (§10). "Zero provider HTTP calls" means no request
+was sent at all; a free `/status` is one HTTP call and **zero billable
+requests**, so the two phrases are used precisely.
 
 ---
 
@@ -830,7 +1000,7 @@ observation/configuration change rather than a code change.
 | Claim source | `limit_total`, safety buffer, per-purpose caps | none: no reservation and no `used` increment |
 | Unknown limit | blocks claims (`quota_unknown`) | does not block; recorded and reported |
 | Reset boundary | 00:00 UTC | rolling window (`X-RequestCounter-Reset`) |
-| Drift handling | `external_used` + availability minimum | per-minute wait only |
+| Drift handling | `external_upper` + availability minimum | per-minute wait only |
 
 ### 9.3 The illustrative split
 
@@ -900,47 +1070,104 @@ Under the double-season assumption (39/round):
 | 4 rounds, tiered ≈10/round | 40 | Fits; breadth reduced during the boundary window |
 
 During the season boundary the Free plan cannot support full-breadth 4-round
-syncing. The governance layer must detect the boundary, apply the policy, and
-report the reduced coverage instead of pretending success. A paid plan removes
-the constraint and changes only `limit_total`.
+syncing. 1A-6b does **not** change the cron and does **not** shrink a claim
+silently (Mode A only): it detects the boundary, the claim is denied, every
+planned item is reported `quota_denied`, and the run is recorded as `failed`.
+That is a correct fail-closed outcome and an explicit input to a later,
+separate schedule/tiering decision (1A-6c). Pretending success, borrowing from
+another purpose bucket, or abandoning the lease to "try again" are all
+forbidden. A paid plan removes the constraint and changes only `limit_total`.
 
 ---
 
-## 10. Required seasons and "not full success"
+## 10. Required seasons, plan↔result mapping, and "not full success"
 
-**R-05 — fix the set before reducing anything.** The required set is computed
-once per run from the catalog and the 42-day window, **after** the catalog
-envelope is spent and **before** any fixture unit is claimed:
+**R-05/R-07 — fix the plan, then prove the result matches it.** The required set
+is computed once per run from the catalog and the 42-day window, **after** the
+catalog envelope is spent and **before** any fixture unit is claimed:
 
 ```
-requiredPlan = [ (leagueId, season) … ]      // every overlapping season
-planDigest   = hash(provider, quotaDay, requiredPlan)
+requiredPlan = [ (leagueId, season) … ]      // every overlapping season, plan order
+planItems    = canonical JSON of requiredPlan // stored on the reservation
+planDigest   = hash(provider, quotaDay, planItems)
 ```
 
-`planDigest` is sent with claim B and stored in the fixtures reservation, then
-forwarded to ingest, so the run record can state exactly which required items
-existed, independently of which ones were requested. The catalog envelope has
-no plan digest: it is the 1-unit cost of learning the plan.
+Both `plan_digest` and `plan_items` are stored with the fixtures reservation
+(the CHECK enforces them), and both are echoed to ingest. The catalog envelope
+has no plan: it is the 1-unit cost of learning the plan.
 
-Reduction happens only **after** the digest is fixed:
+**Zero overlap is not the same as a missing season.** A candidate season is
+excluded from the plan only when its catalog entry parses into a valid
+`season.start`/`season.end` **and** that range is disjoint from the window. If a
+competition has no parsable current season, the run reports
+`catalog_incomplete` and that competition is `failed`; it is never silently
+treated as "nothing to do". For a genuinely disjoint season the existing
+1A-5 semantics are preserved — an empty plan is a legal empty success:
+
+| Situation | In `requiredPlan`? | Claim/call | `competition_sync_state` | Run status |
+| --- | --- | --- | --- | --- |
+| Competition's season is disjoint from the window | no | none | `succeeded`, reason `no_required_seasons` (unchanged baseline: empty success advances the data timestamp) | unaffected |
+| Every competition is disjoint (plan empty) | — | no claim B, no fixture call | as above per competition | `succeeded` / `no_required_seasons` |
+| Season present but unparsable | unknown → run stops at plan time | none | `failed` / `catalog_incomplete` | `failed` |
+
+The only change from 1A-5 is the extra "parsable" requirement: a malformed
+season must not be mistaken for an out-of-season competition. Zero-overlap
+items are **not** required items, so they can never make a run `partial`.
+
+**Only Mode A ships in 1A-6b.** Claim B requests exactly `|requiredPlan|`.
+There is no partial grant, no priority prefix and no reduced request:
 
 | Mode | Behaviour |
 | --- | --- |
-| `A` (default) | Claim B requests exactly `|requiredPlan|`. If it is denied, the run makes **zero** fixture calls; every required item is reported `quota_denied`. The 1 catalog unit is already spent and is settled. |
-| `B` (opt-in policy) | Claim B requests only a priority prefix that fits. Unrequested items are still reported `quota_denied`, and the run is `partial`. The digest still covers the full plan. |
+| `A` (the only 1A-6b mode) | Claim B requests exactly `|requiredPlan|`. Denied → **zero** fixture calls; every plan item is `quota_denied`; the catalog envelope is still settled. |
+| `B` (not implemented) | A priority-prefix claim with unrequested items reported as denied. Deferred to a separate review because it needs its own reduction policy, reporting and tests. |
 
-Neither mode may describe an unrequested item as successful. Mapping to the
-existing tables (no schema change needed for reporting):
+**Plan↔result mapping is checked at settlement**, not trusted from the payload:
+
+1. the payload's `planDigest` must equal the stored `plan_digest`, otherwise
+   `409 plan_mismatch` and nothing is applied;
+2. every reported item must exist in `plan_items` (same league **and** season);
+   a reported item outside the plan is `plan_mismatch`;
+3. the reported items must be an ordered **prefix** of `plan_items` — the loop
+   is sequential and stops, so a gap in the middle proves a lost result;
+4. `consumed` must equal the number of reported attempted items, otherwise
+   `consumed_mismatch`;
+5. any plan item not reported is recorded as `not_attempted` and forbids a
+   `succeeded` run status.
+
+Mapping to the existing tables (no schema change needed for reporting):
 
 | Run outcome for the competition | `last_attempt_status` | `last_error_summary` | `last_succeeded_at` |
 | --- | --- | --- | --- |
 | Every planned season answered | `succeeded` | `NULL` | advances |
-| Some seasons answered, others quota-denied / 429 | `partial` | `quota_denied:<league>:<season>` | unchanged |
+| Some seasons answered, others quota-denied / 429 / not attempted | `partial` | `quota_denied:<league>:<season>` (or the provider class) | unchanged |
 | No season attempted because the budget was gone | `failed` | `quota_denied` | unchanged |
+| Season exists but does not overlap the window | `succeeded` | `no_required_seasons` | advances (existing empty-success rule) |
+| Catalog incomplete for the competition | `failed` | `catalog_incomplete` | unchanged |
 | Provider unreachable / auth | `failed` | provider class | unchanged |
 
 `fixture_sync_runs.status` follows the same rule: any planned item not
-attempted makes the run `partial` or `failed`, never `succeeded`.
+attempted or not reported makes the run `partial` or `failed`, never
+`succeeded`. The settlement stores the plan-vs-result difference so the run
+record can show exactly which leagues/seasons were dropped and why.
+
+**Caps exist for every path, not just the cron.** A claim must name exactly one
+purpose, and the same SQL guard that checks the daily total checks that
+purpose's cap in the same statement — so a cap cannot be raced:
+
+| Path | Purpose bucket | Cap (illustrative, §9.3) |
+| --- | --- | --- |
+| Scheduled cron round (≤ 4/day) | `schedule` | 60 |
+| Operator/automatic retry of a failed round (≤ 1/day) | `retry` | 20 |
+| Manual one-competition run | `manual` | 10 |
+| Catalog envelope (`/leagues`) | `schedule`/`manual` (its own run) | 1 per run, counted in that bucket |
+| football-data calls | — | no daily cap (`rate_only`); paced at ≤ 10/min |
+| `/status` | — | quota-free, not claimed |
+
+Caps are part of the policy, not of a caller's goodwill: `cap_schedule +
+cap_retry + cap_manual + buffer ≤ limit_total − external reserve` must hold at
+preflight, otherwise the run fails closed with `cap_invalid` before any claim.
+There is no path in 1A-6b that spends without a claim and a bucket.
 
 ---
 
@@ -970,19 +1197,19 @@ double-season), `D` = football-data (6 or 0), `I` = ingest (1). The catalog is
 | Retry run, same day (double-season) | 0–1 | 2 | 1 | 38 | 6 | 1 | **48–49** | 1–2 |
 | Manual, one competition / one season | 0–1 | 2 | 1 | 1 | 0 | 1 | **5–6** | 44–45 |
 | football-data only (API-FB key absent) | 0 | 0 | 0 | 0 | 6 | 1 | **7** | 43 |
-| Reconcile + release only (folded into claim A) | 0–1 | 1 | 0 | 0 | 0 | 0 | **1–2** | 48–49 |
+| Reconcile only (folded into claim A) | 0–1 | 1 | 0 | 0 | 0 | 0 | **1–2** | 48–49 |
 
 Notes:
 
 * The claim endpoint's own D1 access is a subrequest of the **Sites Worker**
   invocation, not of the sidecar, so it does not consume the sidecar's 50.
 * `D` (football-data) is not preceded by a claim: that provider is audit-only
-  in 1A-6b (§7.5 rule 7), so `C` counts the two API-Football envelopes only.
+  in 1A-6b (§7.5 rule 8), so `C` counts the two API-Football envelopes only.
 * Settlement is never a separate call — it is the existing ingest POST.
 * A failed `fetch()` still counts as a subrequest because it was attempted;
   `S = 0` means skipped, not failed.
-* Reconciliation and evidence-based release are statements inside the next
-  claim batch (§7.4, §7.5), so they add no subrequest.
+* Reconciliation is statements inside the next claim batch (§7.5), so it adds
+  no subrequest. 1A-6b has no release or expiry sweep to account for (§7.4).
 * Every 1A-6b run is "cold" in the catalog sense: without the 1A-6c cache,
   `/leagues` is fetched every round. A persisted catalog would remove both `L`
   and the catalog claim (`C` 2 → 1): 28 single-season, 47 double-season. That
@@ -996,6 +1223,15 @@ run stops before claiming and reports `subrequest_budget_exhausted`. After the
 catalog, it re-checks with the exact plan before claim B. Optional calls
 (`/status`, football-data) are refused unless `used + 1 + requiredTail ≤ 50`,
 where `requiredTail` is the ingest POST plus every remaining planned request.
+The guard covers **every** outbound call on **every** path — cron, retry,
+manual, catalog, football-data and any future path — because it is checked at
+the single `fetch()` wrapper rather than per branch.
+
+Cross-day settlement adds no subrequest and no query: it is the same ingest
+POST, and each envelope is applied to its own `quota_day` inside that one
+batch (§7.3, §7.7). Claim A, claim B and ingest are three separate Worker
+invocations, so each gets its own 50 D1 queries even when they straddle
+00:00 UTC.
 
 ### 11.2 Other limits
 
@@ -1033,21 +1269,21 @@ Mocked `fetch`, fake clock, `node:sqlite` with the same schema.
 | Q-11 | Claim while another owner holds the lease | `sync_in_progress`; 0 provider calls |
 | Q-12 | Claim denied after the lease was taken | lease released in the same batch |
 
-### Settlement and release (R-02, R-03)
+### Settlement and the no-release rule (R-02, R-03, R-07, R-08)
 
 | ID | Scenario | Expected |
 | --- | --- | --- |
-| Q-13 | Settle with `consumed < requested` | `used += consumed`, `reserved -= requested`, `released += diff` |
-| Q-14 | Settle twice with the same payload | second is a no-op; no double debit |
+| Q-13 | Settle with `consumed < requested` | `used += consumed`, `reserved -= requested`, `unused_returned += diff` |
+| Q-14 | Settle twice with the same payload under a live lease | second is a no-op; no double debit |
 | Q-15 | Settle with `consumed > requested` | rejected by validation and CHECK; nothing applied |
 | Q-16 | Settle with a different owner token | rejected; reservation unchanged |
-| Q-17 | Settle a reservation from the previous UTC day | rejected (`day_mismatch`) |
-| Q-18 | Settlement never arrives | stays `reserved`; not released on a timer |
-| Q-19 | Expired, owner-dead, provider surplus large | one release, oldest first, capped by the surplus |
-| Q-20 | Expired, owner-dead, provider shows **no** surplus | no release |
-| Q-21 | Live reservation with a provider surplus | never released |
-| Q-22 | Release replayed | no second release (`released_at`) |
-| Q-23 | Purpose counters after settle + release | `used_*` sum = `used`, `reserved_*` sum = `reserved` |
+| Q-17 | Payload `quotaDay` differs from the reservation's day | rejected (`day_mismatch`); nothing applied |
+| Q-18 | Settlement never arrives | stays `reserved` until its own day ends; never credited to the next day |
+| Q-19 | Lease expires, no settlement, provider shows a large surplus | **no** release; `reserved` unchanged (R-08) |
+| Q-20 | Owner crashes mid-run, next run starts | old envelope unsettleable (different epoch); still `reserved` |
+| Q-21 | `00:00 UTC` passes with an open reservation | old day keeps `reserved`; new day starts at zero; no transfer |
+| Q-22 | Reconcile runs repeatedly on a dead reservation | idempotent; `reserved` never changes without a settlement |
+| Q-23 | Purpose counters after settle | `used_*` sum = `used`, `reserved_*` sum = `reserved` |
 
 ### Reconciliation and limit changes (R-01, R-03)
 
@@ -1055,14 +1291,14 @@ Mocked `fetch`, fake clock, `node:sqlite` with the same schema.
 | --- | --- | --- |
 | Q-24 | `/status` `limit_day=100, current=12` | `provider_used=12`, `remaining=88` (not 12) |
 | Q-25 | Header `x-ratelimit-requests-remaining=40` | `provider_used = limit − 40` |
-| Q-26 | Provider used > our `used + reserved` | difference goes to `external_used`; no release |
+| Q-26 | Provider used > our `used + reserved` | `external_upper = provider_used − used` (≥ `reserved`); no release; claims blocked when no room |
 | Q-27 | Provider used < our `used` | `used` unchanged; availability from the min view |
 | Q-28 | Availability: ledger 25, provider 10 | effective 10 |
 | Q-29 | Limit drops from 100 to 80 with 90 committed | `limit_total=80`, `overcommitted=1`, new claims denied, live reservations untouched |
 | Q-30 | Limit rises from 100 to 150 | capacity re-opens; no historical rewrite |
 | Q-31 | Header/flags a day rollover (used decreases) | new day row; previous day not credited |
-| Q-32 | Stale observation (> 10 min) | updates `provider_used` for audit; does not gate the claim |
-| Q-33 | Observation from the previous UTC day | rejected for gating |
+| Q-32 | Stale observation (older `observed_at`) | discarded in full; `provider_used`, `limit_total`, `external_upper`, `overcommitted` all unchanged |
+| Q-33 | Observation attributed to the previous UTC day | applied to that day's row only; never gates today's claim |
 | Q-34 | `counter_mismatch` injected | claims denied with `quota_counter_mismatch` |
 
 ### Ordering, bootstrap, budget (R-04, R-05)
@@ -1074,8 +1310,8 @@ Mocked `fetch`, fake clock, `node:sqlite` with the same schema.
 | Q-37 | `/status` unreachable, same-day row present | proceeds on the ledger, run tagged `quota_observation_degraded` |
 | Q-38 | Catalog succeeds, claim B denied (mode A) | 0 fixture calls; catalog envelope settled `consumed = 1`; all items `quota_denied` |
 | Q-39 | Double-season plan with 20 remaining | mode A: claim B denied, no fixture calls, all items `quota_denied` |
-| Q-40 | Mode B reduction | prefix claimed and requested, unrequested items `quota_denied`, run `partial` |
-| Q-41 | Plan digest recorded before reduction | digest equals the full required set, even in mode B |
+| Q-40 | Mode B is requested in 1A-6b | rejected as not implemented; only Mode A behaviour exists |
+| Q-41 | Plan digest and items recorded before any claim B | digest/items equal the full required set and are unchanged by any later outcome |
 | Q-42 | Subrequest guard with 2 left and 3 required | `subrequest_budget_exhausted`; no overflow |
 | Q-43 | 7 s pacing over 38 requests | ≤ 10 requests in any 60 s window |
 | Q-44 | Per-minute header ≤ 2 before a request | waits for the window instead of spending |
@@ -1083,6 +1319,31 @@ Mocked `fetch`, fake clock, `node:sqlite` with the same schema.
 | Q-52 | Claim B replayed after settlement | `409 reservation_closed`; no re-debit |
 | Q-53 | Same owner claims `fixtures` twice with different counts | `409`; unique `(owner_token, phase)` prevents the second envelope |
 | Q-54 | Claim retried without an explicit id | server derives the same deterministic id and returns the original grant |
+
+### Lease fencing, plan mapping, caps and guarantees (R-06–R-09)
+
+| ID | Scenario | Expected |
+| --- | --- | --- |
+| Q-55 | `/status` with `limit_day = 100`, `current = 12` | `provider_used = 12`, `remaining = 88`; no expression computes `limit − current` as "used" |
+| Q-56 | Header `remaining = 40`, `limit = 100` | `provider_used = 60`; `external_upper = max(0, 60 − used)` |
+| Q-57 | Old owner retries a claim **after** its lease expired and a new owner took over | denied; `lease_expired`/`sync_in_progress`; the old envelope keeps the old epoch and cannot be re-debited |
+| Q-58 | New owner takes over; old reservation is settled by the old owner | `409 lease_lost`; nothing applied; reservation stays `reserved` |
+| Q-59 | Claim B denied after claim A granted | A still settles `consumed = 1`; lease not released by the denial; B's units never debited |
+| Q-60 | Settlement replayed while the lease is still valid and the same epoch | idempotent no-op; `ledger_applied_at` set once |
+| Q-61 | Settlement replayed after the lease expired | `409 lease_lost`; no second application; row stays `settled` with its original `consumed` |
+| Q-62 | Payload reports an item not in `plan_items` | `409 plan_mismatch`; no settlement |
+| Q-63 | Payload reports a non-prefix subset (gap in the middle) | `409 plan_mismatch`; no settlement |
+| Q-64 | `consumed` differs from the number of reported items | `409 consumed_mismatch`; no settlement |
+| Q-65 | Catalog has a valid season disjoint from the window | excluded from the plan; competition `succeeded` / `no_required_seasons`; no fixture request |
+| Q-66 | Catalog has no parsable season for a competition | `failed` / `catalog_incomplete`; never treated as zero overlap |
+| Q-67 | Plan is empty for every competition | no claim B, no fixture call, run `succeeded` / `no_required_seasons` |
+| Q-68 | Manual run while `cap_manual` is exhausted but `cap_schedule` is not | denied `cap_exceeded`; no borrowing between buckets |
+| Q-69 | Caps configured so `cap_schedule + cap_retry + cap_manual + buffer > limit_total` | `cap_invalid` at preflight; zero provider calls |
+| Q-70 | External client spends the key; latest observation leaves no room | our claim denied; the client is not blocked; run reports `quota_denied` |
+| Q-71 | External client spends, then stops; a newer observation shows room again | capacity re-opens on the newer observation only |
+| Q-72 | Observation arrives with an older `observed_at` than the stored one | discarded; no field changes, including `overcommitted` |
+| Q-73 | Lease expiry with an open reservation, `/status` shows unused budget | no refund; `reserved` unchanged; next day starts clean |
+| Q-74 | Settlement for day D arrives after 00:00 UTC on D+1 while the lease is still valid | accepted on day D; day D+1's row untouched |
 
 ### Provider split and reporting
 
@@ -1109,26 +1370,33 @@ Catalog caching and general monitoring are 1A-6c.
    definitions + journal/snapshot. Verify "fresh database" and "0000–0003
    upgrade" against an isolated local database. No remote migration.
 2. **Ledger module** — `lib/matches/quota.server.ts`: claim (both phases),
-   settle, release, reconcile, policy resolution, deterministic reservation
-   ids, counter self-check. Unit tests Q-01–Q-34 against `node:sqlite`.
+   settle, reconcile, policy resolution, deterministic reservation ids,
+   plan↔result validation, counter self-check. Unit tests Q-01–Q-34 and
+   Q-55–Q-74 against `node:sqlite`. **No** release, expiry sweep or GC in
+   1A-6b (§7.4).
 3. **Claim endpoint** — `POST /api/internal/matches-sidecar/quota/claim`,
    reusing `isAuthorizedMatchSidecar`; strict body validation (`phase`,
    `consumed ≤ requested`); lease + observation + guard + debit in one batch;
    unique `(owner_token, phase)`; never echoes account fields.
 4. **Ingest settlement** — extend `parseMatchSyncPayload` with an optional
    `quota` **array** (one entry per envelope); settle each exactly once inside
-   `ingestMatchSync`; link `quota_reservations.run_id`; same-day check.
-5. **Sidecar preflight and ordering** — `/status` policy, owner token, claim A,
-   `/leagues`, plan digest, claim B, envelope accounting, boundary check,
-   subrequest guard.
+   `ingestMatchSync`; validate `planDigest`, `plan_items` prefix and
+   `consumed`; link `quota_reservations.run_id`; reject `day_mismatch`.
+   Settlement requires the same live lease epoch (§7.3).
+5. **Sidecar preflight and ordering** — `/status` policy (used, not remaining),
+   owner token, claim A, `/leagues`, plan digest + items, claim B, envelope
+   accounting, boundary check, subrequest guard. Mode A only.
 6. **Error classes** — `quota_denied`, `quota_unknown`, `quota_store_unavailable`,
    `quota_rate_limited`, `quota_provider_exhausted`, `quota_day_boundary`,
-   `quota_counter_mismatch`, `limit_reduced`, `cap_exceeded`,
-   `sync_in_progress`, `subrequest_budget_exhausted`, `catalog_unavailable`,
+   `quota_counter_mismatch`, `limit_reduced`, `cap_exceeded`, `cap_invalid`,
+   `sync_in_progress`, `lease_lost`, `lease_expired`, `subrequest_budget_exhausted`,
+   `catalog_unavailable`, `catalog_incomplete`, `no_required_seasons`,
+   `plan_mismatch`, `consumed_mismatch`, `day_mismatch`,
    `reservation_conflict`, `reservation_closed`; map per §8 and §10.
 7. **Policy configuration** — per-provider `enforcement`, fractional caps with
-   the 60/20/10/10 example in tests only.
-8. **Tests and validation** — Q-01–Q-54, existing behaviour suites,
+   the 60/20/10/10 example in tests only, and the preflight check that the caps
+   plus buffer still fit `limit_total`.
+8. **Tests and validation** — Q-01–Q-74, existing behaviour suites,
    `check-local`, `tsc --noEmit`, defect list. A green mock run is not
    production acceptance.
 
@@ -1153,9 +1421,26 @@ cron changes, remote migration, deployment, provider calls.
 | U-07 | How often do two seasons really overlap for all 19 league IDs? | 156/day is an assumption | Real catalog response, authorized stage |
 | U-08 | Does football-data ever publish or enforce a daily cap for registered clients? | Determines whether `rate_only` stays correct | Provider documentation + `X-RequestsAvailable` sampling |
 | U-09 | Does the provider charge a request whose response is a 429? | `consumed` accounting at the boundary | `/status` delta around a deliberate 429 |
-| U-10 | Is `db.batch()` guaranteed to preserve statement order for `RETURNING` consumers? | The claim design reads the last statement's result | D1 documentation/experiment; today the design only relies on order within the batch |
-| U-11 | Does a failed `fetch()` count as one subrequest, and do redirects add subrequests? | The double-season worst case is 49/50 (margin 1) | Stub Worker counting subrequests for a failed and a redirected call |
-| U-12 | Does the deployed D1 SQLite accept `UPDATE … FROM` and `INSERT … SELECT` with the guards used here? | Release and claim SQL correctness | Local `node:sqlite` + a D1 staging query; documented `NOT EXISTS` fallback |
+| U-12 | Does the deployed D1 SQLite accept `UPDATE … FROM` and `INSERT … SELECT` with the guards used here? | Claim and settlement SQL correctness | Local `node:sqlite` + a D1 staging query; documented `NOT EXISTS` fallback |
+
+Confirmed during this review, no longer open:
+
+* **D1 `db.batch()`** runs as a single transaction, preserves statement order,
+  and returns one result per statement, so reading the last statement's
+  `RETURNING` is well-defined; the whole batch counts as one query against the
+  50-query limit. The design still avoids depending on cross-statement
+  `RETURNING` values and passes values explicitly.
+* **Cron wall time** is 15 min on both plans for the configured schedule, and
+  the 6-hourly cron is above the 1-hour threshold for the higher Paid CPU
+  default; the 259 s paced run fits.
+* **Subrequest counting** counts a failed `fetch()` as one subrequest and
+  redirects add subrequests for each hop; the design follows no redirects, so
+  the 49/50 worst case stands.
+* **`/status` is quota-free**, so the preflight probe is an HTTP call with zero
+  billable requests.
+
+Residual uncertainty in that area is only whether the *deployed* D1 build
+matches the documented SQL surface (U-12), not the semantics above.
 
 Until U-01, U-02 and U-05 are settled, the numbers in §9 and §11 are scenarios;
 the mechanisms (lease, guarded claim, shared ledger, fail-closed, reconcile) do
