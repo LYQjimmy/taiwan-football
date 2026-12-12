@@ -8,13 +8,76 @@ Audit reference: [`matches-audit.md`](./matches-audit.md) M-09, M-10, M-11,
 M-24–M-29, and the Phase 1 budget criteria in §7.2.A.3.
 
 Branch: `feature/matches-p1a6a-design`, based on
-`origin/development` @ `d400ef827257f5ecbba69e19081be2abaff5ac2d`.
+`origin/development` @ `e038b8d696838eac8ea267a55e56e311ae5ef5e3` (PR #15 merged).
+The branch also contains the earlier base `d400ef827257f5ecbba69e19081be2abaff5ac2d`.
 
 | Revision | Change |
 | --- | --- |
 | v1 | Initial design (D1 + Sites Worker + run envelope). |
 | v2 | R-01 `/status` formula; R-02 reservation idempotency, replay, lost response, conflicting parameters, cross-instance use; R-03 used / reserved / external separation, no aggregate-only release, purpose-counter reconciliation, limit decrease; R-04 two-phase claim (catalog then exact plan) and bootstrap, subrequest recount for every path; R-05 cross-instance lease, global pacing, fixed required-season set before any reduction. §9/§11 arithmetic and cron limits corrected; API-Football and football-data policies separated; test matrix extended. |
 | v3 | R-06 `/status` arithmetic unified (`requests.current` is used, headers are remaining); R-07 lease fencing and joint lease+reservation validation, no re-acquisition after expiry, Claim B denial still settles A, `counter_mismatch` guard, settlement atomicity and replay under a valid epoch, zero HTTP calls vs zero billable requests; R-08 no automatic reclamation of abnormal reservations in 1A-6b, lease expiry never refunds; R-09 `external_upper` as a conservative upper bound with monotonic observations and an explicit guarantee boundary. Mode A only; cross-day settlement, zero-overlap seasons, plan↔result mapping and per-path caps made explicit. |
+| v4 (errata) | No design expansion. Adds the binding 1A-6b acceptance conditions G-01–G-03 (zero-row `UPDATE` is not a rollback; full-ingest idempotency with no ungoverned bypass; cross-round pacing, football-data-only path and per-fetch lease/subrequest guards), unifies the settlement-replay, cross-day and counting vocabulary, and renumbers the provisional ledger migration to `0005` (`0004` is reserved for the Codex historical snapshot). |
+
+## Errata — mandatory 1A-6b acceptance conditions (G-01–G-03)
+
+These are acceptance conditions, not new features. They close the ways an
+implementation could follow the SQL sketches and still spend or report wrongly.
+Each is testable and blocks 1A-6b sign-off.
+
+**G-01 — a zero-row guarded `UPDATE` is not a rollback.**
+`db.batch()` rolls back on an **error**, not on a statement that matches no row.
+If the guarded debit or the settlement transition updates zero rows, the rest of
+the batch still commits. Therefore:
+
+* the affected-row count of every guarded mutation must be read from the batch
+  result and checked before the endpoint answers;
+* an invalid settlement must never install a success state: `state = 'settled'`
+  is only meaningful together with a non-null `ledger_applied_at`, and the
+  response is `2xx` only when both are present for that reservation;
+* a zero-row transition answers `409`/`500` and must not be recorded as spent
+  quota or as a `succeeded` run;
+* cross-batch non-atomicity remains: fixture chunks committed by earlier
+  `db.batch()` calls are **not** rolled back by a later failure. §7.3 claims
+  atomicity only for the final batch (run row, competition state, ledger).
+
+**G-02 — full-ingest idempotency and no ungoverned bypass.**
+
+* Ingest is idempotent over the whole payload, keyed by a **stable `runId` plus
+  a digest of the canonical payload**. The sidecar generates `runId` once per
+  run and reuses it for claims, retries and settlement; the same digest replays
+  the original summary and re-settles nothing; the same `runId` with a
+  different digest is `409 run_conflict`.
+* Once governance is enabled for the deployment (configuration, not "the
+  payload happens to include quota data"), a missing, empty or incomplete
+  `quota` array is rejected (`quota_required`). Omitting quota data is **not**
+  a valid way to ingest fixtures.
+* Lease invalidation applies to every settlement (§7.3): an old owner cannot
+  re-consume an envelope by replaying an old payload or retrying after expiry.
+
+**G-03 — cross-round pacing, football-data-only path, per-fetch guards.**
+
+* Pacing and the lease are **global across rounds**, not per run: a new
+  invocation must not reset the 7 s / 10-per-minute window, and two runs must
+  never overlap (§7.1, §7.6).
+* The football-data-only path (API-Football key absent) still uses the
+  subrequest guard and per-minute pacing; it simply makes no claim and spends
+  no API-Football unit.
+* Before **every** `fetch()` the run checks the lease deadline and the
+  remaining subrequest budget. A call that could outlive the lease, or that
+  would exceed the sidecar's 50 subrequests, is not started.
+
+**Terminology (one meaning in §5, §7.3, §7.7, §8).**
+
+* *Settlement replay* — under the **same live lease epoch**, a repeat of a
+  settled envelope returns the original success and applies no counter twice;
+  after the epoch changed it is `lease_lost` and applies nothing.
+* *Cross-day settlement* — every envelope settles against its own `quota_day`;
+  the payload day must match (`day_mismatch`); a run never mixes days and an
+  unsettled old-day envelope is never credited to the new day.
+* *Zero billable requests* — no request that counts against the daily quota
+  (only `/status` is in this class).
+* *Zero provider HTTP calls* — no `fetch()` at all. It implies zero billable
+  requests; the converse is false.
 
 ---
 
@@ -331,8 +394,10 @@ spend of the same unit.
 
 ## 6. Data model (proposed; not applied)
 
-Additive migration `drizzle/0004_match_quota_ledger.sql`, local verification
-only. No existing table or applied migration is modified.
+Additive migration `drizzle/0005_match_quota_ledger.sql` (provisional number),
+local verification only. `0004` is reserved for the Codex historical snapshot
+and is not created by this design. No existing table or applied migration is
+modified.
 
 ### 6.1 Ledger
 
@@ -392,6 +457,7 @@ CREATE TABLE `quota_reservations` (
   `request_digest`           text NOT NULL,          -- idempotency key over all claim inputs
   `plan_digest`              text,                   -- required for phase = 'fixtures'
   `plan_items`               text,                   -- canonical JSON array, same phase
+  `settlement_digest`        text,                   -- digest of the canonical ingest payload (G-02)
   `consumed`                 integer CHECK (`consumed` IS NULL OR `consumed` BETWEEN 0 AND `requested`),
   `provider_remaining_after` integer,
   `state`                    text NOT NULL CHECK (`state` IN ('reserved','settled')),
@@ -422,6 +488,7 @@ CREATE INDEX `quota_reservations_day_idx`    ON `quota_reservations`(`provider`,
 | `external_upper` | `max(0, provider_used − used)`: a conservative **upper bound** on spend at the provider that the ledger cannot attribute to itself. It may double-count unsettled units. | "our spend" or an exact measurement |
 | `unused_returned` | Units given back by a legitimate settlement (`requested − consumed`); audit only | Part of `reserved` |
 | `lease_epoch` | `pipeline_leases.acquired_at` at the moment the reservation was created; the fence that binds a reservation to one lease | A user-visible id |
+| `settlement_digest` | Digest of the canonical ingest payload that settled this envelope (G-02) | A claim-time `request_digest` |
 | `enforcement` | `daily` for API-Football, `rate_only` for football-data | A per-provider constant in code |
 | `overcommitted` | Observed limit or external upper bound leaves no room; blocks new claims | A reason to cancel live reservations |
 
@@ -686,7 +753,8 @@ competition state:
 --    taken-over lease finds no row and the endpoint answers lease_lost.
 UPDATE quota_reservations
 SET state = 'settled', consumed = ?consumed, settled_at = ?now,
-    provider_remaining_after = ?remaining, run_id = ?runId
+    provider_remaining_after = ?remaining, run_id = ?runId,
+    settlement_digest = ?payloadDigest
 WHERE reservation_id = ?id AND state = 'reserved' AND owner_token = ?owner
   AND quota_day = ?payloadDay
   AND lease_epoch = (SELECT acquired_at FROM pipeline_leases
@@ -750,22 +818,40 @@ WHERE lease_name = 'matches-sidecar-sync'
 -- 6. Report the row so the endpoint can distinguish a replay (success) from
 --    day_mismatch, lease_lost or a missing id without another query.
 SELECT reservation_id, owner_token, lease_epoch, quota_day, state,
-       consumed, ledger_applied_at,
+       consumed, ledger_applied_at, settlement_digest,
        (SELECT acquired_at FROM pipeline_leases
         WHERE lease_name = 'matches-sidecar-sync'
           AND owner_token = ?owner AND expires_at > ?now) AS live_epoch
 FROM quota_reservations WHERE reservation_id = ?id;
 ```
 
-Response mapping for settlement (from statement 6):
+Response mapping for settlement (from statement 6 and the affected-row counts of
+statements 1–4, G-01):
 
 | Observation | Answer |
 | --- | --- |
-| `state = 'settled'` and `ledger_applied_at` set | success; idempotent replay, counters applied once |
+| `state = 'settled'` and `ledger_applied_at` set, same live epoch, same `settlement_digest` | success; idempotent replay, counters applied once |
+| settled row, same `runId`, different `settlement_digest` | `409 run_conflict`; nothing applied |
 | row `quota_day` ≠ payload day | `409 day_mismatch`; nothing applied |
 | `lease_epoch` ≠ `live_epoch` or `live_epoch` NULL | `409 lease_lost`; stays `reserved` |
 | row missing | `404 reservation_not_found`; nothing applied |
-| `state = 'reserved'` after the batch | impossible in one transaction; treat as 500 and inspect |
+| transition and ledger disagree (one updated, one did not) | `500`; the batch is not reported as success and no unit is booked |
+| `state = 'reserved'` after the batch | `500` and inspect; never answer `2xx` |
+
+A zero-row guarded `UPDATE` is **not** a rollback (G-01): `db.batch()` only
+rolls back on error. The endpoint must therefore check the row counts of
+statements 1–4 and refuse to install or report a success state when the
+transition (`state = 'settled'`) and the ledger application
+(`ledger_applied_at`) do not both exist for the same reservation.
+
+**Settlement replay (one definition).** Ingest derives a digest of the canonical
+payload and stores it on each settled envelope (`settlement_digest`, G-02), so
+"same run" is checked by content as well as by `runId`. Under the **same live
+lease epoch**, a repeat with the same digest returns the original success and
+applies no counter twice; the same `runId` with another digest is
+`409 run_conflict`. After the epoch changed (or the lease expired) the same
+request is `lease_lost` and applies nothing. A `state = 'settled'` row without
+`ledger_applied_at` is invalid and never counts as a successful settlement.
 
 **Atomicity.** Settlement statements are appended to the **same final batch**
 as `fixture_sync_runs` and `competition_sync_state`. Since a `db.batch()` is one
@@ -915,16 +1001,23 @@ project never spends more than its ledger grants, and stops when the newest
 provider observation leaves no room* — not "the key can never exceed the daily
 limit".
 
-### 7.6 Per-minute pacing
+### 7.6 Per-minute pacing (global, G-03)
 
+* Pacing is **global across rounds**, not per run: a new invocation must not
+  reset the 7 s window, and the lease prevents two runs from overlapping.
 * Keep the 7 s interval (≈8.57/min, one request in flight).
 * A floor of 6 s (10/min) is the absolute minimum; never lower it to "catch
   up" after a failure.
 * Before each request, read the last response's `X-RateLimit-Remaining`; if it
   is ≤ 2, wait until the next minute window instead of spending the last units.
+* Before **every** `fetch()` check the lease deadline and the remaining
+  subrequest budget (§11). A call that could outlive the lease, or exceed the
+  50-subrequest cap, is not started.
 * football-data: 6 calls in `Promise.all` is exactly the 6-connection ceiling
   and 6/10 of the minute cap; a single retry would exceed 10/min, so a failed
-  football-data call is not retried inside the run.
+  football-data call is not retried inside the run. The football-data-only path
+  (no API-Football key) keeps the same pacing and subrequest guard; it simply
+  makes no claim and spends no API-Football unit.
 * On `429`: stop the run, do not retry inside the run, settle what was spent,
   mark the remaining items `quota_rate_limited`.
 
@@ -936,10 +1029,12 @@ envelope against the old day (the lease is still valid), marks the remaining
 plan items `quota_day_boundary`, and does not claim or spend under the new day.
 
 A settlement that arrives after 00:00 UTC is still applied to the reservation's
-own day, provided the lease has not expired (≤ 20 min after acquisition). The
-payload day must equal the reservation day, or the settlement is rejected
-`day_mismatch`. A run never mixes two days' budgets: the new day's row starts at
-zero and is never credited with the old day's unused amount. If the lease
+own day, provided the same lease epoch is still live (≤ 20 min after
+acquisition). The payload day must equal the reservation day, or the settlement
+is rejected `day_mismatch`. A run never mixes two days' budgets: the new day's
+row starts at zero and is never debited or credited by an old-day envelope. A
+replay of that settlement is still an old-day operation: it is idempotent while
+the epoch is live, and `lease_lost` once the lease expired. If the lease
 expired first, no settlement is possible and the old day keeps the units
 `reserved` (§7.4).
 
@@ -970,6 +1065,8 @@ expired first, no settlement is possible and the old day keeps the units
 | Ingest POST fails after spend | non-2xx | Nothing written; reservation stays `reserved` until day end | `failed` | not attempted |
 | Counter self-check fails | `counter_mismatch = 1` | Refuse new claims for the day; report | `failed` / `quota_counter_mismatch` | not attempted |
 | Settlement does not match the stored plan | `plan_digest`, prefix or `consumed` check | `409 plan_mismatch` / `consumed_mismatch`; nothing written; reservation stays `reserved` | `failed` / `quota_plan_mismatch` | unchanged |
+| `quota` payload missing/empty while governance is enabled | schema check | `400 quota_required`; nothing written (G-02) | `failed` / `quota_required` | unchanged |
+| Same `runId`, different payload digest | digest check | `409 run_conflict`; nothing written (G-02) | unchanged | unchanged |
 | Purpose caps do not fit the limit | preflight sum of caps + buffer | Stop before any claim | `failed` / `cap_invalid` | not attempted |
 | External client spends the same key | newer observation, `external_upper` | Our claims stop when no room remains; the other client is **not** controlled (I-10) | `failed` / `quota_denied` | unchanged |
 
@@ -1224,8 +1321,9 @@ catalog, it re-checks with the exact plan before claim B. Optional calls
 (`/status`, football-data) are refused unless `used + 1 + requiredTail ≤ 50`,
 where `requiredTail` is the ingest POST plus every remaining planned request.
 The guard covers **every** outbound call on **every** path — cron, retry,
-manual, catalog, football-data and any future path — because it is checked at
-the single `fetch()` wrapper rather than per branch.
+manual, catalog, football-data-only and any future path — because it is checked
+at the single `fetch()` wrapper rather than per branch, together with the lease
+deadline (G-03).
 
 Cross-day settlement adds no subrequest and no query: it is the same ingest
 POST, and each envelope is applied to its own `quota_day` inside that one
@@ -1366,8 +1464,9 @@ provider-call counts, `competition_sync_state` and `fixture_sync_runs.status`.
 1A-6b is limited to **ledger, reservation, settlement and safety controls**.
 Catalog caching and general monitoring are 1A-6c.
 
-1. **Schema** — additive `drizzle/0004_match_quota_ledger.sql` + Drizzle
-   definitions + journal/snapshot. Verify "fresh database" and "0000–0003
+1. **Schema** — additive `drizzle/0005_match_quota_ledger.sql` (provisional;
+   `0004` stays reserved for the Codex historical snapshot) + Drizzle
+   definitions + journal/snapshot. Verify "fresh database" and "0000–0004
    upgrade" against an isolated local database. No remote migration.
 2. **Ledger module** — `lib/matches/quota.server.ts`: claim (both phases),
    settle, reconcile, policy resolution, deterministic reservation ids,
@@ -1378,11 +1477,16 @@ Catalog caching and general monitoring are 1A-6c.
    reusing `isAuthorizedMatchSidecar`; strict body validation (`phase`,
    `consumed ≤ requested`); lease + observation + guard + debit in one batch;
    unique `(owner_token, phase)`; never echoes account fields.
-4. **Ingest settlement** — extend `parseMatchSyncPayload` with an optional
-   `quota` **array** (one entry per envelope); settle each exactly once inside
-   `ingestMatchSync`; validate `planDigest`, `plan_items` prefix and
-   `consumed`; link `quota_reservations.run_id`; reject `day_mismatch`.
-   Settlement requires the same live lease epoch (§7.3).
+4. **Ingest settlement** — extend `parseMatchSyncPayload` with a `quota`
+   **array** (one entry per envelope). Once governance is enabled the array is
+   mandatory (`quota_required`); an absent/empty array is a rejected payload,
+   never a silent ungoverned ingest (G-02). Ingest itself is idempotent over
+   the whole payload by stable `runId` + canonical digest: same digest replays
+   the original summary, same `runId` with another digest is `run_conflict`.
+   Settle each envelope exactly once inside `ingestMatchSync`; validate
+   `planDigest`, `plan_items` prefix and `consumed`; link
+   `quota_reservations.run_id`; reject `day_mismatch`; enforce the live lease
+   epoch (§7.3).
 5. **Sidecar preflight and ordering** — `/status` policy (used, not remaining),
    owner token, claim A, `/leagues`, plan digest + items, claim B, envelope
    accounting, boundary check, subrequest guard. Mode A only.
@@ -1391,14 +1495,17 @@ Catalog caching and general monitoring are 1A-6c.
    `quota_counter_mismatch`, `limit_reduced`, `cap_exceeded`, `cap_invalid`,
    `sync_in_progress`, `lease_lost`, `lease_expired`, `subrequest_budget_exhausted`,
    `catalog_unavailable`, `catalog_incomplete`, `no_required_seasons`,
-   `plan_mismatch`, `consumed_mismatch`, `day_mismatch`,
-   `reservation_conflict`, `reservation_closed`; map per §8 and §10.
+   `plan_mismatch`, `consumed_mismatch`, `day_mismatch`, `quota_required`,
+   `run_conflict`, `reservation_conflict`, `reservation_closed`;
+   map per §8 and §10.
 7. **Policy configuration** — per-provider `enforcement`, fractional caps with
    the 60/20/10/10 example in tests only, and the preflight check that the caps
    plus buffer still fit `limit_total`.
-8. **Tests and validation** — Q-01–Q-74, existing behaviour suites,
-   `check-local`, `tsc --noEmit`, defect list. A green mock run is not
-   production acceptance.
+8. **Tests and validation** — Q-01–Q-74 plus explicit G-01–G-03 checks
+   (zero-row guarded `UPDATE`, replay with a changed epoch, replay with a
+   changed digest, missing `quota`, football-data-only pacing, lease-deadline
+   guard), existing behaviour suites, `check-local`, `tsc --noEmit`, defect
+   list. A green mock run is not production acceptance.
 
 1A-6c (separate): `/leagues` daily cache, drift dashboards, retention for
 `quota_reservations`, and any schedule/tiering change.
