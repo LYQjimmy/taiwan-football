@@ -12,6 +12,7 @@ import {
   GEMINI_ANALYSIS_SCHEMA,
   GEMINI_ANALYSIS_SYSTEM,
   GEMINI_ARTICLE_SCHEMA,
+  articleInput,
   GEMINI_ARTICLE_SYSTEM,
   GEMINI_MINIMAL_SCHEMA,
   GEMINI_MINIMAL_SYSTEM,
@@ -186,6 +187,6 @@ export class GeminiProvider implements AIProvider {
   }
 
   writeArticle(input: Parameters<AIProvider["writeArticle"]>[0]): Promise<{ value: ArticleProposal; usage: AIUsage }> {
-    return generate(GEMINI_ARTICLE_SYSTEM, input, GEMINI_ARTICLE_SCHEMA, parseArticleProposal);
+    return generate(GEMINI_ARTICLE_SYSTEM, articleInput(input.assertions), GEMINI_ARTICLE_SCHEMA, parseArticleProposal);
   }
 }

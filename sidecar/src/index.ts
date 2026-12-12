@@ -4,6 +4,7 @@ import {
   GEMINI_ASSERTIONS_SCHEMA,
   GEMINI_ASSERTIONS_SYSTEM,
   GEMINI_ARTICLE_SCHEMA,
+  articleInput,
   GEMINI_ARTICLE_SYSTEM,
   GEMINI_EVENTS_SCHEMA,
   GEMINI_EVENTS_SYSTEM,
@@ -13,7 +14,7 @@ import {
 } from "../../lib/ai/gemini-contract";
 import { classifyGeminiHttpError, safeGoogleCode, safeGoogleStatus, type GeminiErrorClass } from "../../lib/ai/gemini-error";
 import { enforceAnalysisInvariants } from "../../lib/news/rules";
-import type { AIUsage, AssertionForArticle, RawPostAnalysis, RawPostAIInput } from "../../lib/news/types";
+import type { AIUsage, DraftEvidence, RawPostAnalysis, RawPostAIInput } from "../../lib/news/types";
 import { parseArticleProposal, parseRawPostAnalysis } from "../../lib/news/validation";
 
 const META_ORIGIN = "https://graph.facebook.com";
@@ -305,7 +306,7 @@ function minimal(value: unknown): { ok: true } {
   return { ok: true };
 }
 
-async function processTask(task: PreparedTask, env: Env, fetcher: typeof fetch) {
+async function processTask(task: PreparedTask, leaseToken: string, env: Env, fetcher: typeof fetch) {
   let verifiedAnalysis: RawPostAnalysis | null = null;
   let stage: Exclude<CycleProcessingStatus["stage"], "probe" | null> = "analysis";
   try {
@@ -341,17 +342,20 @@ async function processTask(task: PreparedTask, env: Env, fetcher: typeof fetch) 
     verifiedAnalysis = enforced;
     const articles = [];
     if (enforced.decision === "keep" && enforced.assertions.length > 0) {
-      for (let eventIndex = 0; eventIndex < enforced.event_candidates.length; eventIndex += 1) {
-        stage = "article";
-        const assertions: AssertionForArticle[] = enforced.assertions.map((assertion, index) => ({
-          assertion_id: `assertion_${index}`, source: task.source, subject_text: assertion.subject_text,
-          predicate: assertion.predicate, object_text: assertion.object_text, modality: assertion.modality,
-          evidence_excerpt: assertion.evidence_excerpt,
-        }));
-        const article = await gemini(GEMINI_ARTICLE_SYSTEM, { event: enforced.event_candidates[eventIndex], assertions }, GEMINI_ARTICLE_SCHEMA, parseArticleProposal, env, fetcher);
-        const indexes = article.value.used_assertion_ids.map((id) => /^assertion_(\d+)$/.exec(id)).map((match) => match ? Number(match[1]) : -1);
-        if (!indexes.length || indexes.some((index) => index < 0 || index >= assertions.length)) throw new UpstreamFailure({ error_class: "schema_invalid", retryable: false, http_status: null, google_code: null, google_status: null });
-        articles.push({ event_index: eventIndex, title: article.value.title, summary: article.value.summary, used_assertion_indexes: indexes, usage: article.usage });
+      stage = "article";
+      const snapshot = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
+        method: "POST", body: JSON.stringify({
+          action: "evidence", lease_token: leaseToken, run_id: task.run_id, revision_id: task.revision_id, analysis: enforced
+        })
+      });
+      const drafts = (snapshot.body as { result?: { event_key: string; assertions: DraftEvidence[] }[] })?.result;
+      if (snapshot.status !== 200 || !Array.isArray(drafts)) throw new Error("invalid_evidence");
+      for (const draft of drafts) {
+        if (!draft.assertions.length) throw new Error("missing_evidence");
+        const article = await gemini(GEMINI_ARTICLE_SYSTEM, articleInput(draft.assertions), GEMINI_ARTICLE_SCHEMA, parseArticleProposal, env, fetcher);
+        const ids = new Set(draft.assertions.map(a => a.assertion_id));
+        if (article.value.used_assertion_ids.some(id => !ids.has(id))) throw new Error("invalid_evidence");
+        articles.push({ event_key: draft.event_key, ...article.value, usage: article.usage });
       }
     }
     return { run_id: task.run_id, revision_id: task.revision_id, analysis: enforced, articles, usage: analyzed.usage, error: null, diagnostic_stage: null };
@@ -417,7 +421,7 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
   const results = [];
   for (const task of prepared.tasks) {
     if (probe && !probe.ok) results.push({ run_id: task.run_id, revision_id: task.revision_id, analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: probe.error, diagnostic_stage: "probe" as const });
-    else results.push(await processTask(task, env, fetcher));
+    else results.push(await processTask(task, state.lease_token, env, fetcher));
   }
   const finished = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
     method: "POST", body: JSON.stringify({

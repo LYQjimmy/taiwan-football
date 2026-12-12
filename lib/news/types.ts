@@ -1,7 +1,7 @@
 export const NEWS_PIPELINE_VERSION = "news-v1.5";
 export const NEWS_PROMPT_VERSION = "news-understanding-v1";
 export const NEWS_SCHEMA_VERSION = "news-understanding-v1";
-export const ARTICLE_PROMPT_VERSION = "news-article-v1";
+export const ARTICLE_PROMPT_VERSION = "news-article-evidence-v2";
 
 export type NewsDecision = "keep" | "reject" | "needs_review";
 export type NewsCategory = "transfer" | "personnel" | "major_news";
@@ -106,6 +106,8 @@ export type AssertionForArticle = {
   evidence_excerpt: string;
 };
 
+export type DraftEvidence = AssertionForArticle & { supported_claim: string; current_input: boolean };
+
 export type AIUsage = { inputTokens: number | null; outputTokens: number | null };
 
 export interface AIProvider {
@@ -114,6 +116,6 @@ export interface AIProvider {
   analyzeRawPost(input: RawPostAIInput): Promise<{ value: RawPostAnalysis; usage: AIUsage }>;
   writeArticle(input: {
     event: EventCandidateProposal;
-    assertions: AssertionForArticle[];
+    assertions: DraftEvidence[];
   }): Promise<{ value: ArticleProposal; usage: AIUsage }>;
 }
