@@ -1,4 +1,5 @@
 import "server-only";
+import { unsafeNewsData } from "../news/rules";
 
 import type {
   AIProvider,
@@ -13,6 +14,7 @@ import {
   GEMINI_ANALYSIS_SYSTEM,
   GEMINI_ARTICLE_SCHEMA,
   articleInput,
+  modelData,
   GEMINI_ARTICLE_SYSTEM,
   GEMINI_MINIMAL_SCHEMA,
   GEMINI_MINIMAL_SYSTEM,
@@ -94,23 +96,8 @@ function usage(payload: Record<string, unknown>): AIUsage {
   };
 }
 
-function responseText(payload: Record<string, unknown>): string {
-  const candidates = payload.candidates;
-  if (!Array.isArray(candidates) || !candidates[0] || typeof candidates[0] !== "object") throw new AIProviderError("schema_invalid", false);
-  const content = (candidates[0] as Record<string, unknown>).content;
-  if (!content || typeof content !== "object") throw new AIProviderError("schema_invalid", false);
-  const parts = (content as Record<string, unknown>).parts;
-  if (!Array.isArray(parts)) throw new AIProviderError("schema_invalid", false);
-  const text = parts.flatMap((part) => {
-    if (!part || typeof part !== "object") return [];
-    const value = (part as Record<string, unknown>).text;
-    return typeof value === "string" ? [value] : [];
-  }).join("");
-  if (!text) throw new AIProviderError("schema_invalid", false);
-  return text;
-}
-
 async function generate<T>(systemInstruction: string, input: unknown, schema: unknown, parse: (value: unknown) => T): Promise<{ value: T; usage: AIUsage }> {
+  if (unsafeNewsData(input)) throw new AIProviderError("schema_invalid", false);
   const key = await apiKey();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -154,7 +141,7 @@ async function generate<T>(systemInstruction: string, input: unknown, schema: un
     }
     const payload = (await response.json()) as Record<string, unknown>;
     try {
-      return { value: parse(JSON.parse(responseText(payload))), usage: usage(payload) };
+      return { value: parse(modelData(payload)), usage: usage(payload) };
     } catch (error) {
       if (error instanceof AIProviderError) throw error;
       throw new AIProviderError("schema_invalid", false);

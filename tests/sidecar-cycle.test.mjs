@@ -30,7 +30,7 @@ for (const writerFailure of [false, true]) test("scheduled sidecar sends verifie
     if (url.pathname.endsWith("/ingest")) {
       const body = JSON.parse(init.body);
       if (body.action === "prepare") return Response.json({ status: "ok", result: { observed_posts: 0, tasks: [{ run_id: "run-1", revision_id: "rev-1", source: "fabriziorom", source_post_timestamp: "2026-08-09T13:00:00.000Z", caption: "Player A could join Club B" }] } });
-      if (body.action === "evidence") return Response.json({ result: [{ event_key: "fixture-event", assertions: [{ assertion_id: "stable-fixture-id", supported_claim: "Player A 可能加盟 Club B。" }] }] });
+      if (body.action === "evidence") return Response.json({ result: [{ event_key: "transfer|player a||club b||2026-summer", assertions: [{ assertion_id: "stable-fixture-id", supported_claim: "Player A 可能加盟 Club B。" }] }] });
       finalPayload = body;
       return Response.json({ status: "ok", result: { succeeded: 1 } });
     }
