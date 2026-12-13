@@ -8,6 +8,7 @@ type ExistingRawPost = {
   raw_post_id: string;
   content_hash: string | null;
   current_revision_id: string | null;
+  unavailable_at: string | null;
   caption_raw: string | null;
   media_type: string;
   source_permalink: string;
@@ -62,16 +63,18 @@ export async function upsertRawPosts(
 
   for (const post of posts) {
     const existing = await database
-      .prepare(`SELECT raw_post_id, content_hash, current_revision_id, caption_raw, media_type, source_permalink, source_published_at
+      .prepare(`SELECT raw_post_id, content_hash, current_revision_id, unavailable_at, caption_raw, media_type, source_permalink, source_published_at
         FROM raw_posts WHERE source = ? AND source_post_id = ? LIMIT 1`)
       .bind(post.source, post.id)
       .first<ExistingRawPost>();
     const contentHash = await buildRawPostContentHash(post);
     const rawPostId = existing?.raw_post_id ?? await stableRawPostId(post.source, post.id);
 
+    // A withdrawal can change availability without changing the revision or hash.
     const current = existing
-      ? requireSQL(database, "EXISTS (SELECT 1 FROM raw_posts WHERE raw_post_id=? AND current_revision_id IS ? AND content_hash IS ?)",
-        rawPostId, existing.current_revision_id, existing.content_hash)
+      ? requireSQL(database, `EXISTS (SELECT 1 FROM raw_posts WHERE raw_post_id=?
+          AND current_revision_id IS ? AND content_hash IS ? AND unavailable_at IS ?)`,
+        rawPostId, existing.current_revision_id, existing.content_hash, existing.unavailable_at)
       : requireSQL(database, "NOT EXISTS (SELECT 1 FROM raw_posts WHERE raw_post_id=?)", rawPostId);
     if (existing?.content_hash === contentHash && existing.current_revision_id) {
       const update = database.prepare(`UPDATE raw_posts SET

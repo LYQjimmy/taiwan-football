@@ -45,8 +45,7 @@ function d1(database) {
   };
 }
 
-async function call(database, pathname, { method = "GET", auth = token, body } = {}) {
-  const binding = d1(database);
+async function call(database, pathname, { method = "GET", auth = token, body, binding = d1(database) } = {}) {
   globalThis.__SITES_D1_TEST_DATABASE__ = binding;
   try {
     return await worker.fetch(new Request(`${productionUrl}${pathname}`, {
@@ -633,21 +632,22 @@ for (const [wording, visible] of [["Club B is interested in Player A.", false], 
   });
 }
 
-let pipeline;
-async function sitePipeline() {
-  if (!pipeline) {
+const siteModules = new Map();
+const sitePipeline = () => siteModule("lib/news/pipeline.server.ts");
+async function siteModule(entry) {
+  if (!siteModules.has(entry)) {
     const { build } = await import("vite");
     const bundle = await build({ configFile: false, logLevel: "silent",
       define: { "process.env": JSON.stringify({ GEMINI_API_KEY: "synthetic-model-canary" }) },
       plugins: [{ name: "local-server-only", resolveId(id) { if (id === "server-only") return "\0local-only"; },
         load(id) { if (id === "\0local-only") return "export {}"; } }],
       build: { write: false, minify: false, target: "es2022",
-        lib: { entry: path.join(root, "lib/news/pipeline.server.ts"), formats: ["es"] },
+        lib: { entry: path.join(root, entry), formats: ["es"] },
         rollupOptions: { external: ["cloudflare:workers"] } } });
     const code = bundle[0].output.find(item => item.type === "chunk" && item.isEntry).code;
-    pipeline = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
+    siteModules.set(entry, await import("data:text/javascript;base64," + Buffer.from(code).toString("base64")));
   }
-  return pipeline;
+  return siteModules.get(entry);
 }
 for (const route of ["site", "sidecar"]) for (const fault of ["writer", "revision"]) for (const material of [true, false]) {
   test(`R-06 ${route} ${fault} failure, material=${material}`, async t => {
@@ -1936,3 +1936,76 @@ test("TCS-011 a run ID alone does not authorize event merge history", async t =>
   assert.deepEqual(state(), before);
   assert.equal(db.prepare("SELECT count(*) n FROM event_merge_history").get().n, 0);
 });
+
+// Pause the observation after its read and before SQLite starts the raw-post
+// batch. The withdrawal commits separately, without changing revision or hash.
+for (const route of ["site", "sidecar"]) for (const revised of [false, true]) {
+  for (const mode of ["normal", "withdrawn", "withdrawn again"]) {
+    test(`F-R01 ${route} ${revised ? "revision" : "same content"}: ${mode}`, async t => {
+      const raw = await siteModule("lib/raw-posts.server.ts");
+      const { db, owner, draft, post, state } = await race(t);
+      assert.equal((await owner.finish(await draft(owner))).status, 200);
+      await visibility(db, true);
+      const read = () => db.prepare("SELECT * FROM raw_posts").get();
+      const original = read();
+      assert.equal(original.processed, 1);
+      const source = original.source;
+      const input = revised ? post(0, "Player A could join Club C.") : post(0);
+      if (mode === "withdrawn again") {
+        db.exec("UPDATE raw_posts SET unavailable_at='2026-08-16T00:00:00.000Z', processed=0");
+      }
+      t.mock.timers.tick(1000);
+      const observed = new Date().toISOString();
+      let atCommit;
+      const binding = interleave(db, /UPDATE raw_posts SET/, async () => {
+        if (mode !== "normal") {
+          assert.equal(await raw.markRawPostsUnavailable(source, [input.id], observed), 1);
+          assert.equal(read().unavailable_at, observed);
+          assert.equal(read().processed, 0);
+        }
+        assert.equal(read().current_revision_id, original.current_revision_id);
+        assert.equal(read().content_hash, original.content_hash);
+        atCommit = state();
+      });
+      let outcome;
+      if (route === "site") {
+        globalThis.__SITES_D1_TEST_DATABASE__ = binding;
+        try {
+          const [result] = await raw.upsertRawPosts([{ source, ...input }]);
+          outcome = result.revised ? "revised" : "observed";
+        } catch (error) {
+          outcome = error.message;
+        } finally { delete globalThis.__SITES_D1_TEST_DATABASE__; }
+      } else {
+        const { lease_token } = await (await call(db, "/api/internal/news-sidecar/state")).json();
+        const response = await call(db, "/api/internal/news-sidecar/ingest", { method: "POST", binding,
+          body: { action: "prepare", lease_token, sources: [source, "433"].map(name => ({
+            source: name, success: true, posts: name === source ? [input] : [],
+            next_cursor: null, possible_gap: false, error_class: null,
+          })) } });
+        outcome = response.status;
+      }
+      assert.ok(atCommit, "raw post batch was intercepted");
+      const current = read();
+      const revisions = db.prepare("SELECT count(*) n FROM raw_post_revisions").get().n;
+      if (mode !== "normal") {
+        const list = await (await call(db, "/api/news", { auth: null })).json();
+        assert.deepEqual({ unavailable: current.unavailable_at, processed: current.processed, revisions,
+          visible: list.articles.length, outcome }, { unavailable: observed, processed: 0, revisions: 1,
+          visible: 0, outcome: route === "site" ? "run_not_claimed" : 409 });
+        assert.deepEqual(state(), atCommit);
+        await visibility(db, false);
+        return;
+      }
+      assert.equal(outcome, route === "sidecar" ? 200 : revised ? "revised" : "observed");
+      assert.equal(current.unavailable_at, null);
+      assert.equal(current.last_seen_at, observed);
+      assert.equal(current.processed, revised ? 0 : 1);
+      assert.equal(revisions, revised ? 2 : 1);
+      assert.equal(current.current_revision_id !== original.current_revision_id, revised);
+      assert.equal(current.content_hash !== original.content_hash, revised);
+      assert.equal(versions(db), 1);
+      await visibility(db, !revised);
+    });
+  }
+}
