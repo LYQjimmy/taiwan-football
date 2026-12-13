@@ -1,6 +1,6 @@
 import "server-only";
 import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, type CitationOrigin } from "./public-snapshot";
-import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, supportedClaim } from "./article-evidence";
+import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, qualifiedExcerpt, supportedClaim } from "./article-evidence";
 
 import { PENDING_ARTICLE, PUBLIC_EVENT, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
 import { getD1 } from "../../db";
@@ -190,14 +190,15 @@ async function persistAssertions(database: D1Database, row: PendingRevision, run
 
 // A later edition can omit an established fact. Only a real citation in an
 // installed edition of this event can supply the historical comparison.
-async function loadTransferHistory(database: D1Database, existing: ExistingEvent, event: EventCandidateProposal) {
+async function loadCitedHistory(database: D1Database, existing: ExistingEvent, event: EventCandidateProposal) {
   type HistoricalClaim = AssertionForArticle & {
     caption_raw: string;
     revision_number: number;
+    current_revision_number: number;
     cited_text: string;
   };
   const history = await database.prepare(`SELECT s.assertion_id, s.source, s.subject_text, s.predicate,
-      s.object_text, s.modality, s.evidence_excerpt, v.caption_raw, r.revision_number,
+      s.object_text, s.modality, s.evidence_excerpt, v.caption_raw, r.revision_number, a.current_revision_number,
       json_extract(CASE WHEN json_valid(ae.supported_claim) THEN ae.supported_claim END, '$.text') AS cited_text
     ${evidenceRelations}
     JOIN article_evidence ae ON ae.assertion_id = s.assertion_id
@@ -215,11 +216,14 @@ async function loadTransferHistory(database: D1Database, existing: ExistingEvent
 
   // Recover omitted fields from older editions written before retention was
   // introduced. Never combine different editions to guess the current round.
+  const currentClaims: HistoricalClaim[] = [];
+  const identity = { ...event, to_club: publicClub(event) };
   let bidRevision: number | undefined;
   existing.bidEvidence = [];
   for (const item of history.results ?? []) {
-    const claim = supportedClaim(event, item, item.caption_raw);
+    const claim = supportedClaim(identity, item, item.caption_raw);
     if (!claim || claim.text !== item.cited_text) continue;
+    if (item.revision_number === item.current_revision_number) currentClaims.push(item);
     if (claim.facts.agreement_scope) existing.agreement_scope ??= claim.facts.agreement_scope;
     if (!claim.facts.bid_status) continue;
     bidRevision ??= item.revision_number;
@@ -227,6 +231,7 @@ async function loadTransferHistory(database: D1Database, existing: ExistingEvent
     existing.bid_status ??= claim.facts.bid_status;
     if (existing.bid_status === claim.facts.bid_status) existing.bidEvidence.push(item);
   }
+  return currentClaims;
 }
 
 async function stageEvent(database: D1Database, row: PendingRevision, event: EventCandidateProposal,
@@ -241,6 +246,11 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
   const eventId = existing?.event_id ?? crypto.randomUUID();
   const candidates = [...new Set(event.assertion_indexes)].flatMap(i => assertions[i] ? [assertions[i]] : []);
   const caption = row.caption_raw ?? "";
+  // A hypothetical or quoted outcome is neither a fact nor counterevidence.
+  // Hold the incoming run without attaching it to an approved edition.
+  const holdInput = { eventId, existing, blocked: true, publish: false, material: false, selected: [] };
+  if (candidates.length && candidates.every(a => qualifiedExcerpt(caption, a.evidence_excerpt))) return holdInput;
+  let currentClaims: Awaited<ReturnType<typeof loadCitedHistory>> | undefined;
   let comparison = event;
   if (existing && event.category === "transfer") {
     // A missing extraction label must not bypass a documented opposite bid
@@ -250,7 +260,7 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
       if (decisions.size === 1) comparison = { ...event, bid_status: [...decisions][0] ?? null };
     }
     if (differingFinalBids(existing.bid_status, comparison.bid_status) || !existing.bid_status || !existing.agreement_scope) {
-      await loadTransferHistory(database, existing, event);
+      currentClaims = await loadCitedHistory(database, existing, event);
     }
   }
   const { action, selected, conflicts } = assessPublication(existing, comparison, row.source_published_at, candidates, caption);
@@ -258,6 +268,24 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
   // input on its own processing run, without changing the current publication.
   if (action === "ignore") return { eventId, existing, blocked: false, publish: false, material: false, selected: [] };
   const blocked = needsReview || action === "conflict" || action === "review";
+  const material = existing && event.category === "transfer" && (
+    (event.transfer_outcome && event.transfer_outcome !== "pending" && event.transfer_outcome !== existing.transfer_outcome) ||
+    (existing.transfer_status && retainedProgress(existing, event) !== existing.transfer_status) ||
+    (event.bid_status && event.bid_status !== "none" && event.bid_status !== existing.bid_status) ||
+    (event.agreement_scope && event.agreement_scope !== "unknown" && event.agreement_scope !== existing.agreement_scope)
+  );
+  if (existing?.publishable && action !== "conflict" && (blocked || material)) {
+    // Compare the source itself against live claims in U, independently of
+    // the new model's labels. This comparison can only reject the new run.
+    // Require the entire report so a clipped sentence cannot mask a denial.
+    currentClaims ??= await loadCitedHistory(database, existing, event);
+    const identity = { ...event, to_club: publicClub(event) };
+    if (currentClaims.some(prior => {
+      if (prior.caption_raw === caption) return true;
+      const match = supportedClaim(identity, { ...prior, evidence_excerpt: caption }, caption);
+      return match?.text === prior.cited_text && match.excerpt.trim() === caption.trim();
+    })) return holdInput;
+  }
   const statements: D1PreparedStatement[] = [];
   if (!existing) {
     // Leave proposed facts unset until the article and event can be promoted together.
@@ -279,12 +307,6 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
         .bind(now, eventId),
     );
   }
-  const material = existing && event.category === "transfer" && (
-    (event.transfer_outcome && event.transfer_outcome !== "pending" && event.transfer_outcome !== existing.transfer_outcome) ||
-    (existing.transfer_status && retainedProgress(existing, event) !== existing.transfer_status) ||
-    (event.bid_status && event.bid_status !== "none" && event.bid_status !== existing.bid_status) ||
-    (event.agreement_scope && event.agreement_scope !== "unknown" && event.agreement_scope !== existing.agreement_scope)
-  );
   for (const [index, assertion] of selected.entries()) {
     const disputed = conflicts.has(assertion.assertion_id);
     const role = disputed ? "contradicting" : blocked ? "needs_review" : material ? "pending_revision" : !existing && index === 0 ? "primary" : "corroborating";

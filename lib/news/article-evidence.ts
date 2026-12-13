@@ -49,6 +49,19 @@ function plausibleName(value: string) {
 const denial = /\b(?:false|untrue|incorrect|inaccurate|fake|denied|denies|deny|disputes|disputed|refutes|refuted|retracts|retracted|withdrawn|unconfirmed|unverified|premature|debunked|not true|not correct|not confirmed|no truth|not the case|not accurate|not happening|not done|not agreed|did not|never happened|never agreed|isn['’]t true|didn['’]t|no agreement|no deal)\b|不實|有誤|否認|並非屬實|尚未證實/iu;
 const reference = /^(?:(?:this|that|the|these|those|such) (?:reports?|claims?|news|rumou?rs?|story|transfer|deal|agreement|move|bid)|this|that|it|they|he|she|both (?:clubs|parties)|sources?|correction|update|false|incorrect|no|not true|no deal|no agreement|no truth)\b|^(?:該|此|這則|上述|更正|不實)/iu;
 
+// A matched sentence can be the example being discussed, not a report.
+// Keep the quoted span and its neighbouring context, including a trailing
+// disclaimer. Do not let an unrelated passage elsewhere qualify every event.
+const nonReport = /\b(?:hypothetic(?:al(?:ly)?)?|counterfactual|fiction(?:al)?|fictitious|imaginary|imagine|suppose|what if|alternate universe|made[- ]up|simulation|satire|parody|for (?:example|illustration)|(?:mock|example|sample) (?:sentence|headline|report|scenario|announcement)|quote[ds]?|quoting|quotation|not (?:real|actual|a real report))\b|假設|假想|虛構|虚构|純屬示例|舉例|引用|模擬|模拟|並非事實/iu;
+
+export function qualifiedExcerpt(caption: string, excerpt: string) {
+  const start = caption.indexOf(excerpt);
+  if (start < 0 || !excerpt.trim()) return false;
+  const before = caption.slice(0, start).trim().split(/(?<=[.!?。！？])\s*/u).at(-1) ?? "";
+  const after = caption.slice(start + excerpt.length).replace(/^[.!?。！？\s]+/u, "").split(/[.!?。！？]/u, 1)[0];
+  return nonReport.test([before, excerpt, after].join(" ").normalize("NFKC"));
+}
+
 function disputedContext(parts: string[], index: number, parties: string[]) {
   const preceding = parts[index - 1] ?? "";
   if (/^(?:false report|fake news|unconfirmed|rumou?r only|correction|not true|更正|不實消息)[.!。！]?$/iu.test(preceding)) return true;
@@ -94,7 +107,8 @@ export function supportedClaim(event: Identity, assertion: QuotedAssertion, capt
       !parties.every(plausibleName)) return null;
   if (assertion.object_text && (!parties.includes(assertion.object_text) || assertion.object_text === assertion.subject_text)) return null;
   const excerpt = assertion.evidence_excerpt.trim();
-  if (!excerpt || caption.indexOf(excerpt) < 0 || caption.indexOf(excerpt) !== caption.lastIndexOf(excerpt)) return null;
+  if (!excerpt || caption.indexOf(excerpt) < 0 || caption.indexOf(excerpt) !== caption.lastIndexOf(excerpt) ||
+      qualifiedExcerpt(caption, excerpt)) return null;
   const parts = caption.split(/(?<=[.!?。！？])\s*/u).filter(Boolean);
   const names = new Map([["@p", player], ["@c", club], ["@t", competition]].filter((pair): pair is [string, string] => !!pair[1]));
   if (new Set(names.values()).size !== names.size || [...names.values()].some(n => /[@\r\n]/u.test(n))) return null;

@@ -1406,3 +1406,131 @@ for (const route of ["site", "sidecar"]) {
     test(`${id} intercepted ${route} ${attack}`, t => interceptedPublication(t, route, attack));
   }
 }
+
+// Phase 1B-3 review: a clipped quote must not change what the source asserted.
+for (const route of ["site", "sidecar"]) {
+  const joined = "Player A has joined Club B.";
+  for (const wording of [
+    "Hypothetical scenario. " + joined,
+    "Fictional story. " + joined,
+    "Example quote from a fan. " + joined,
+    "What if? " + joined,
+    joined + " This is just a hypothetical example.",
+    "以下為虛構情境。" + joined,
+  ]) test("C-R01 " + route + " holds a qualified completion: " + wording, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const result = await report(db, 1, "completed", { route, status: null, wording, excerpt: joined });
+    assert.equal(result.needsReview, 1);
+    assert.equal(versions(db), 0);
+    assert.deepEqual((await (await call(db, "/api/news")).json()).articles, []);
+  });
+
+  test("C-R01 " + route + " accepts a direct completion and rechecks its context on read", async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "completed", { route, status: null, wording: joined });
+    assert.equal(current(db).transfer_outcome, "completed");
+    await visibility(db, true);
+    db.exec("UPDATE raw_post_revisions SET caption_raw='Hypothetical scenario. ' || caption_raw");
+    await visibility(db, false);
+  });
+
+  const fee = { precision: "exact", amount: 70, base_fee: 65, add_ons: 5, currency: "EUR", wording: "€70m" };
+  for (const [label, fields] of [
+    ["fee", { transfer_fee: fee }],
+    ["term", { contract_length: "five years" }],
+    ["official", { transfer_status: "official", official_basis: "first_party_official" }],
+    ["proposition", { event_proposition: "Player A has signed a five-year deal." }],
+    ["outcome", { transfer_outcome: "completed" }],
+    ["bid", { bid_status: "accepted" }],
+    ["scope", { agreement_scope: "full_agreement" }],
+  ]) test("C-R02 " + route + " isolates an invented " + label + " on a compatible report", async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending", { route });
+    const state = () => ["news_events", "news_articles", "article_revisions", "article_evidence", "event_sources"]
+      .map(table => db.prepare("SELECT * FROM " + table).all());
+    const before = state();
+    const result = await report(db, 2, "pending", { route, feed: "433",
+      wording: "Player A and Club B have reached an agreement.",
+      transform(a) { Object.assign(a.event_candidates[0], fields); } });
+    assert.equal(result.needsReview, 1);
+    assert.deepEqual(state(), before);
+    await visibility(db, true);
+    assert.deepEqual((await (await call(db, "/api/news?source=433")).json()).articles, []);
+    db.exec("UPDATE raw_posts SET unavailable_at='now' WHERE source='fabriziorom'");
+    await visibility(db, false);
+  });
+
+  test("C-R02 " + route + " an invented term cannot mask genuine counterevidence", async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "completed", { route, status: null, wording: joined });
+    await report(db, 2, "collapsed", { route, feed: "433",
+      transform(a) { a.event_candidates[0].contract_length = "three years"; } });
+    assert.equal(conflicts(db), 1);
+    assert.equal(current(db).review_state, "needs_review");
+    assert.equal(versions(db), 1);
+    await visibility(db, false);
+  });
+
+  test("C-R02 " + route + " a clipped compatible sentence cannot mask denial", async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending", { route });
+    const excerpt = "Player A and Club B reached an agreement.";
+    await report(db, 2, "pending", { route, feed: "433", excerpt, wording: excerpt + " Club B denies it.",
+      transform(a) { a.event_candidates[0].transfer_fee = fee; } });
+    assert.equal(versions(db), 1);
+    await visibility(db, false);
+  });
+}
+
+for (const route of ["site", "sidecar"]) {
+  test("C-R01 " + route + " an imaginary completion is not counterevidence", async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "collapsed", { route });
+    const old = current(db);
+    const result = await report(db, 2, "completed", { route, status: null, feed: "433",
+      wording: "Hypothetical scenario. Player A has joined Club B." });
+    assert.equal(result.needsReview, 1);
+    assert.deepEqual(current(db), old);
+    assert.equal(conflicts(db), 0);
+    await visibility(db, true);
+  });
+
+  test("C-R02 " + route + " an invented term on a repeat of a multi-sentence post stays isolated", async t => {
+    const db = await migrations(); t.after(() => db.close());
+    const excerpt = "Player A could join Club B.";
+    const reportData = { route, status: "rumour", excerpt, wording: excerpt + " Talks are ongoing." };
+    await report(db, 1, "pending", reportData);
+    const result = await report(db, 2, "pending", { ...reportData, feed: "433",
+      transform(a) { a.event_candidates[0].contract_length = "five years"; } });
+    assert.equal(result.needsReview, 1);
+    assert.equal(versions(db), 1);
+    await visibility(db, true);
+  });
+
+  test("C-R02 " + route + " an invented term cannot suppress a material hold", async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "pending", { route });
+    await report(db, 2, "completed", { route, feed: "433", status: null,
+      transform(a) { a.event_candidates[0].contract_length = "five years"; } });
+    assert.equal(versions(db), 1);
+    assert.equal(current(db).transfer_outcome, "pending");
+    await visibility(db, false);
+  });
+}
+
+for (const route of ["site", "sidecar"]) test("C-R02 " + route + " protects a compatible appointment report", async t => {
+  const db = await migrations(); t.after(() => db.close());
+  const wording = "Club B appointed Player A as head coach.";
+  function appointment(a) {
+    Object.assign(a.event_candidates[0], { category: "personnel", to_club: null, transfer_status: null,
+      transfer_outcome: null, bid_status: null });
+    Object.assign(a.assertions[0], { assertion_type: "personnel", predicate: "appointed" });
+  }
+  await report(db, 1, "pending", { route, wording, transform: appointment });
+  await visibility(db, true);
+  const result = await report(db, 1, "pending", { route, wording, feed: "433",
+    transform(a) { appointment(a); a.event_candidates[0].contract_length = "five years"; } });
+  assert.equal(result.needsReview, 1);
+  assert.equal(versions(db), 1);
+  await visibility(db, true);
+});
