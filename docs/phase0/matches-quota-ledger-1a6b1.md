@@ -17,7 +17,7 @@ settlement and sidecar preflight are 1A-6b-2 and are **not** integrated here.
 - `lib/matches/quota.server.ts` — policy resolution, observation conversion,
   deterministic ids/digests, lease fencing, two-phase claim, settlement/replay,
   reconciliation and fail-closed errors (Mode A only).
-- `tests/matches/behavior/quota-ledger.test.mjs` — 75 local tests against
+- `tests/matches/behavior/quota-ledger.test.mjs` — 79 local tests against
   isolated `node:sqlite`, a fake clock and no provider calls.
 - `tests/matches/support/harness.mjs` — `quota` module, `LEDGER_MIGRATIONS`,
   optional migration list, D1 `batch()`/`run()` fidelity for
@@ -47,7 +47,7 @@ scope.
 | Q-09 | Pass | A later run with a new id grants after the old lease lapses; the same owner cannot mint a second envelope |
 | Q-10 | Pass | A denied claim is re-evaluated after budget frees up through a valid higher limit |
 | Q-11 | Pass | Another owner holding the lease gets `sync_in_progress` |
-| Q-12 | Pass | A denied catalog claim releases its lease; a denied fixtures claim keeps it (R-07) while the catalog envelope is open |
+| Q-12 | Pass | A refused claim releases the lease unless the owner still has an open envelope: a denied claim B keeps it (R-05/R-07) while the catalog envelope is open |
 | Q-13 | Pass | `consumed < requested` returns the unused units |
 | Q-14 | Pass | Same-payload replay under a live lease is a no-op |
 | Q-15 | Pass | `consumed > requested` applies nothing |
@@ -113,10 +113,12 @@ scope.
 
 Totals: **59 Pass, 0 Fail, 15 Deferred** (74 cases).
 
-### Review round (R-01–R-04)
+### Review round (R-01–R-06)
 
-Four security gaps from the PR #19 review are closed with explicit tests. They
-add assertions to existing cases rather than new rows in the matrix.
+Six security gaps from the PR #19 reviews are closed with explicit tests. They
+add assertions to existing cases rather than new rows in the matrix. R-05 and R-06
+were reproduced as failing tests first (the counterexamples below are the actual
+pre-fix results) and then fixed.
 
 | Gap | Test | Assertion |
 | --- | --- | --- |
@@ -124,11 +126,27 @@ add assertions to existing cases rather than new rows in the matrix.
 | R-02 stale-owner takeover | `R-02: a fixtures claim requires the open catalog envelope of the same run`; `R-02: A expires, B takes over, B expires, A still cannot claim another phase` | Phase B needs a `reserved`, `debited = 1` catalog envelope with the same owner/epoch/day/purpose (`phase_mismatch`, 409); A → B → B-expiry → A cannot claim again (`lease_lost`) and A's stale envelope stays unsettleable |
 | R-03 read/batch race | `R-03: the settlement idempotency key is runId + digest + live epoch`; `R-03: a takeover between the pre-flight read and the batch applies nothing` | The whole set must end settled with the live epoch, this `runId` and this digest inside the transaction (assertion table); a takeover forced with `beforeBatch` rolls the entire set back (`lease_lost`); same digest + different `runId` is `run_conflict`; a replay needs both |
 | R-04 invalid observations | `R-04: contradictory daily headers are unusable instead of clamped`; `R-04: an observation whose used exceeds its limit is rejected`; `R-04: a newer same-day counter regression is refused and re-opens nothing`; `R-04: a limit decrease overcommits, a limit increase legitimately re-opens` | `remaining > limit` yields `null`; `used > limit` is `observation_invalid`; wrong-day attribution is `day_mismatch`; a newer lower counter is refused; only a real limit rise clears `overcommitted` |
+| R-05 unpaired claim holds no lease | `R-05: an unpaired fixtures claim cannot keep a lease`; `R-05: a denied claim B keeps the lease while the catalog envelope is open` | Reproduced: a `phase_mismatch` fixtures claim left `owner-a`'s lease rows `00:01–00:21` and fenced out every other owner. Fixed by releasing the lease whenever the owner has **no open envelope**. The R-07 behaviour is preserved: a denied claim B keeps the lease while the catalog envelope is still open, and settlement releases it |
+| R-06 replay trust boundary | `R-06: a settled replay must reproduce the recorded plan and envelope`; `R-06: a settled catalog replay must not smuggle in a plan` | Reproduced: replays with the same `runId`/digest/`consumed` but a changed `planDigest`, `reportedItems` or `providerRemainingAfter` returned `ok: true`. Fixed by validating the recorded envelope on replay: plan digest, ordered prefix of the stored plan, consumed count and the recorded provider remainder (`plan_mismatch` / `consumed_mismatch` / `run_conflict`), and a settled catalog replay may not carry a plan. The caller-supplied digest is an idempotency key, not proof of payload identity |
 
 Migration `0005` also has a metadata test: the snapshot must carry both ledger
 tables and the assertion guard, and the hand-written trigger must still be the
 only one in the file, so a later `drizzle-kit generate` cannot silently recreate
 the table and drop the trigger.
+
+### Recorded 1A-6b-2 acceptance conditions
+
+The governance design records four binding conditions for the sidecar/ingest
+round (G-04–G-07); they are **not** implemented here:
+
+- an anomalous quota observation is never downgraded to a network failure and
+  allowed through;
+- Ingest computes the canonical digest itself instead of trusting a supplied
+  value;
+- every fetch reads a live trusted clock (quota day, lease deadline, pacing,
+  `observed_at`);
+- the final run / competition-state / ledger batch is atomic and guarded as one
+  transaction.
 
 ## G-01–G-03
 
@@ -140,9 +158,11 @@ the table and drop the trigger.
   a zero-row transition is reported as an error without recording spent quota.
 - **G-02** — settlement idempotency is keyed by `runId` **and** payload digest at
   the reservation level; the same pair replays, the same digest for a different
-  `runId` is `run_conflict`. This is the Ledger's own replay rule; replaying an
-  Ingest *response* is a 1A-6b-2 concern. Missing/empty `quota` arrays belong to
-  ingest and are deferred to 1A-6b-2.
+  `runId` is `run_conflict`. A replay is accepted only when it also reproduces
+  the recorded envelope fields (R-06), because the digest is supplied by the
+  caller and is an idempotency key, not proof of payload identity. This is the
+  Ledger's own replay rule; replaying an Ingest *response* is a 1A-6b-2 concern,
+  where G-05 requires Ingest to compute the canonical digest itself.
 - **G-03** — an expired lease blocks further claims and settlements and refunds
   nothing; a take-over also fences the old owner's envelope out of its second
   phase. Global pacing, the football-data-only path and per-fetch guards are
@@ -150,10 +170,10 @@ the table and drop the trigger.
 
 ## Validation
 
-- `node --test tests/matches/behavior/quota-ledger.test.mjs` — 75 tests pass.
+- `node --test tests/matches/behavior/quota-ledger.test.mjs` — 79 tests pass.
 - `node scripts/check-local.mjs` — all steps green: existing tests 305 pass /
-  1 skip (Phase 1B-3 baseline preserved), matches behaviour 223 pass, tooling
-  25 pass (553 pass, 1 skip in total).
+  1 skip (Phase 1B-3 baseline preserved), matches behaviour 227 pass, tooling
+  25 pass (557 pass, 1 skip in total; the previous 553 cases are unchanged).
 - `npx tsc --noEmit --incremental false` — clean.
 - A green local/mock run is **not** production acceptance.
 

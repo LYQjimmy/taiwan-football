@@ -1624,6 +1624,144 @@ test("R-04: a limit decrease overcommits, a limit increase legitimately re-opens
   }, LEDGER_MIGRATIONS));
 
 /* -------------------------------------------------------------------------- */
+/* R-05 / R-06 (second review round)                                          */
+/* -------------------------------------------------------------------------- */
+
+test("R-05: an unpaired fixtures claim cannot keep a lease", () =>
+  withDatabase(async (database) => {
+    const items = planOf(2);
+    const orphan = await claim(database, {
+      phase: "fixtures",
+      requested: 2,
+      planItems: items,
+      planDigest: await quota.derivePlanDigest("api_football", DAY, items),
+    });
+    assert.equal(orphan.granted, false);
+    assert.equal(orphan.reason, "phase_mismatch");
+    assert.equal(countRows(database.sqlite, "quota_reservations"), 0);
+
+    // There is no catalog envelope to settle, so the refused claim must not
+    // leave a lease that blocks every other owner for the TTL.
+    assert.equal(lease(database), undefined);
+
+    const other = await claim(database, { ownerToken: "owner-b", now: at("00:02") });
+    assert.equal(other.granted, true);
+  }, LEDGER_MIGRATIONS));
+
+test("R-05: a denied claim B keeps the lease while the catalog envelope is open", () =>
+  withDatabase(async (database) => {
+    const capPolicy = policy({ caps: { schedule: 1, retry: 0, manual: 0 } });
+    const catalog = await claim(database, { policy: capPolicy });
+    assert.equal(catalog.granted, true);
+
+    const denied = await fixturesClaim(database, { count: 2, policy: capPolicy });
+    assert.equal(denied.granted, false);
+    assert.equal(denied.reason, "cap_exceeded");
+    assert.notEqual(lease(database), undefined);
+
+    // Another owner stays fenced out while claim A still has to settle.
+    const blocked = await claim(database, { ownerToken: "owner-b", now: at("00:02") });
+    assert.equal(blocked.granted, false);
+    assert.equal(blocked.reason, "sync_in_progress");
+
+    const settled = await settle(database, [envelope(catalog)]);
+    assert.equal(settled.ok, true);
+    assert.equal(lease(database), undefined);
+  }, LEDGER_MIGRATIONS));
+
+test("R-06: a settled replay must reproduce the recorded plan and envelope", () =>
+  withDatabase(async (database) => {
+    const catalog = await claim(database);
+    assert.equal(catalog.granted, true);
+    const items = planOf(3);
+    const fixtures = await fixturesClaim(database, { count: 3 });
+    assert.equal(fixtures.granted, true);
+
+    const settled = await fixturesEnvelope(fixtures, items, 2, {
+      providerRemainingAfter: 50,
+    });
+    const pass = { runId: "run-1", payloadDigest: "digest-1" };
+    const first = await settle(database, [settled], pass);
+    assert.equal(first.ok, true);
+    assert.equal(ledger(database).used, 2);
+    // The catalog envelope is still open, so the lease stays live for replays.
+    assert.notEqual(lease(database), undefined);
+    const stored = reservation(database, fixtures.reservationId);
+    assert.equal(stored.settlement_digest, "digest-1");
+    assert.equal(stored.provider_remaining_after, 50);
+
+    const exact = await settle(database, [settled], pass);
+    assert.equal(exact.ok, true);
+    assert.equal(exact.results[0].replayed, true);
+
+    // Same runId + digest + consumed, but another plan. A caller-supplied
+    // digest is an idempotency key, not proof that the payload is unchanged.
+    const changedPlan = await settle(
+      database,
+      [{
+        ...settled,
+        planDigest: await quota.derivePlanDigest("api_football", DAY, [
+          { leagueId: 9, season: 2026 },
+          { leagueId: 8, season: 2026 },
+        ]),
+      }],
+      pass,
+    );
+    assert.equal(changedPlan.ok, false);
+    assert.equal(changedPlan.code, "plan_mismatch");
+
+    // Same key and digest, but the reported items are not the settled prefix.
+    const changedItems = await settle(
+      database,
+      [{ ...settled, reportedItems: [items[0], { leagueId: 999, season: 2026 }] }],
+      pass,
+    );
+    assert.equal(changedItems.ok, false);
+    assert.equal(changedItems.code, "plan_mismatch");
+
+    // Same key and digest, but the recorded provider remainder changed.
+    const changedRemaining = await settle(
+      database,
+      [{ ...settled, providerRemainingAfter: 51 }],
+      pass,
+    );
+    assert.equal(changedRemaining.ok, false);
+    assert.equal(changedRemaining.code, "run_conflict");
+
+    // Nothing was re-applied by the refused replays.
+    assert.equal(ledger(database).used, 2);
+    assert.equal(ledger(database).reserved, CATALOG_UNITS);
+    const after = reservation(database, fixtures.reservationId);
+    assert.equal(after.state, "settled");
+    assert.equal(after.consumed, 2);
+    assert.equal(after.provider_remaining_after, 50);
+  }, LEDGER_MIGRATIONS));
+
+test("R-06: a settled catalog replay must not smuggle in a plan", () =>
+  withDatabase(async (database) => {
+    const catalog = await claim(database);
+    await fixturesClaim(database, { count: 2 });
+
+    const pass = { runId: "run-1", payloadDigest: "digest-1" };
+    const first = await settle(database, [envelope(catalog)], pass);
+    assert.equal(first.ok, true);
+    assert.notEqual(lease(database), undefined);
+
+    const withPlan = await settle(
+      database,
+      [{
+        ...envelope(catalog),
+        planDigest: await quota.derivePlanDigest("api_football", DAY, planOf(2)),
+        reportedItems: planOf(2),
+      }],
+      pass,
+    );
+    assert.equal(withPlan.ok, false);
+    assert.equal(withPlan.code, "plan_mismatch");
+    assert.equal(ledger(database).used, 1);
+  }, LEDGER_MIGRATIONS));
+
+/* -------------------------------------------------------------------------- */
 /* Migration 0005 (additive) and the acceptance matrix                        */
 /* -------------------------------------------------------------------------- */
 

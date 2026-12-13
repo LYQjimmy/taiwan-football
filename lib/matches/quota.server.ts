@@ -1472,15 +1472,15 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
       now,
       requestDigest,
     ),
-    // A denied catalog claim that leaves no open envelope must not keep the
-    // lease. A denied fixtures claim keeps it (R-07): either the catalog
-    // envelope is still open and must be settled, or the run is in a state
-    // that a retry — not a new owner — has to resolve.
+    // A refused claim that leaves no open envelope for this owner must not keep
+    // the lease: otherwise an unpaired fixtures claim (R-05) or a denied
+    // catalog claim blocks every other owner for the whole TTL. A denied
+    // fixtures claim whose catalog envelope is still open keeps the lease
+    // (R-07), because that envelope still has to be settled by this owner.
     database.prepare(`
       DELETE FROM pipeline_leases
       WHERE lease_name = ?
         AND owner_token = ?
-        AND ? = 'catalog'
         AND NOT EXISTS (
           SELECT 1 FROM quota_reservations
           WHERE owner_token = ? AND state = 'reserved'
@@ -1488,7 +1488,6 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
     `).bind(
       QUOTA_LEASE_NAME,
       input.ownerToken,
-      input.phase,
       input.ownerToken,
     ),
     database.prepare(`
@@ -1718,6 +1717,79 @@ function parseStoredPlan(row: QuotaReservationRow): QuotaPlanItem[] {
   return normalizePlanItems(parsed);
 }
 
+/**
+ * R-06: `payloadDigest` is supplied by the caller, so it is an idempotency key,
+ * not proof that the payload is unchanged. A replay is accepted only when it
+ * also reproduces the envelope that was recorded at settlement: the consumed
+ * count, the plan digest, the reported items (the ordered prefix of the stored
+ * plan) and, when asserted, the provider remainder. The stored row stays
+ * authoritative either way; nothing is re-applied.
+ */
+function assertReplayMatchesReservation(
+  row: QuotaReservationRow,
+  envelope: QuotaSettlementEnvelope,
+): void {
+  if (row.consumed !== envelope.consumed) {
+    throw new QuotaInputError(
+      "consumed_mismatch",
+      "replay consumed differs from the settled envelope",
+    );
+  }
+
+  if (row.phase === "catalog") {
+    if (
+      (envelope.planDigest && envelope.planDigest.length > 0) ||
+      (envelope.reportedItems && envelope.reportedItems.length > 0)
+    ) {
+      throw new QuotaInputError(
+        "plan_mismatch",
+        "a settled catalog envelope has no plan to replay",
+      );
+    }
+  } else {
+    if (!envelope.planDigest || envelope.planDigest !== row.plan_digest) {
+      throw new QuotaInputError(
+        "plan_mismatch",
+        "replay planDigest does not match the settled plan",
+      );
+    }
+    const storedPlan = parseStoredPlan(row);
+    const reported = normalizeReportedPlanItems(envelope.reportedItems);
+    if (reported.length !== envelope.consumed) {
+      throw new QuotaInputError(
+        "consumed_mismatch",
+        "consumed must equal the number of reported items",
+      );
+    }
+    if (reported.length > storedPlan.length) {
+      throw new QuotaInputError(
+        "plan_mismatch",
+        "reported items exceed the settled plan",
+      );
+    }
+    if (
+      canonicalPlanItems(reported) !==
+      canonicalPlanItems(storedPlan.slice(0, reported.length))
+    ) {
+      throw new QuotaInputError(
+        "plan_mismatch",
+        "reported items are not the ordered prefix that was settled",
+      );
+    }
+  }
+
+  if (
+    envelope.providerRemainingAfter !== undefined &&
+    envelope.providerRemainingAfter !== null &&
+    envelope.providerRemainingAfter !== row.provider_remaining_after
+  ) {
+    throw new QuotaInputError(
+      "run_conflict",
+      "replay providerRemainingAfter differs from the settled envelope",
+    );
+  }
+}
+
 function validateSettlementEnvelope(
   row: QuotaReservationRow,
   envelope: QuotaSettlementEnvelope,
@@ -1761,12 +1833,8 @@ function validateSettlementEnvelope(
           "settled row has no ledger application",
         );
       }
-      if (row.consumed !== envelope.consumed) {
-        throw new QuotaInputError(
-          "consumed_mismatch",
-          "replay consumed differs from the settled envelope",
-        );
-      }
+      // R-06: matching the caller's digest is not enough; see the helper.
+      assertReplayMatchesReservation(row, envelope);
       return { replayed: true };
     }
     if (row.run_id === input.runId || row.settlement_digest === input.payloadDigest) {

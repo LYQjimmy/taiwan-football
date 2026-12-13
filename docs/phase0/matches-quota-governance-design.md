@@ -17,6 +17,7 @@ The branch also contains the earlier base `d400ef827257f5ecbba69e19081be2abaff5a
 | v2 | R-01 `/status` formula; R-02 reservation idempotency, replay, lost response, conflicting parameters, cross-instance use; R-03 used / reserved / external separation, no aggregate-only release, purpose-counter reconciliation, limit decrease; R-04 two-phase claim (catalog then exact plan) and bootstrap, subrequest recount for every path; R-05 cross-instance lease, global pacing, fixed required-season set before any reduction. §9/§11 arithmetic and cron limits corrected; API-Football and football-data policies separated; test matrix extended. |
 | v3 | R-06 `/status` arithmetic unified (`requests.current` is used, headers are remaining); R-07 lease fencing and joint lease+reservation validation, no re-acquisition after expiry, Claim B denial still settles A, `counter_mismatch` guard, settlement atomicity and replay under a valid epoch, zero HTTP calls vs zero billable requests; R-08 no automatic reclamation of abnormal reservations in 1A-6b, lease expiry never refunds; R-09 `external_upper` as a conservative upper bound with monotonic observations and an explicit guarantee boundary. Mode A only; cross-day settlement, zero-overlap seasons, plan↔result mapping and per-path caps made explicit. |
 | v4 (errata) | No design expansion. Adds the binding 1A-6b acceptance conditions G-01–G-03 (zero-row `UPDATE` is not a rollback; full-ingest idempotency with no ungoverned bypass; cross-round pacing, football-data-only path and per-fetch lease/subrequest guards), unifies the settlement-replay, cross-day and counting vocabulary, and renumbers the provisional ledger migration to `0005` (`0004` is reserved for the Codex historical snapshot). |
+| v5 (errata) | No design expansion. Records the binding **1A-6b-2** acceptance conditions G-04–G-07: an anomalous quota observation is never downgraded to a network failure; Ingest computes the canonical digest itself; every fetch reads a live trusted clock; and the final run/competition/ledger batch is guarded as one transaction. Also fixes the replay trust boundary: a caller-supplied digest is an idempotency key, not proof that the payload is unchanged. |
 
 ## Errata — mandatory 1A-6b acceptance conditions (G-01–G-03)
 
@@ -78,6 +79,45 @@ the batch still commits. Therefore:
   (only `/status` is in this class).
 * *Zero provider HTTP calls* — no `fetch()` at all. It implies zero billable
   requests; the converse is false.
+
+### Errata v5 — mandatory 1A-6b-2 acceptance conditions (G-04–G-07)
+
+These are acceptance conditions for the sidecar/ingest round. Like G-01–G-03
+they are testable and block 1A-6b-2 sign-off. None of them expands this round's
+scope (the ledger core and its tests).
+
+**G-04 — an anomalous quota observation is not a network failure.**
+A sample that is internally contradictory (`used > limit`, `remaining > limit`),
+attributed to the wrong UTC day, or a newer same-day counter regression is an
+*invalid observation* (`observation_invalid` / `day_mismatch`), not a transient
+error. The sidecar must fail closed for that claim: no unclaimed provider call,
+no retry classified as a network failure, and no fallback to
+`quota_observation_degraded` or "proceed on the ledger". Only a genuinely
+unreachable `/status` may take the degraded path, and only when a same-day
+ledger row already exists (Q-36/Q-37).
+
+**G-05 — Ingest computes the canonical digest itself.**
+The settlement `payloadDigest` must be derived by Ingest from the canonical
+payload it is about to send — runId, every envelope, `consumed`, `planDigest`,
+the reported item prefix and `providerRemainingAfter` — through one shared
+canonicalization function. It is never an opaque caller/field value that is
+trusted as proof of payload identity. The Ledger additionally re-derives the
+plan from `plan_items` and compares the recorded envelope fields on replay
+(R-06); the digest remains an idempotency key only.
+
+**G-06 — every fetch uses a live trusted clock.**
+The quota day, lease deadline, pacing window and `observed_at` must be read from
+a live clock at the moment of the operation, not cached at run start or supplied
+by the caller. A clock skew and a run crossing `00:00 UTC` are detected before
+the claim and before each fetch.
+
+**G-07 — the final batch is one guarded transaction.**
+The last settlement batch — run row, `competition_sync_state` and the Ledger
+envelopes — must be atomic and guarded like the Ledger settlement: an
+in-transaction assertion that rolls back on any partial or raced set, and no
+`succeeded` run unless every envelope ended settled with `ledger_applied_at`.
+A post-commit row-count check is not sufficient (G-01). Fixture chunks committed
+by earlier batches stay outside that guarantee and must be reported `partial`.
 
 ---
 
@@ -853,6 +893,14 @@ applies no counter twice; the same `runId` with another digest is
 request is `lease_lost` and applies nothing. A `state = 'settled'` row without
 `ledger_applied_at` is invalid and never counts as a successful settlement.
 
+The digest is supplied by the caller, so matching it is necessary but **not
+sufficient** (R-06): a replay must also reproduce the envelope recorded at
+settlement — the same `consumed`, the same plan digest, reported items that are
+the settled ordered prefix of the stored plan, and the recorded
+`providerRemainingAfter` when one is asserted. Otherwise it is refused
+(`consumed_mismatch` / `plan_mismatch` / `run_conflict`) and nothing is
+re-applied. Ingest's own canonical computation of the digest is G-05.
+
 **Atomicity.** Settlement statements are appended to the **same final batch**
 as `fixture_sync_runs` and `competition_sync_state`. Since a `db.batch()` is one
 transaction and one query against the D1 50-query limit, ledger and run
@@ -1365,7 +1413,7 @@ Mocked `fetch`, fake clock, `node:sqlite` with the same schema.
 | Q-09 | Caller retries with a **new** id after a lost response | second grant if budget allows (documented caller rule: never mint a new id on retry) |
 | Q-10 | Denied claim retried after budget frees up through a valid higher limit | re-evaluated and may grant (denials are not persisted) |
 | Q-11 | Claim while another owner holds the lease | `sync_in_progress`; 0 provider calls |
-| Q-12 | Claim denied after the lease was taken | lease released in the same batch |
+| Q-12 | Claim denied after the lease was taken | lease released in the same batch **unless** the owner still has an open envelope: a denied claim B keeps it while the catalog envelope is open (R-05/R-07), and an unpaired fixtures claim releases it |
 
 ### Settlement and the no-release rule (R-02, R-03, R-07, R-08)
 
@@ -1427,7 +1475,7 @@ Mocked `fetch`, fake clock, `node:sqlite` with the same schema.
 | Q-57 | Owner A's lease expires, B takes over, B's lease then expires, A tries its second phase | denied `lease_lost`; A's stale envelope keeps the old epoch and stays unsettleable (R-02) |
 | Q-58 | New owner takes over; old reservation is settled by the old owner | `409 lease_lost`; nothing applied; reservation stays `reserved` |
 | Q-59 | Claim B denied after claim A granted | A still settles `consumed = 1`; lease not released by the denial; B's units never debited |
-| Q-60 | Settlement replayed while the lease is still valid and the same epoch, with the same `runId` **and** digest | idempotent no-op; `ledger_applied_at` set once; a different `runId` with the same digest is `run_conflict` (R-03) |
+| Q-60 | Settlement replayed while the lease is still valid, same epoch, `runId`, digest **and recorded envelope** (`consumed`, plan digest, reported prefix, provider remainder) | idempotent no-op; `ledger_applied_at` set once; a different `runId` with the same digest is `run_conflict`, and a changed envelope under the same key is refused (R-03/R-06) |
 | Q-61 | Settlement replayed after the lease expired | `409 lease_lost`; no second application; row stays `settled` with its original `consumed` |
 | Q-62 | Payload reports an item not in `plan_items` | `409 plan_mismatch`; no settlement |
 | Q-63 | Payload reports a non-prefix subset (gap in the middle) | `409 plan_mismatch`; no settlement |
@@ -1506,8 +1554,9 @@ Catalog caching and general monitoring are 1A-6c.
    (zero-row guarded `UPDATE`, replay with a changed epoch, replay with a
    changed digest, missing `quota`, football-data-only pacing, lease-deadline
    guard), and the review-round checks for the whole-set settlement assertion,
-   the A→B→B→A takeover, and invalid/wrong-day observations; existing behaviour
-   suites, `check-local`, `tsc --noEmit`, defect list. A green mock run is not
+   the A→B→B→A takeover, invalid/wrong-day observations, the unpaired-claim
+   lease release, and replay envelope verification; existing behaviour suites,
+   `check-local`, `tsc --noEmit`, defect list. A green mock run is not
    production acceptance.
 
 1A-6c (separate): `/leagues` daily cache, drift dashboards, retention for
