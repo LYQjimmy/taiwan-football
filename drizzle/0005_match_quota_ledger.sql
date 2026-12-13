@@ -36,6 +36,11 @@ CREATE TABLE `quota_ledger` (
         OR "quota_ledger"."used" + "quota_ledger"."reserved" + "quota_ledger"."external_upper" = 0)
 );
 --> statement-breakpoint
+CREATE TABLE `quota_ledger_assertions` (
+	`id` integer PRIMARY KEY NOT NULL,
+	CONSTRAINT "quota_ledger_assertions_no_rows_check" CHECK(1 = 0)
+);
+--> statement-breakpoint
 CREATE TABLE `quota_reservations` (
 	`reservation_id` text PRIMARY KEY NOT NULL,
 	`provider` text NOT NULL,
@@ -85,7 +90,9 @@ CREATE INDEX `quota_reservations_day_idx` ON `quota_reservations` (`provider`,`q
 -- G-01: the reservation transition and its ledger application are one atomic
 -- step. A settled row can never exist without `ledger_applied_at`; if the
 -- ledger row is missing the whole batch aborts instead of committing a success
--- state that only a post-commit row-count check would notice.
+-- state that only a post-commit row-count check would notice. Drizzle metadata
+-- does not model triggers, so this statement is hand-written and asserted by
+-- tests/matches/behavior/quota-ledger.test.mjs.
 CREATE TRIGGER `quota_reservations_apply_settlement`
 AFTER UPDATE OF `state` ON `quota_reservations`
 FOR EACH ROW

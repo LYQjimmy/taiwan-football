@@ -53,6 +53,8 @@ export type QuotaErrorCode =
   | "plan_mismatch"
   | "consumed_mismatch"
   | "day_mismatch"
+  | "observation_invalid"
+  | "phase_mismatch"
   | "quota_required"
   | "run_conflict"
   | "reservation_conflict"
@@ -83,6 +85,8 @@ const STATUS_BY_CODE: Record<QuotaErrorCode, number> = {
   plan_mismatch: 409,
   consumed_mismatch: 409,
   day_mismatch: 409,
+  observation_invalid: 409,
+  phase_mismatch: 409,
   quota_required: 400,
   run_conflict: 409,
   reservation_conflict: 409,
@@ -173,6 +177,31 @@ function addMilliseconds(instant: string, milliseconds: number): string {
 
 function endOfQuotaDay(quotaDay: string): string {
   return `${quotaDay}T23:59:59.999Z`;
+}
+
+/**
+ * An observation belongs to the UTC day in which it was taken. Attributing a
+ * newer sample to another day would let a wrong-day counter re-open capacity.
+ */
+function assertObservationDay(
+  observation: QuotaObservation,
+  quotaDay: string,
+): void {
+  if (observation.observedAt.slice(0, 10) !== quotaDay) {
+    throw new QuotaInputError(
+      "day_mismatch",
+      "observation.observedAt is not on the observation quota day",
+    );
+  }
+}
+
+function isAssertionFailure(error: unknown): boolean {
+  const cause =
+    error instanceof QuotaStoreError
+      ? (error as Error & { cause?: unknown }).cause
+      : error;
+  const message = cause instanceof Error ? cause.message : String(cause ?? "");
+  return /quota_ledger_assertions/.test(message);
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -414,6 +443,14 @@ export function observationFromStatus(
   if (limit === null || limit <= 0) {
     throw new QuotaInputError("quota_unknown", "requests.limit_day is missing or unparsable");
   }
+  if (used > limit) {
+    // `current` above `limit_day` cannot be a real daily counter. Rejecting it
+    // is safer than storing a negative remaining or re-opening capacity.
+    throw new QuotaInputError(
+      "observation_invalid",
+      "requests.current exceeds requests.limit_day",
+    );
+  }
   return { used, limit, observedAt, source: "status" };
 }
 
@@ -435,11 +472,19 @@ export function observationFromDailyHeaders(
   };
   const remaining = toInteger(read("x-ratelimit-requests-remaining"));
   const limit = toInteger(read("x-ratelimit-requests-limit"));
-  if (remaining === null || limit === null || limit <= 0 || remaining < 0) {
+  if (
+    remaining === null ||
+    limit === null ||
+    limit <= 0 ||
+    remaining < 0 ||
+    remaining > limit
+  ) {
+    // `remaining > limit` is internally contradictory (it implies negative
+    // usage). Treat the header as unusable instead of clamping it to zero.
     return null;
   }
   return {
-    used: Math.max(0, limit - remaining),
+    used: limit - remaining,
     limit,
     observedAt,
     source: "header",
@@ -452,6 +497,12 @@ export function normalizeObservation(input: QuotaObservation): QuotaObservation 
   }
   if (input.limit !== null && !isPositiveSafeInteger(input.limit)) {
     throw new QuotaInputError("quota_unknown", "observation.limit must be null or positive");
+  }
+  if (input.limit !== null && input.used > input.limit) {
+    throw new QuotaInputError(
+      "observation_invalid",
+      "observation.used must not exceed observation.limit",
+    );
   }
   if (
     input.source !== "status" &&
@@ -782,6 +833,10 @@ function observationUpdateStatement(
     WHERE provider = ? AND quota_day = ?
       AND ? = 1
       AND (observed_at IS NULL OR ? > observed_at)
+      -- A newer sample may not report fewer provider requests than an older
+      -- sample on the same UTC day. That is an unexplained regression, not a
+      -- rollover, and it must not re-open capacity.
+      AND (provider_used IS NULL OR ? >= provider_used)
   `).bind(
     observation?.used ?? null,
     observation?.limit ?? null,
@@ -797,6 +852,36 @@ function observationUpdateStatement(
     provider,
     quotaDay,
     observation ? 1 : 0,
+    observation?.observedAt ?? null,
+    observation?.used ?? null,
+  );
+}
+
+/**
+ * A same-day counter regression is rejected as an error, not silently treated
+ * as stale. The assertion insert only matches when the sample is newer than
+ * the stored observation yet lower than the stored provider count, which makes
+ * the CHECK fail and rolls the whole batch back.
+ */
+function observationAssertionStatement(
+  database: D1Database,
+  provider: QuotaProvider,
+  quotaDay: string,
+  observation: QuotaObservation | null,
+): D1PreparedStatement {
+  return database.prepare(`
+    INSERT INTO quota_ledger_assertions (id)
+    SELECT 1 FROM quota_ledger
+    WHERE provider = ? AND quota_day = ?
+      AND ? = 1
+      AND provider_used IS NOT NULL
+      AND ? < provider_used
+      AND ? > COALESCE(observed_at, '')
+  `).bind(
+    provider,
+    quotaDay,
+    observation ? 1 : 0,
+    observation?.used ?? null,
     observation?.observedAt ?? null,
   );
 }
@@ -865,24 +950,38 @@ export async function recordQuotaObservation(
     throw new QuotaInputError("quota_policy_invalid", "football_data policy must be rate_only");
   }
 
+  assertObservationDay(observation, quotaDay);
+
   const database = await resolveDatabase(input.database);
   const bootstrapSource = observation.limit !== null ? observation.source : "claim";
-  const results = await runBatch(database, [
-    observationLedgerInsertStatement(
-      database,
-      provider,
-      quotaDay,
-      input.policy.enforcement,
-      observation.limit ?? input.policy.limitTotal,
-      bootstrapSource,
-    ),
-    observationUpdateStatement(database, provider, quotaDay, observation, now),
-    database
-      .prepare("SELECT * FROM quota_ledger WHERE provider = ? AND quota_day = ?")
-      .bind(provider, quotaDay),
-  ]);
+  let results: D1Result<Record<string, unknown>>[];
+  try {
+    results = await runBatch(database, [
+      observationLedgerInsertStatement(
+        database,
+        provider,
+        quotaDay,
+        input.policy.enforcement,
+        observation.limit ?? input.policy.limitTotal,
+        bootstrapSource,
+      ),
+      observationUpdateStatement(database, provider, quotaDay, observation, now),
+      observationAssertionStatement(database, provider, quotaDay, observation),
+      database
+        .prepare("SELECT * FROM quota_ledger WHERE provider = ? AND quota_day = ?")
+        .bind(provider, quotaDay),
+    ]);
+  } catch (error) {
+    if (isAssertionFailure(error)) {
+      throw new QuotaInputError(
+        "observation_invalid",
+        "a newer observation reported an unexplained same-day counter regression",
+      );
+    }
+    throw error;
+  }
 
-  const row = resultRows<QuotaLedgerRow>(results[2])[0];
+  const row = resultRows<QuotaLedgerRow>(results[3])[0];
   if (!row) {
     throw new QuotaStoreError("quota ledger row missing after observation");
   }
@@ -1037,6 +1136,9 @@ export async function claimQuota(input: QuotaClaimInput): Promise<QuotaClaimResu
       if (/UNIQUE constraint failed: quota_reservations\.owner_token/.test(message)) {
         return denial("reservation_conflict");
       }
+      if (isAssertionFailure(error)) {
+        return denial("observation_invalid");
+      }
       return denial("quota_store_unavailable");
     }
     throw error;
@@ -1078,14 +1180,25 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
   if (!input.ownerToken || typeof input.ownerToken !== "string" || input.ownerToken.length > 200) {
     throw new QuotaInputError("quota_policy_invalid", "ownerToken is required");
   }
-  const quotaDay = assertQuotaDay(input.quotaDay);
   const now = assertInstant(input.now ?? new Date().toISOString(), "now");
+  const quotaDay = assertQuotaDay(input.quotaDay);
+  // R-01: a new reservation always belongs to the current UTC day. A run that
+  // started before 00:00 UTC must not claim under the old day, and a caller
+  // cannot mint reservations for a past or future day. Cross-day settlement of
+  // an existing envelope stays legal (settleQuota does not apply this rule).
+  if (quotaDay !== now.slice(0, 10)) {
+    throw new QuotaInputError(
+      "quota_day_boundary",
+      "a new claim must use the current UTC quota day",
+    );
+  }
   if (!isPositiveSafeInteger(input.requested)) {
     throw new QuotaInputError("quota_policy_invalid", "requested must be a positive integer");
   }
   const observation = input.observation
     ? normalizeObservation(input.observation)
     : null;
+  if (observation) assertObservationDay(observation, quotaDay);
 
   let planItems: QuotaPlanItem[] | null = null;
   let planItemsJson: string | null = null;
@@ -1167,6 +1280,7 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
       observation,
       now,
     ),
+    observationAssertionStatement(database, input.provider, quotaDay, observation),
     counterSelfCheckStatement(database, input.provider, quotaDay),
     leaseStatement(database, input.ownerToken, now, expiresAt),
     database.prepare(`
@@ -1174,6 +1288,41 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
       FROM pipeline_leases
       WHERE lease_name = ?
     `).bind(QUOTA_LEASE_NAME),
+    // R-02: an owner token that still holds an *open* envelope minted under a
+    // lease that is no longer live lost its spending right. Count those
+    // envelopes so the claim is refused even if this call took over the lease
+    // again. Settled envelopes are history, not a spending right.
+    database.prepare(`
+      SELECT COUNT(*) AS stale
+      FROM quota_reservations
+      WHERE owner_token = ?
+        AND state = 'reserved'
+        AND lease_epoch <> (
+          SELECT acquired_at FROM pipeline_leases
+          WHERE lease_name = ? AND owner_token = ? AND expires_at > ?
+        )
+    `).bind(input.ownerToken, QUOTA_LEASE_NAME, input.ownerToken, now),
+    // Do not let a stale owner keep (and block with) a lease it can never use.
+    // Only an open envelope counts: a settled one no longer consumes anything.
+    database.prepare(`
+      DELETE FROM pipeline_leases
+      WHERE lease_name = ?
+        AND owner_token = ?
+        AND EXISTS (
+          SELECT 1 FROM quota_reservations r
+          WHERE r.owner_token = ?
+            AND r.state = 'reserved'
+            AND r.lease_epoch <> (
+              SELECT p.acquired_at FROM pipeline_leases p WHERE p.lease_name = ?
+            )
+        )
+    `).bind(QUOTA_LEASE_NAME, input.ownerToken, input.ownerToken, QUOTA_LEASE_NAME),
+    database.prepare(`
+      SELECT reservation_id, lease_epoch, state, debited
+      FROM quota_reservations
+      WHERE owner_token = ? AND provider = ? AND quota_day = ? AND purpose = ?
+        AND phase = 'catalog'
+    `).bind(input.ownerToken, input.provider, quotaDay, input.purpose),
     database.prepare(`
       INSERT INTO quota_reservations (
         reservation_id, provider, quota_day, purpose, phase, owner_token,
@@ -1190,6 +1339,26 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
         AND EXISTS (
           SELECT 1 FROM pipeline_leases
           WHERE lease_name = ? AND owner_token = ? AND expires_at > ?
+        )
+        -- A fixtures claim is the second phase of a specific run: it must
+        -- pair with the live, open catalog envelope of the same owner,
+        -- provider, day and purpose. A direct fixtures claim is refused.
+        AND (
+          ? = 'catalog'
+          OR EXISTS (
+            SELECT 1 FROM quota_reservations c
+            WHERE c.owner_token = ?
+              AND c.provider = ?
+              AND c.quota_day = ?
+              AND c.purpose = ?
+              AND c.phase = 'catalog'
+              AND c.state = 'reserved'
+              AND c.debited = 1
+              AND c.lease_epoch = (
+                SELECT acquired_at FROM pipeline_leases
+                WHERE lease_name = ? AND owner_token = ? AND expires_at > ?
+              )
+          )
         )
         AND (
           enforcement = 'rate_only'
@@ -1224,6 +1393,14 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
       reservationExpiresAt,
       input.provider,
       quotaDay,
+      QUOTA_LEASE_NAME,
+      input.ownerToken,
+      now,
+      input.phase,
+      input.ownerToken,
+      input.provider,
+      quotaDay,
+      input.purpose,
       QUOTA_LEASE_NAME,
       input.ownerToken,
       now,
@@ -1330,14 +1507,24 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
   ];
 
   const results = await runBatch(database, statements);
-  const leaseUpsert = resultRows<LeaseRow>(results[3])[0] ?? null;
-  const leaseDiagnostic = resultRows<LeaseRow>(results[4])[0] ?? null;
-  const insertChanges = affectedRows(results[5]);
-  const debitChanges = affectedRows(results[6]);
-  const markChanges = affectedRows(results[7]);
-  const reservation = resultRows<QuotaReservationRow>(results[9])[0] ?? null;
-  const ledgerRow = resultRows<QuotaLedgerRow>(results[10])[0] ?? null;
-  const liveLease = resultRows<LeaseRow>(results[11])[0] ?? null;
+  const leaseUpsert = resultRows<LeaseRow>(results[4])[0] ?? null;
+  const leaseDiagnostic = resultRows<LeaseRow>(results[5])[0] ?? null;
+  const staleCount = Number(
+    (resultRows<{ stale: number }>(results[6])[0] ?? { stale: 0 }).stale,
+  );
+  const catalogPair =
+    resultRows<{
+      reservation_id: string;
+      lease_epoch: string;
+      state: string;
+      debited: number;
+    }>(results[8])[0] ?? null;
+  const insertChanges = affectedRows(results[9]);
+  const debitChanges = affectedRows(results[10]);
+  const markChanges = affectedRows(results[11]);
+  const reservation = resultRows<QuotaReservationRow>(results[13])[0] ?? null;
+  const ledgerRow = resultRows<QuotaLedgerRow>(results[14])[0] ?? null;
+  const liveLease = resultRows<LeaseRow>(results[15])[0] ?? null;
   const ledgerView = ledgerRow
     ? toQuotaLedgerView(ledgerRow, input.policy.safetyBuffer)
     : undefined;
@@ -1407,7 +1594,18 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
     };
   }
 
-  // No reservation row. Distinguish a lease refusal from a quota refusal.
+  // No reservation row. Distinguish a lost spending right from a lease refusal
+  // or a phase/order violation.
+  if (staleCount > 0) {
+    // R-02: the owner already holds an envelope minted under a lease that was
+    // taken over. Taking the lease again must not restore consumption; the
+    // stale envelope keeps its epoch and the lease is released above.
+    return denial("lease_lost", {
+      reservationId,
+      leaseKind: "self",
+      ledger: ledgerView,
+    });
+  }
   if (!leaseUpsert) {
     const leaseKind = leaseDiagnostic
       ? leaseDiagnostic.owner_token === input.ownerToken
@@ -1420,6 +1618,21 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
         : "sync_in_progress",
       { reservationId, leaseKind, ledger: ledgerView },
     );
+  }
+  if (input.phase === "fixtures") {
+    const paired =
+      catalogPair !== null &&
+      liveLease !== null &&
+      catalogPair.lease_epoch === liveLease.acquired_at &&
+      catalogPair.state === "reserved" &&
+      catalogPair.debited === 1;
+    if (!paired) {
+      return denial("phase_mismatch", {
+        reservationId,
+        leaseKind: "self",
+        ledger: ledgerView,
+      });
+    }
   }
 
   return denial(denialReasonFromLedger(ledgerRow, input), {
@@ -1538,7 +1751,10 @@ function validateSettlementEnvelope(
   }
 
   if (row.state === "settled") {
-    if (row.settlement_digest === input.payloadDigest) {
+    // G-02: the idempotency key is runId + payload digest. A replay must match
+    // both; neither a new run reusing another run's reservation (same digest,
+    // different runId) nor a changed payload under the same run is accepted.
+    if (row.settlement_digest === input.payloadDigest && row.run_id === input.runId) {
       if (!row.ledger_applied_at) {
         throw new QuotaInputError(
           "quota_store_unavailable",
@@ -1553,10 +1769,10 @@ function validateSettlementEnvelope(
       }
       return { replayed: true };
     }
-    if (row.run_id === input.runId) {
+    if (row.run_id === input.runId || row.settlement_digest === input.payloadDigest) {
       throw new QuotaInputError(
         "run_conflict",
-        "the same runId arrived with a different payload digest",
+        "runId and payload digest do not both match the settled envelope",
       );
     }
     throw new QuotaInputError("reservation_closed", "the reservation is already settled");
@@ -1607,6 +1823,111 @@ function validateSettlementEnvelope(
     );
   }
   return { replayed: false };
+}
+
+/**
+ * The settlement batch is one transaction: an assertion failure rolls back
+ * every transition. Re-read the pre-state to return a precise refusal reason.
+ * If the re-read itself fails, the answer stays a fail-closed 500.
+ */
+async function diagnoseSettlementFailure(
+  database: D1Database,
+  input: QuotaSettlementInput,
+  now: string,
+  owner: string,
+): Promise<QuotaSettlementFailure> {
+  try {
+    const lease = await database.prepare(`
+      SELECT owner_token, acquired_at, expires_at
+      FROM pipeline_leases
+      WHERE lease_name = ? AND owner_token = ? AND expires_at > ?
+    `).bind(QUOTA_LEASE_NAME, owner, now).first<LeaseRow>();
+    if (!lease) {
+      return settlementFailure(
+        "lease_lost",
+        "the settlement batch was refused: the lease is no longer live",
+      );
+    }
+
+    const placeholders = input.envelopes.map(() => "?").join(", ");
+    const rows = (await database.prepare(`
+      SELECT reservation_id, owner_token, lease_epoch, quota_day, state,
+             consumed, ledger_applied_at, settlement_digest, run_id
+      FROM quota_reservations
+      WHERE reservation_id IN (${placeholders})
+    `).bind(...input.envelopes.map((envelope) => envelope.reservationId))
+      .all<QuotaReservationRow>()).results ?? [];
+    const byId = new Map(rows.map((row) => [row.reservation_id, row]));
+
+    // Ownership, epoch and day come first for the whole set: a set refused
+    // because one envelope lost its live epoch must answer `lease_lost`, not a
+    // storage failure for another envelope's unapplied transition.
+    for (const envelope of input.envelopes) {
+      const row = byId.get(envelope.reservationId);
+      if (!row) {
+        return settlementFailure(
+          "reservation_not_found",
+          "the reservation disappeared during settlement",
+          envelope.reservationId,
+        );
+      }
+      if (row.owner_token !== owner || row.lease_epoch !== lease.acquired_at) {
+        return settlementFailure(
+          "lease_lost",
+          "the reservation lease epoch is no longer live",
+          envelope.reservationId,
+        );
+      }
+      if (row.quota_day !== envelope.quotaDay) {
+        return settlementFailure(
+          "day_mismatch",
+          "payload day does not match the reservation day",
+          envelope.reservationId,
+        );
+      }
+    }
+
+    for (const envelope of input.envelopes) {
+      const row = byId.get(envelope.reservationId) as QuotaReservationRow;
+      if (row.state !== "settled") continue;
+      if (
+        row.run_id === input.runId &&
+        row.settlement_digest === input.payloadDigest &&
+        row.consumed === envelope.consumed
+      ) {
+        continue;
+      }
+      if (
+        row.run_id === input.runId ||
+        row.settlement_digest === input.payloadDigest
+      ) {
+        return settlementFailure(
+          "run_conflict",
+          "runId and payload digest do not both match the settled envelope",
+          envelope.reservationId,
+        );
+      }
+      return settlementFailure(
+        "reservation_closed",
+        "the reservation was settled by another run",
+        envelope.reservationId,
+      );
+    }
+
+    // Every row matched its lease and is still open, so the guarded transition
+    // was refused for a non-lease reason (for example the missing ledger row
+    // that G-01 injects). That is a storage/invariant failure, not a loss.
+    return settlementFailure(
+      "quota_store_unavailable",
+      "the guarded settlement transition did not apply",
+      input.envelopes[0]?.reservationId,
+    );
+  } catch {
+    return settlementFailure(
+      "quota_store_unavailable",
+      "the settlement batch failed and its state could not be re-read",
+    );
+  }
 }
 
 export async function settleQuota(
@@ -1762,6 +2083,50 @@ async function settleQuotaInternal(
     ));
   }
 
+  // In-transaction assertion: the complete envelope set must end settled with
+  // this runId, this digest and the live epoch. A zero-row guarded UPDATE is
+  // not a rollback (G-01), so this statement turns any partial or raced set
+  // into a CHECK failure that aborts and rolls back the whole batch. Replays
+  // are included, because a replay after a takeover must not be reported as
+  // success either.
+  const expectedRows = input.envelopes
+    .map(() => "SELECT ? AS reservation_id, ? AS quota_day, ? AS consumed")
+    .join(" UNION ALL ");
+  statements.push(database.prepare(`
+    INSERT INTO quota_ledger_assertions (id)
+    SELECT 1
+    WHERE EXISTS (
+      SELECT 1 FROM (${expectedRows}) AS expected
+      WHERE NOT EXISTS (
+        SELECT 1 FROM quota_reservations r
+        WHERE r.reservation_id = expected.reservation_id
+          AND r.owner_token = ?
+          AND r.quota_day = expected.quota_day
+          AND r.consumed = expected.consumed
+          AND r.state = 'settled'
+          AND r.ledger_applied_at IS NOT NULL
+          AND r.settlement_digest = ?
+          AND r.run_id = ?
+          AND r.lease_epoch = (
+            SELECT acquired_at FROM pipeline_leases
+            WHERE lease_name = ? AND owner_token = ? AND expires_at > ?
+          )
+      )
+    )
+  `).bind(
+    ...input.envelopes.flatMap((envelope) => [
+      envelope.reservationId,
+      envelope.quotaDay,
+      envelope.consumed,
+    ]),
+    owner,
+    input.payloadDigest,
+    input.runId,
+    QUOTA_LEASE_NAME,
+    owner,
+    now,
+  ));
+
   // Re-read every row inside the same batch. The settlement trigger has
   // already applied the ledger and written `ledger_applied_at` for each new
   // transition, so a zero-row transition cannot masquerade as success.
@@ -1805,7 +2170,16 @@ async function settleQuotaInternal(
       )
   `).bind(QUOTA_LEASE_NAME, owner, owner));
 
-  const results = await runBatch(database, statements);
+  let results: D1Result<Record<string, unknown>>[];
+  try {
+    results = await runBatch(database, statements);
+  } catch (error) {
+    if (!(error instanceof QuotaStoreError)) throw error;
+    // The batch is one transaction, so a failed assertion means nothing was
+    // applied. Re-read the state to answer with the precise refusal reason
+    // instead of a generic 500; a partial commit is impossible.
+    return await diagnoseSettlementFailure(database, input, now, owner);
+  }
 
   for (const [reservationId, index] of transitionIndex) {
     const changes = affectedRows(results[index]);

@@ -155,16 +155,36 @@ export async function createTestDatabase(migrations = MIGRATIONS) {
   }
 
   const d1 = {
+    // Test-only interleaving hooks. A caller that read its pre-state and then
+    // calls `batch()` can be raced here: `beforeBatch` runs after that read and
+    // before the batch opens its transaction, which is exactly the window a
+    // second instance would use to take a lease over. `beforeStatement` runs
+    // inside the transaction before statement `index`. Both hooks fire once
+    // and are then cleared, so a retry inside a hook is not re-entered.
+    beforeBatch: null,
+    beforeStatement: null,
     prepare(sql) {
       return statement(sqlite, sql, []);
     },
     // Real D1 batches are atomic; mirror that so partial ingest failures are
     // observable in the same way they would be in production.
     async batch(list) {
+      if (typeof d1.beforeBatch === "function") {
+        const hook = d1.beforeBatch;
+        d1.beforeBatch = null;
+        await hook();
+      }
       sqlite.exec("BEGIN");
       try {
         const results = [];
-        for (const item of list) results.push(await item.run());
+        for (const [index, item] of list.entries()) {
+          if (typeof d1.beforeStatement === "function") {
+            const hook = d1.beforeStatement;
+            d1.beforeStatement = null;
+            await hook(index, item);
+          }
+          results.push(await item.run());
+        }
         sqlite.exec("COMMIT");
         return results;
       } catch (error) {

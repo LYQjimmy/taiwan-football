@@ -1,25 +1,28 @@
 # Phase 1A-6b-1 — quota ledger core status
 
-Branch: `feature/matches-p1a6b1` (based on `b45153b`, the merge of PR #16).
+Branch: `feature/matches-p1a6b1`, merged with the `development` baseline at
+`30342aa` (PR #18 / Phase 1B-3) before this review round.
 Scope: **ledger, reservations and leases only**. The claim endpoint, ingest
 settlement and sidecar preflight are 1A-6b-2 and are **not** integrated here.
 
 ## What was added
 
-- `drizzle/0005_match_quota_ledger.sql` — additive `quota_ledger` and
-  `quota_reservations` tables, indexes, checks and the
-  `quota_reservations_apply_settlement` trigger (G-01). `0000`–`0004` are
+- `drizzle/0005_match_quota_ledger.sql` — additive `quota_ledger`,
+  `quota_reservations` and `quota_ledger_assertions` tables, indexes, checks and
+  the `quota_reservations_apply_settlement` trigger (G-01). `0000`–`0004` are
   untouched.
-- `db/schema.ts` — `quotaLedger` and `quotaReservations` Drizzle definitions.
+- `db/schema.ts` — `quotaLedger`, `quotaReservations` and
+  `quotaLedgerAssertions` Drizzle definitions.
 - `drizzle/meta/0005_snapshot.json` and `_journal.json` entry.
 - `lib/matches/quota.server.ts` — policy resolution, observation conversion,
   deterministic ids/digests, lease fencing, two-phase claim, settlement/replay,
   reconciliation and fail-closed errors (Mode A only).
-- `tests/matches/behavior/quota-ledger.test.mjs` — 64 local tests against
+- `tests/matches/behavior/quota-ledger.test.mjs` — 75 local tests against
   isolated `node:sqlite`, a fake clock and no provider calls.
 - `tests/matches/support/harness.mjs` — `quota` module, `LEDGER_MIGRATIONS`,
-  optional migration list, and D1 `batch()`/`run()` fidelity for
-  `SELECT`/`RETURNING` results.
+  optional migration list, D1 `batch()`/`run()` fidelity for
+  `SELECT`/`RETURNING` results, and one-shot `beforeBatch`/`beforeStatement`
+  hooks for deterministic interleaving tests.
 
 No production policy is enabled: `100/day` and `60/20/10/10` appear only as test
 fixtures. No deploy, remote migration, cron change or provider request was made.
@@ -38,11 +41,11 @@ scope.
 | Q-03 | Pass | Two claims of 20 against 30 grant exactly one |
 | Q-04 | Pass | Same-id replay returns the grant and debits once |
 | Q-05 | Pass | Same id with a different `requested` is `reservation_conflict` |
-| Q-06 | Pass | Different purpose/day is 409; a different provider fails closed as `quota_not_applicable` |
+| Q-06 | Pass | Different purpose is 409; a past/future day is a `quota_day_boundary` stop (R-01); a different provider fails closed as `quota_not_applicable` |
 | Q-07 | Pass | Different owner cannot claim or settle the same id |
 | Q-08 | Pass | Lost-response retry returns the original grant |
 | Q-09 | Pass | A later run with a new id grants after the old lease lapses; the same owner cannot mint a second envelope |
-| Q-10 | Pass | A denied claim is re-evaluated after budget frees up |
+| Q-10 | Pass | A denied claim is re-evaluated after budget frees up through a valid higher limit |
 | Q-11 | Pass | Another owner holding the lease gets `sync_in_progress` |
 | Q-12 | Pass | A denied catalog claim releases its lease; a denied fixtures claim keeps it (R-07) while the catalog envelope is open |
 | Q-13 | Pass | `consumed < requested` returns the unused units |
@@ -65,7 +68,7 @@ scope.
 | Q-30 | Pass | A limit rise re-opens capacity without rewriting history |
 | Q-31 | Pass | A UTC rollover starts a clean row and keeps the old day |
 | Q-32 | Pass | A stale observation changes no field |
-| Q-33 | Pass | An older-day observation only touches that day's row |
+| Q-33 | Pass | An observation attributed to the wrong UTC day is `day_mismatch` (R-04) |
 | Q-34 | Pass | `counter_mismatch` denies claims |
 | Q-35 | Pass | The first claim creates the day row and grants |
 | Q-36 | Deferred | Sidecar preflight: `/status` unreachable with no same-day row |
@@ -110,26 +113,47 @@ scope.
 
 Totals: **59 Pass, 0 Fail, 15 Deferred** (74 cases).
 
+### Review round (R-01–R-04)
+
+Four security gaps from the PR #19 review are closed with explicit tests. They
+add assertions to existing cases rather than new rows in the matrix.
+
+| Gap | Test | Assertion |
+| --- | --- | --- |
+| R-01 quota-day attribution | `R-01: a claim for a past or future UTC day is refused`; `R-01: a run crossing midnight claims on the new day and settles the old one` | A claim may only mint a reservation for the current UTC day (`quota_day_boundary`, HTTP 200) and writes no row; an envelope claimed at 23:59 still settles on day D after midnight, while the new day starts its own row |
+| R-02 stale-owner takeover | `R-02: a fixtures claim requires the open catalog envelope of the same run`; `R-02: A expires, B takes over, B expires, A still cannot claim another phase` | Phase B needs a `reserved`, `debited = 1` catalog envelope with the same owner/epoch/day/purpose (`phase_mismatch`, 409); A → B → B-expiry → A cannot claim again (`lease_lost`) and A's stale envelope stays unsettleable |
+| R-03 read/batch race | `R-03: the settlement idempotency key is runId + digest + live epoch`; `R-03: a takeover between the pre-flight read and the batch applies nothing` | The whole set must end settled with the live epoch, this `runId` and this digest inside the transaction (assertion table); a takeover forced with `beforeBatch` rolls the entire set back (`lease_lost`); same digest + different `runId` is `run_conflict`; a replay needs both |
+| R-04 invalid observations | `R-04: contradictory daily headers are unusable instead of clamped`; `R-04: an observation whose used exceeds its limit is rejected`; `R-04: a newer same-day counter regression is refused and re-opens nothing`; `R-04: a limit decrease overcommits, a limit increase legitimately re-opens` | `remaining > limit` yields `null`; `used > limit` is `observation_invalid`; wrong-day attribution is `day_mismatch`; a newer lower counter is refused; only a real limit rise clears `overcommitted` |
+
+Migration `0005` also has a metadata test: the snapshot must carry both ledger
+tables and the assertion guard, and the hand-written trigger must still be the
+only one in the file, so a later `drizzle-kit generate` cannot silently recreate
+the table and drop the trigger.
+
 ## G-01–G-03
 
 - **G-01** — the settlement trigger aborts the batch if the ledger row is
   missing, so `state = 'settled'` cannot commit without `ledger_applied_at`;
-  guarded mutations are checked from batch results, and a zero-row transition is
-  reported as an error without recording spent quota.
-- **G-02** — settlement idempotency is keyed by `runId` + payload digest at the
-  reservation level; the same digest replays, a different digest for the same
-  `runId` is `run_conflict`. Missing/empty `quota` arrays belong to ingest and
-  are deferred to 1A-6b-2.
+  a single in-batch `INSERT … WHERE EXISTS` assertion additionally aborts the
+  whole set unless every envelope ended settled with the live epoch, this
+  `runId` and this digest; guarded mutations are checked from batch results, and
+  a zero-row transition is reported as an error without recording spent quota.
+- **G-02** — settlement idempotency is keyed by `runId` **and** payload digest at
+  the reservation level; the same pair replays, the same digest for a different
+  `runId` is `run_conflict`. This is the Ledger's own replay rule; replaying an
+  Ingest *response* is a 1A-6b-2 concern. Missing/empty `quota` arrays belong to
+  ingest and are deferred to 1A-6b-2.
 - **G-03** — an expired lease blocks further claims and settlements and refunds
-  nothing. Global pacing, the football-data-only path and per-fetch guards are
+  nothing; a take-over also fences the old owner's envelope out of its second
+  phase. Global pacing, the football-data-only path and per-fetch guards are
   sidecar behaviour and deferred to 1A-6b-2.
 
 ## Validation
 
-- `node --test tests/matches/behavior/quota-ledger.test.mjs` — 64 tests pass.
-- `node scripts/check-local.mjs` — all steps green: existing tests 183 pass /
-  1 skip (baseline preserved), matches behaviour 212 pass, tooling 25 pass
-  (420 pass, 1 skip in total).
+- `node --test tests/matches/behavior/quota-ledger.test.mjs` — 75 tests pass.
+- `node scripts/check-local.mjs` — all steps green: existing tests 305 pass /
+  1 skip (Phase 1B-3 baseline preserved), matches behaviour 223 pass, tooling
+  25 pass (553 pass, 1 skip in total).
 - `npx tsc --noEmit --incremental false` — clean.
 - A green local/mock run is **not** production acceptance.
 

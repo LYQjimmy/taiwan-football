@@ -628,3 +628,20 @@ export const quotaReservations = sqliteTable(
     ),
   ],
 );
+
+// In-transaction assertion primitive (G-01). `db.batch()` rolls back on an
+// error, not on a statement that matches zero rows, so a guarded settlement
+// appends `INSERT INTO quota_ledger_assertions (id) SELECT 1 WHERE <invalid>`.
+// The CHECK rejects the insert only when the complete envelope set is invalid,
+// which aborts the whole batch instead of committing a partial settlement.
+// The table is intentionally never populated.
+export const quotaLedgerAssertions = sqliteTable(
+  "quota_ledger_assertions",
+  {
+    id: integer("id").primaryKey(),
+  },
+  // `1 = 0` is deliberate: no row can ever satisfy it, so any INSERT that
+  // produces a row aborts the enclosing batch. The column exists only because
+  // a SQLite table needs one.
+  () => [check("quota_ledger_assertions_no_rows_check", sql`1 = 0`)],
+);

@@ -1359,11 +1359,11 @@ Mocked `fetch`, fake clock, `node:sqlite` with the same schema.
 | Q-03 | Two claims of 20 against 30 available, interleaved | exactly one granted |
 | Q-04 | Replay the same claim (same id, same inputs) | same grant; `reserved` debited once |
 | Q-05 | Same id, different `requested` | `409 reservation_conflict`; no debit |
-| Q-06 | Same id, different `purpose` / `provider` / `quota_day` | `409`; no debit |
+| Q-06 | Same id, different `purpose` / `provider`; claim for a past/future `quota_day` | `409`; no debit. A non-current UTC day is a `quota_day_boundary` stop with no row (R-01) |
 | Q-07 | Same id, different `ownerToken` | `409`; no debit; no settlement possible |
 | Q-08 | Lost response, caller retries with the same id | same grant; one debit |
 | Q-09 | Caller retries with a **new** id after a lost response | second grant if budget allows (documented caller rule: never mint a new id on retry) |
-| Q-10 | Denied claim retried after budget frees up | re-evaluated and may grant (denials are not persisted) |
+| Q-10 | Denied claim retried after budget frees up through a valid higher limit | re-evaluated and may grant (denials are not persisted) |
 | Q-11 | Claim while another owner holds the lease | `sync_in_progress`; 0 provider calls |
 | Q-12 | Claim denied after the lease was taken | lease released in the same batch |
 
@@ -1396,7 +1396,7 @@ Mocked `fetch`, fake clock, `node:sqlite` with the same schema.
 | Q-30 | Limit rises from 100 to 150 | capacity re-opens; no historical rewrite |
 | Q-31 | Header/flags a day rollover (used decreases) | new day row; previous day not credited |
 | Q-32 | Stale observation (older `observed_at`) | discarded in full; `provider_used`, `limit_total`, `external_upper`, `overcommitted` all unchanged |
-| Q-33 | Observation attributed to the previous UTC day | applied to that day's row only; never gates today's claim |
+| Q-33 | Observation whose `observed_at` belongs to another UTC day than the row it is attributed to | rejected (`day_mismatch`); never gates or re-opens either day (R-04) |
 | Q-34 | `counter_mismatch` injected | claims denied with `quota_counter_mismatch` |
 
 ### Ordering, bootstrap, budget (R-04, R-05)
@@ -1424,10 +1424,10 @@ Mocked `fetch`, fake clock, `node:sqlite` with the same schema.
 | --- | --- | --- |
 | Q-55 | `/status` with `limit_day = 100`, `current = 12` | `provider_used = 12`, `remaining = 88`; no expression computes `limit − current` as "used" |
 | Q-56 | Header `remaining = 40`, `limit = 100` | `provider_used = 60`; `external_upper = max(0, 60 − used)` |
-| Q-57 | Old owner retries a claim **after** its lease expired and a new owner took over | denied; `lease_expired`/`sync_in_progress`; the old envelope keeps the old epoch and cannot be re-debited |
+| Q-57 | Owner A's lease expires, B takes over, B's lease then expires, A tries its second phase | denied `lease_lost`; A's stale envelope keeps the old epoch and stays unsettleable (R-02) |
 | Q-58 | New owner takes over; old reservation is settled by the old owner | `409 lease_lost`; nothing applied; reservation stays `reserved` |
 | Q-59 | Claim B denied after claim A granted | A still settles `consumed = 1`; lease not released by the denial; B's units never debited |
-| Q-60 | Settlement replayed while the lease is still valid and the same epoch | idempotent no-op; `ledger_applied_at` set once |
+| Q-60 | Settlement replayed while the lease is still valid and the same epoch, with the same `runId` **and** digest | idempotent no-op; `ledger_applied_at` set once; a different `runId` with the same digest is `run_conflict` (R-03) |
 | Q-61 | Settlement replayed after the lease expired | `409 lease_lost`; no second application; row stays `settled` with its original `consumed` |
 | Q-62 | Payload reports an item not in `plan_items` | `409 plan_mismatch`; no settlement |
 | Q-63 | Payload reports a non-prefix subset (gap in the middle) | `409 plan_mismatch`; no settlement |
@@ -1496,7 +1496,8 @@ Catalog caching and general monitoring are 1A-6c.
    `sync_in_progress`, `lease_lost`, `lease_expired`, `subrequest_budget_exhausted`,
    `catalog_unavailable`, `catalog_incomplete`, `no_required_seasons`,
    `plan_mismatch`, `consumed_mismatch`, `day_mismatch`, `quota_required`,
-   `run_conflict`, `reservation_conflict`, `reservation_closed`;
+   `run_conflict`, `reservation_conflict`, `reservation_closed`,
+   `phase_mismatch`, `observation_invalid`;
    map per §8 and §10.
 7. **Policy configuration** — per-provider `enforcement`, fractional caps with
    the 60/20/10/10 example in tests only, and the preflight check that the caps
@@ -1504,8 +1505,10 @@ Catalog caching and general monitoring are 1A-6c.
 8. **Tests and validation** — Q-01–Q-74 plus explicit G-01–G-03 checks
    (zero-row guarded `UPDATE`, replay with a changed epoch, replay with a
    changed digest, missing `quota`, football-data-only pacing, lease-deadline
-   guard), existing behaviour suites, `check-local`, `tsc --noEmit`, defect
-   list. A green mock run is not production acceptance.
+   guard), and the review-round checks for the whole-set settlement assertion,
+   the A→B→B→A takeover, and invalid/wrong-day observations; existing behaviour
+   suites, `check-local`, `tsc --noEmit`, defect list. A green mock run is not
+   production acceptance.
 
 1A-6c (separate): `/leagues` daily cache, drift dashboards, retention for
 `quota_reservations`, and any schedule/tiering change.

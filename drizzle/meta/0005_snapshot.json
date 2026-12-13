@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "c27f3063-c9fc-40ca-bb3d-0a92781f1e8b",
+  "id": "93262512-e0ba-4fa7-b88a-6551b73ff22c",
   "prevId": "4b83a82e-e714-4aa0-b0e3-572ca3bba749",
   "tables": {
     "article_evidence": {
@@ -1905,6 +1905,28 @@
         "quota_ledger_daily_limit_check": {
           "name": "quota_ledger_daily_limit_check",
           "value": "\"quota_ledger\".\"enforcement\" = 'rate_only' OR \"quota_ledger\".\"limit_total\" IS NOT NULL\n        OR \"quota_ledger\".\"used\" + \"quota_ledger\".\"reserved\" + \"quota_ledger\".\"external_upper\" = 0"
+        }
+      }
+    },
+    "quota_ledger_assertions": {
+      "name": "quota_ledger_assertions",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "integer",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "quota_ledger_assertions_no_rows_check": {
+          "name": "quota_ledger_assertions_no_rows_check",
+          "value": "1 = 0"
         }
       }
     },
