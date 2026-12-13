@@ -1534,3 +1534,82 @@ for (const route of ["site", "sidecar"]) test("C-R02 " + route + " protects a co
   assert.equal(versions(db), 1);
   await visibility(db, true);
 });
+
+for (const route of ["site", "sidecar"]) {
+  const joined = "Player A has joined Club B.";
+  const collapsed = "Player A's move to Club B has collapsed.";
+  for (const [label, hypothetical, actual, proposed] of [
+    ["compatible", collapsed, joined, "completed"],
+    ["compatible with a hypothetical outcome label", collapsed, joined, "collapsed"],
+    ["real counterevidence", joined, collapsed, "completed"],
+    ["all hypothetical", collapsed, null, "collapsed"],
+  ]) test(`C-R04 ${route} isolates individual assertions: ${label}`, async t => {
+    const db = await migrations(); t.after(() => db.close());
+    await report(db, 1, "completed", { route, status: null, wording: joined });
+    const before = current(db);
+    const second = actual ?? joined;
+    const wording = "Hypothetical scenario. " + hypothetical + (actual ? " " : " Fictional story. ") + second;
+    const result = await report(db, 2, proposed, {
+      route, status: null, feed: "433", wording, excerpt: hypothetical,
+      transform(analysis) {
+        const first = analysis.assertions[0];
+        first.predicate = hypothetical === joined ? "completed" : "collapsed";
+        analysis.assertions.push({ ...first, predicate: second === joined ? "completed" : "collapsed", evidence_excerpt: second });
+        analysis.event_candidates[0].assertion_indexes = route === "site" ? [0, 1] : [1, 0];
+      },
+      selectEvidence: all => all,
+    });
+    const links = db.prepare(`SELECT s.evidence_excerpt, es.source_role FROM event_sources es
+      JOIN source_assertions s USING(assertion_id) WHERE s.source='433'`).all();
+    if (actual === joined) {
+      assert.equal(current(db).review_state, "auto_approved");
+    }
+    assert.deepEqual(links.filter(link => link.evidence_excerpt !== actual), []);
+    if (actual === collapsed) {
+      assert.equal(result.needsReview, 1);
+      assert.equal(links.length, 1);
+      assert.equal(links[0].source_role, "contradicting");
+      assert.equal(current(db).review_state, "needs_review");
+      assert.equal(versions(db), 1);
+      await visibility(db, false);
+      return;
+    }
+    assert.equal(conflicts(db), 0);
+    assert.equal(current(db).transfer_outcome, "completed");
+    if (!actual || proposed === "collapsed") {
+      assert.equal(result.needsReview, 1);
+      assert.deepEqual(current(db), before);
+      assert.equal(links.length, 0);
+      assert.equal(versions(db), 1);
+    } else {
+      assert.equal(result.succeeded, 1);
+      assert.equal(links.length, 1);
+      const row = db.prepare("SELECT * FROM article_revisions WHERE revision_number=2").get();
+      const snapshot = JSON.parse(row.public_snapshot_json);
+      assert.deepEqual(snapshot.evidence.map(c => c.assertion_id).sort(), JSON.parse(row.used_assertion_ids_json));
+      assert.ok(snapshot.evidence.some(c => c.source === "433"));
+      assert.ok(snapshot.evidence.every(c => c.evidence_excerpt === joined));
+    }
+    await visibility(db, true);
+  });
+
+  test(`C-R04 ${route} a hypothetical bid label cannot mask a real same-round rejection`, async t => {
+    const db = await acceptedBid(t);
+    const first = "Club B's second bid for Player A was accepted.";
+    const second = "Club B's second bid for Player A was rejected.";
+    await report(db, 2, "pending", { route, status: "bid", bid: "accepted", feed: "433",
+      wording: "Hypothetical scenario. " + first + " " + second, excerpt: first,
+      transform(analysis) {
+        analysis.assertions.push({ ...analysis.assertions[0], predicate: "rejected", evidence_excerpt: second });
+        analysis.event_candidates[0].assertion_indexes = [0, 1];
+      } });
+    const links = db.prepare(`SELECT s.evidence_excerpt, es.source_role FROM event_sources es
+      JOIN source_assertions s USING(assertion_id) WHERE s.source='433'`).all();
+    assert.equal(links.length, 1);
+    assert.equal(links[0].evidence_excerpt, second);
+    assert.equal(links[0].source_role, "contradicting");
+    assert.equal(current(db).bid_status, "accepted");
+    assert.equal(versions(db), 1);
+    await visibility(db, false);
+  });
+}

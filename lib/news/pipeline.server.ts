@@ -244,18 +244,20 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
     .bind(eventKey, window).first<ExistingEvent>();
   const now = new Date().toISOString();
   const eventId = existing?.event_id ?? crypto.randomUUID();
-  const candidates = [...new Set(event.assertion_indexes)].flatMap(i => assertions[i] ? [assertions[i]] : []);
+  const referenced = [...new Set(event.assertion_indexes)].flatMap(i => assertions[i] ? [assertions[i]] : []);
   const caption = row.caption_raw ?? "";
-  // A hypothetical or quoted outcome is neither a fact nor counterevidence.
-  // Hold the incoming run without attaching it to an approved edition.
+  // Exclude individual hypotheticals before bid inference, conflict checks
+  // and event linking. Keep the original caption for context in every check.
+  const candidates = referenced.filter(a => !qualifiedExcerpt(caption, a.evidence_excerpt));
   const holdInput = { eventId, existing, blocked: true, publish: false, material: false, selected: [] };
-  if (candidates.length && candidates.every(a => qualifiedExcerpt(caption, a.evidence_excerpt))) return holdInput;
+  if (referenced.length && !candidates.length) return holdInput;
+  const mixed = candidates.length < referenced.length;
   let currentClaims: Awaited<ReturnType<typeof loadCitedHistory>> | undefined;
   let comparison = event;
   if (existing && event.category === "transfer") {
-    // A missing extraction label must not bypass a documented opposite bid
-    // before the stale-message check. This does not add a public citation.
-    if (!event.bid_status || event.bid_status === "none") {
+    // A missing label or one taken from a hypothetical bid cannot outweigh
+    // a documented opposite bid. This does not add a public citation.
+    if (mixed || !event.bid_status || event.bid_status === "none") {
       const decisions = new Set(candidates.map(a => supportedClaim(event, a, caption)?.facts.bid_status).filter(Boolean));
       if (decisions.size === 1) comparison = { ...event, bid_status: [...decisions][0] ?? null };
     }
@@ -278,9 +280,19 @@ async function stageEvent(database: D1Database, row: PendingRevision, event: Eve
     // Compare the source itself against live claims in U, independently of
     // the new model's labels. This comparison can only reject the new run.
     // Require the entire report so a clipped sentence cannot mask a denial.
-    currentClaims ??= await loadCitedHistory(database, existing, event);
+    const liveClaims = currentClaims ?? await loadCitedHistory(database, existing, event);
     const identity = { ...event, to_club: publicClub(event) };
-    if (currentClaims.some(prior => {
+    // A proposal may still carry the hypothetical outcome. Isolate that
+    // proposal only when every remaining claim repeats U and no unaccounted
+    // factual sentence (e.g. a denial) would be discarded.
+    if (mixed) {
+      const matches = candidates.map(a => supportedClaim(identity, a, caption));
+      const cited = new Set(liveClaims.map(prior => prior.cited_text));
+      if (matches.every(match => match && cited.has(match.text)) &&
+          caption.split(/(?<=[.!?。！？])\s*/u).filter(Boolean).every(part =>
+            matches.some(match => match?.excerpt.includes(part)) || qualifiedExcerpt(caption, part))) return holdInput;
+    }
+    if (liveClaims.some(prior => {
       if (prior.caption_raw === caption) return true;
       const match = supportedClaim(identity, { ...prior, evidence_excerpt: caption }, caption);
       return match?.text === prior.cited_text && match.excerpt.trim() === caption.trim();
