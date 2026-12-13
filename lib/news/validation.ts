@@ -122,6 +122,7 @@ export function parseRawPostAnalysis(value: unknown): RawPostAnalysis {
 
 export function parseArticleProposal(value: unknown): ArticleProposal {
   const row = object(value);
+  if (Object.keys(row).some(k => !["title", "summary", "used_assertion_ids"].includes(k))) throw new Error("schema_invalid");
   const ids = stringArray(row.used_assertion_ids, 30);
   if (!ids.length || new Set(ids).size !== ids.length || ids.some((id, i) => id !== (row.used_assertion_ids as string[])[i])) throw new Error("schema_invalid");
   return {

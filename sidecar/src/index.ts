@@ -5,6 +5,7 @@ import {
   GEMINI_ASSERTIONS_SYSTEM,
   GEMINI_ARTICLE_SCHEMA,
   articleInput,
+  modelData,
   GEMINI_ARTICLE_SYSTEM,
   GEMINI_EVENTS_SCHEMA,
   GEMINI_EVENTS_SYSTEM,
@@ -13,7 +14,8 @@ import {
   GEMINI_NEWS_MODEL,
 } from "../../lib/ai/gemini-contract";
 import { classifyGeminiHttpError, safeGoogleCode, safeGoogleStatus, type GeminiErrorClass } from "../../lib/ai/gemini-error";
-import { enforceAnalysisInvariants } from "../../lib/news/rules";
+import { supportedClaim } from "../../lib/news/article-evidence";
+import { buildEventKey, enforceAnalysisInvariants, publicClub, unsafeNewsData } from "../../lib/news/rules";
 import type { AIUsage, DraftEvidence, RawPostAnalysis, RawPostAIInput } from "../../lib/news/types";
 import { parseArticleProposal, parseRawPostAnalysis } from "../../lib/news/validation";
 
@@ -246,17 +248,6 @@ async function fetchSource(state: SourceState, env: Env, fetcher: typeof fetch) 
   return { source: state.source, success: true, posts, next_cursor: null, possible_gap: false, error_class: null, http_status: null, provider_code: null };
 }
 
-function responseText(payload: Record<string, unknown>): string {
-  const candidates = payload.candidates;
-  if (!Array.isArray(candidates) || !candidates[0] || typeof candidates[0] !== "object") throw new UpstreamFailure({ error_class: "schema_invalid", retryable: false, http_status: null, google_code: null, google_status: null });
-  const content = (candidates[0] as Record<string, unknown>).content;
-  const parts = content && typeof content === "object" ? (content as Record<string, unknown>).parts : null;
-  if (!Array.isArray(parts)) throw new UpstreamFailure({ error_class: "schema_invalid", retryable: false, http_status: null, google_code: null, google_status: null });
-  const text = parts.flatMap((part) => part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string" ? [(part as Record<string, unknown>).text as string] : []).join("");
-  if (!text) throw new UpstreamFailure({ error_class: "schema_invalid", retryable: false, http_status: null, google_code: null, google_status: null });
-  return text;
-}
-
 function geminiUsage(payload: Record<string, unknown>): AIUsage {
   const metadata = payload.usageMetadata;
   const row = metadata && typeof metadata === "object" ? metadata as Record<string, unknown> : {};
@@ -264,6 +255,7 @@ function geminiUsage(payload: Record<string, unknown>): AIUsage {
 }
 
 async function gemini<T>(systemInstruction: string, input: unknown, schema: unknown, parse: (value: unknown) => T, env: Env, fetcher: typeof fetch): Promise<{ value: T; usage: AIUsage }> {
+  if (unsafeNewsData(input)) throw new Error("schema_invalid");
   let response: Response;
   try {
     response = await fetchWithTimeout(`${GEMINI_ORIGIN}/v1beta/models/${encodeURIComponent(GEMINI_NEWS_MODEL)}:generateContent`, {
@@ -294,7 +286,7 @@ async function gemini<T>(systemInstruction: string, input: unknown, schema: unkn
   }
   try {
     const payload = await response.json() as Record<string, unknown>;
-    return { value: parse(JSON.parse(responseText(payload))), usage: geminiUsage(payload) };
+    return { value: parse(modelData(payload)), usage: geminiUsage(payload) };
   } catch (error) {
     if (error instanceof UpstreamFailure) throw error;
     throw new UpstreamFailure({ error_class: "schema_invalid", retryable: false, http_status: response.status, google_code: null, google_status: null });
@@ -328,13 +320,21 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
         }) : row.assertions;
         return parseRawPostAnalysis({ decision: "keep", reason_codes: [], assertions: normalized, event_candidates: [] }).assertions;
       }, env, fetcher);
+      if (assertions.value.some(a => !input.caption.includes(a.evidence_excerpt) ||
+          !a.evidence_excerpt.includes(a.subject_text) || (a.object_text && !a.evidence_excerpt.includes(a.object_text)))) {
+        throw new Error("schema_invalid");
+      }
       combined = { ...combined, assertions: assertions.value };
     }
     if (combined.decision === "keep" && combined.assertions.length > 0) {
       stage = "events";
-      const events = await gemini(GEMINI_EVENTS_SYSTEM, { input, assertions: combined.assertions }, GEMINI_EVENTS_SCHEMA, (value) => {
+      // Preserve the index mapping without relaying model-authored free text.
+      const quotes = combined.assertions.map(({ evidence_excerpt, subject_text, object_text, modality }) =>
+        ({ evidence_excerpt, subject_text, object_text, modality }));
+      const events = await gemini(GEMINI_EVENTS_SYSTEM, { input, assertions: quotes }, GEMINI_EVENTS_SCHEMA, (value) => {
         if (!value || typeof value !== "object") throw new Error("schema_invalid");
-        return parseRawPostAnalysis({ decision: "keep", reason_codes: [], assertions: combined.assertions, ...(value as Record<string, unknown>) }).event_candidates;
+        const { event_candidates } = value as Record<string, unknown>;
+        return parseRawPostAnalysis({ decision: "keep", reason_codes: [], assertions: combined.assertions, event_candidates }).event_candidates;
       }, env, fetcher);
       combined = { ...combined, event_candidates: events.value };
     }
@@ -350,11 +350,29 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
       });
       const drafts = (snapshot.body as { result?: { event_key: string; assertions: DraftEvidence[] }[] })?.result;
       if (snapshot.status !== 200 || !Array.isArray(drafts)) throw new Error("invalid_evidence");
+      // An evidence response is still data. Re-render locally before sending
+      // any text to the writer. Sites remains authoritative for IDs and U.
+      const events = new Map(enforced.event_candidates.map(event => [buildEventKey(event, input.source_post_timestamp), event]));
+      const seen = new Set<string>();
       for (const draft of drafts) {
-        if (!draft.assertions.length) throw new Error("missing_evidence");
+        const event = events.get(draft.event_key);
+        if (!event || seen.has(draft.event_key) || !Array.isArray(draft.assertions) ||
+            !draft.assertions.length || unsafeNewsData(draft)) throw new Error("invalid_evidence");
+        seen.add(draft.event_key);
+        const identity = { ...event, to_club: publicClub(event) };
+        const allowed = new Set(event.assertion_indexes.flatMap(index => {
+          const claim = supportedClaim(identity, enforced.assertions[index], input.caption);
+          return claim ? [claim.text] : [];
+        }));
+        if (draft.assertions.some(a => !allowed.has(a.supported_claim) ||
+            typeof a.assertion_id !== "string" || !/^[a-z0-9_-]{1,200}$/iu.test(a.assertion_id) ||
+            (a.source !== undefined && a.source !== "433" && a.source !== "fabriziorom") ||
+            (a.current_input !== undefined && typeof a.current_input !== "boolean"))) throw new Error("invalid_evidence");
         const article = await gemini(GEMINI_ARTICLE_SYSTEM, articleInput(draft.assertions), GEMINI_ARTICLE_SCHEMA, parseArticleProposal, env, fetcher);
-        const ids = new Set(draft.assertions.map(a => a.assertion_id));
-        if (article.value.used_assertion_ids.some(id => !ids.has(id))) throw new Error("invalid_evidence");
+        const byId = new Map(draft.assertions.map(a => [a.assertion_id, a.supported_claim]));
+        const claims = [...new Set(article.value.used_assertion_ids.map(id => byId.get(id)))];
+        if (byId.size !== draft.assertions.length || claims.includes(undefined) ||
+            !claims.includes(article.value.title) || claims.join("") !== article.value.summary) throw new Error("invalid_evidence");
         articles.push({ event_key: draft.event_key, ...article.value, usage: article.usage });
       }
     }
@@ -428,7 +446,8 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
       action: "results",
       lease_token: state.lease_token,
       ai_probe: probe,
-      results: results.map(({ diagnostic_stage: _diagnosticStage, ...result }) => result),
+      results: results.map(({ run_id, revision_id, analysis, articles, usage, error }) =>
+        ({ run_id, revision_id, analysis, articles, usage, error })),
     }),
   });
   if (finished.status !== 200) throw new Error(`sites_results_http_${finished.status}`);
