@@ -36,13 +36,24 @@ const MODULE_IDS = {
   sidecar: "/matches-sidecar/src/index.ts",
   apiRoute: "/app/api/matches/route.ts",
   ingestRoute: "/app/api/internal/matches-sidecar/ingest/route.ts",
+  quota: "/lib/matches/quota.server.ts",
 };
 
+// The baseline migrations every existing suite runs against. Kept as-is so the
+// upgrade test can assert the exact historical set.
 export const MIGRATIONS = [
   "drizzle/0000_lush_power_pack.sql",
   "drizzle/0001_news_system_v1.sql",
   "drizzle/0002_smiling_dreaming_celestial.sql",
   "drizzle/0003_competition_sync_state.sql",
+];
+
+// Migrations through the quota ledger. Used by the ledger suite and its
+// fresh-database / `0000-0004` upgrade checks.
+export const LEDGER_MIGRATIONS = [
+  ...MIGRATIONS,
+  "drizzle/0004_news_public_snapshot.sql",
+  "drizzle/0005_match_quota_ledger.sql",
 ];
 
 export async function startHarness(moduleNames = ["ingest", "publicServer"]) {
@@ -86,8 +97,18 @@ function toSqliteValue(value) {
   return value;
 }
 
+function returnsRows(sql) {
+  const trimmed = sql.trimStart().toUpperCase();
+  return (
+    trimmed.startsWith("SELECT") ||
+    trimmed.startsWith("WITH") ||
+    /\bRETURNING\b/.test(trimmed)
+  );
+}
+
 function statement(sqlite, sql, bound) {
   const prepared = sqlite.prepare(sql);
+  const rowReturning = returnsRows(sql);
   return {
     bind(...values) {
       return statement(sqlite, sql, values.map(toSqliteValue));
@@ -101,6 +122,17 @@ function statement(sqlite, sql, bound) {
       return column ? (row[column] ?? null) : row;
     },
     async run() {
+      // D1 returns `results` for row-returning statements (SELECT and
+      // INSERT/UPDATE ... RETURNING) even through `run()`. Mirror that so the
+      // ledger's guarded statements are observable in battle order.
+      if (rowReturning) {
+        const rows = prepared.all(...bound);
+        return {
+          success: true,
+          results: rows,
+          meta: { changes: rows.length },
+        };
+      }
       const info = prepared.run(...bound);
       return {
         success: true,
@@ -111,10 +143,10 @@ function statement(sqlite, sql, bound) {
   };
 }
 
-export async function createTestDatabase() {
+export async function createTestDatabase(migrations = MIGRATIONS) {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
-  for (const migration of MIGRATIONS) {
+  for (const migration of migrations) {
     const sql = await readFile(path.join(ROOT, migration), "utf8");
     for (const raw of sql.split("--> statement-breakpoint")) {
       const statementSql = raw.trim();
@@ -163,8 +195,8 @@ export function clearDatabase() {
   delete globalThis.__SITES_D1_TEST_DATABASE__;
 }
 
-export async function withDatabase(run) {
-  const database = await createTestDatabase();
+export async function withDatabase(run, migrations = MIGRATIONS) {
+  const database = await createTestDatabase(migrations);
   useDatabase(database.d1);
   try {
     return await run(database);
