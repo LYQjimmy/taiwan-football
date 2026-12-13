@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
   check,
+  foreignKey,
   index,
   integer,
   primaryKey,
@@ -467,4 +468,180 @@ export const competitionSyncState = sqliteTable(
       sql`${table.lastAttemptStatus} IN ('succeeded','partial','failed')`,
     ),
   ],
+);
+
+// Daily quota ledger. One row per provider and UTC quota day. The row is
+// created by the first claim of the day (bootstrap), never by a read.
+export const quotaLedger = sqliteTable(
+  "quota_ledger",
+  {
+    provider: text("provider").notNull(),
+    quotaDay: text("quota_day").notNull(),
+    enforcement: text("enforcement").notNull(),
+    limitTotal: integer("limit_total"),
+    used: integer("used").notNull().default(0),
+    reserved: integer("reserved").notNull().default(0),
+    externalUpper: integer("external_upper").notNull().default(0),
+    unusedReturned: integer("unused_returned").notNull().default(0),
+    usedSchedule: integer("used_schedule").notNull().default(0),
+    usedRetry: integer("used_retry").notNull().default(0),
+    usedManual: integer("used_manual").notNull().default(0),
+    reservedSchedule: integer("reserved_schedule").notNull().default(0),
+    reservedRetry: integer("reserved_retry").notNull().default(0),
+    reservedManual: integer("reserved_manual").notNull().default(0),
+    providerUsed: integer("provider_used"),
+    providerLimitSeen: integer("provider_limit_seen"),
+    observedAt: text("observed_at"),
+    observationSource: text("observation_source"),
+    overcommitted: integer("overcommitted").notNull().default(0),
+    counterMismatch: integer("counter_mismatch").notNull().default(0),
+    updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+  },
+  (table) => [
+    primaryKey({ columns: [table.provider, table.quotaDay] }),
+    check(
+      "quota_ledger_provider_check",
+      sql`${table.provider} IN ('api_football','football_data')`,
+    ),
+    check(
+      "quota_ledger_enforcement_check",
+      sql`${table.enforcement} IN ('daily','rate_only')`,
+    ),
+    check(
+      "quota_ledger_observation_source_check",
+      sql`${table.observationSource} IS NULL OR ${table.observationSource} IN ('status','header','config','claim')`,
+    ),
+    check(
+      "quota_ledger_non_negative_check",
+      sql`${table.used} >= 0 AND ${table.reserved} >= 0
+        AND ${table.externalUpper} >= 0 AND ${table.unusedReturned} >= 0
+        AND ${table.usedSchedule} >= 0 AND ${table.usedRetry} >= 0
+        AND ${table.usedManual} >= 0 AND ${table.reservedSchedule} >= 0
+        AND ${table.reservedRetry} >= 0 AND ${table.reservedManual} >= 0`,
+    ),
+    check(
+      "quota_ledger_flags_check",
+      sql`${table.overcommitted} IN (0,1) AND ${table.counterMismatch} IN (0,1)`,
+    ),
+    // An external client or a limit decrease can leave committed usage above
+    // the limit. That state must stay representable (and block new claims),
+    // instead of raising a constraint error on the observation write.
+    check(
+      "quota_ledger_committed_check",
+      sql`${table.overcommitted} = 1 OR ${table.limitTotal} IS NULL
+        OR ${table.used} + ${table.reserved} + ${table.externalUpper} <= ${table.limitTotal}`,
+    ),
+    check(
+      "quota_ledger_daily_limit_check",
+      sql`${table.enforcement} = 'rate_only' OR ${table.limitTotal} IS NOT NULL
+        OR ${table.used} + ${table.reserved} + ${table.externalUpper} = 0`,
+    ),
+  ],
+);
+
+// One envelope per run instance and phase. `lease_epoch` stores the lease
+// fence (pipeline_leases.acquired_at) that created the reservation.
+export const quotaReservations = sqliteTable(
+  "quota_reservations",
+  {
+    reservationId: text("reservation_id").primaryKey(),
+    provider: text("provider").notNull(),
+    quotaDay: text("quota_day").notNull(),
+    purpose: text("purpose").notNull(),
+    phase: text("phase").notNull(),
+    ownerToken: text("owner_token").notNull(),
+    leaseEpoch: text("lease_epoch").notNull(),
+    requested: integer("requested").notNull(),
+    requestDigest: text("request_digest").notNull(),
+    planDigest: text("plan_digest"),
+    planItems: text("plan_items"),
+    settlementDigest: text("settlement_digest"),
+    consumed: integer("consumed"),
+    providerRemainingAfter: integer("provider_remaining_after"),
+    state: text("state").notNull(),
+    debited: integer("debited").notNull().default(0),
+    ledgerAppliedAt: text("ledger_applied_at"),
+    runId: text("run_id"),
+    createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+    expiresAt: text("expires_at").notNull(),
+    settledAt: text("settled_at"),
+  },
+  (table) => [
+    uniqueIndex("quota_reservations_owner_phase_idx").on(
+      table.ownerToken,
+      table.phase,
+    ),
+    index("quota_reservations_open_idx").on(table.state, table.expiresAt),
+    index("quota_reservations_day_idx").on(
+      table.provider,
+      table.quotaDay,
+      table.state,
+    ),
+    foreignKey({
+      columns: [table.provider, table.quotaDay],
+      foreignColumns: [quotaLedger.provider, quotaLedger.quotaDay],
+      name: "quota_reservations_ledger_fk",
+    }),
+    check(
+      "quota_reservations_purpose_check",
+      sql`${table.purpose} IN ('schedule','retry','manual')`,
+    ),
+    check(
+      "quota_reservations_phase_check",
+      sql`${table.phase} IN ('catalog','fixtures')`,
+    ),
+    check("quota_reservations_requested_check", sql`${table.requested} > 0`),
+    check(
+      "quota_reservations_consumed_check",
+      sql`${table.consumed} IS NULL OR (${table.consumed} >= 0 AND ${table.consumed} <= ${table.requested})`,
+    ),
+    check(
+      "quota_reservations_state_check",
+      sql`${table.state} IN ('reserved','settled')`,
+    ),
+    check(
+      "quota_reservations_debited_check",
+      sql`${table.debited} IN (0,1)`,
+    ),
+    check(
+      "quota_reservations_plan_check",
+      sql`${table.phase} = 'catalog'
+        OR (${table.planDigest} IS NOT NULL AND ${table.planItems} IS NOT NULL)`,
+    ),
+    // A reserved envelope carries no settlement data. A settled envelope
+    // carries all of it; `ledger_applied_at` is written by the settlement
+    // trigger in the same transaction as `state = 'settled'`.
+    check(
+      "quota_reservations_reserved_shape_check",
+      sql`${table.state} = 'settled'
+        OR (${table.consumed} IS NULL AND ${table.settledAt} IS NULL
+            AND ${table.ledgerAppliedAt} IS NULL AND ${table.runId} IS NULL
+            AND ${table.settlementDigest} IS NULL
+            AND ${table.providerRemainingAfter} IS NULL)`,
+    ),
+    check(
+      "quota_reservations_settled_shape_check",
+      sql`${table.state} = 'reserved'
+        OR (${table.consumed} IS NOT NULL AND ${table.settledAt} IS NOT NULL
+            AND ${table.runId} IS NOT NULL AND ${table.settlementDigest} IS NOT NULL
+            AND ${table.debited} = 1)`,
+    ),
+  ],
+);
+
+// In-transaction assertion primitive (G-01). `db.batch()` rolls back on an
+// error, not on a statement that matches zero rows, so a guarded settlement
+// appends `INSERT INTO quota_ledger_assertions (id) SELECT 1 WHERE <invalid>`.
+// The CHECK rejects the insert only when the complete envelope set is invalid,
+// which aborts the whole batch instead of committing a partial settlement.
+// The table is intentionally never populated.
+export const quotaLedgerAssertions = sqliteTable(
+  "quota_ledger_assertions",
+  {
+    id: integer("id").primaryKey(),
+  },
+  // `1 = 0` is deliberate: no row can ever satisfy it, so any INSERT that
+  // produces a row aborts the enclosing batch. The column exists only because
+  // a SQLite table needs one.
+  () => [check("quota_ledger_assertions_no_rows_check", sql`1 = 0`)],
 );
