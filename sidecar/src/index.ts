@@ -57,7 +57,7 @@ type StateResponse = {
 };
 type InstagramPost = { id: string; caption: string | null; media_type: string; permalink: string; timestamp: string };
 type MetaPage = { posts: InstagramPost[]; nextCursor: string | null };
-type PreparedTask = { run_id: string; revision_id: string; source: Source; source_post_timestamp: string; caption: string };
+type PreparedTask = { run_id: string; generation: string; revision_id: string; source: Source; source_post_timestamp: string; caption: string };
 type ScheduledController = { scheduledTime?: number; cron?: string };
 type ExecutionContext = { waitUntil(promise: Promise<unknown>): void };
 type CycleSourceStatus = {
@@ -345,7 +345,7 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
       stage = "article";
       const snapshot = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
         method: "POST", body: JSON.stringify({
-          action: "evidence", lease_token: leaseToken, run_id: task.run_id, revision_id: task.revision_id, analysis: enforced
+          action: "evidence", lease_token: leaseToken, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced
         })
       });
       const drafts = (snapshot.body as { result?: { event_key: string; assertions: DraftEvidence[] }[] })?.result;
@@ -376,10 +376,10 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
         articles.push({ event_key: draft.event_key, ...article.value, usage: article.usage });
       }
     }
-    return { run_id: task.run_id, revision_id: task.revision_id, analysis: enforced, articles, usage: analyzed.usage, error: null, diagnostic_stage: null };
+    return { run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced, articles, usage: analyzed.usage, error: null, diagnostic_stage: null };
   } catch (error) {
     const safe = error instanceof UpstreamFailure ? error.safe : { error_class: "schema_invalid" as const, retryable: false, http_status: null, google_code: null, google_status: null };
-    return { run_id: task.run_id, revision_id: task.revision_id, analysis: verifiedAnalysis, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage };
+    return { run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: verifiedAnalysis, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage };
   }
 }
 
@@ -426,7 +426,9 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
   });
   if (preparedResponse.status !== 200) throw new Error(`sites_prepare_http_${preparedResponse.status}`);
   const prepared = (preparedResponse.body as { result?: { tasks?: PreparedTask[]; observed_posts?: number } }).result;
-  if (!prepared || !Array.isArray(prepared.tasks) || prepared.tasks.length > 1) throw new Error("sites_prepare_schema");
+  if (!prepared || !Array.isArray(prepared.tasks) || prepared.tasks.length > 1 ||
+      prepared.tasks.some(task => typeof task.generation !== "string" || !task.generation || task.generation.length > 100))
+    throw new Error("sites_prepare_schema");
   let probe: { ok: boolean; error: SafeError | null } | null = null;
   if (state.ai_probe_required) {
     try {
@@ -438,7 +440,7 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
   }
   const results = [];
   for (const task of prepared.tasks) {
-    if (probe && !probe.ok) results.push({ run_id: task.run_id, revision_id: task.revision_id, analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: probe.error, diagnostic_stage: "probe" as const });
+    if (probe && !probe.ok) results.push({ run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: probe.error, diagnostic_stage: "probe" as const });
     else results.push(await processTask(task, state.lease_token, env, fetcher));
   }
   const finished = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
@@ -446,8 +448,8 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
       action: "results",
       lease_token: state.lease_token,
       ai_probe: probe,
-      results: results.map(({ run_id, revision_id, analysis, articles, usage, error }) =>
-        ({ run_id, revision_id, analysis, articles, usage, error })),
+      results: results.map(({ run_id, generation, revision_id, analysis, articles, usage, error }) =>
+        ({ run_id, generation, revision_id, analysis, articles, usage, error })),
     }),
   });
   if (finished.status !== 200) throw new Error(`sites_results_http_${finished.status}`);

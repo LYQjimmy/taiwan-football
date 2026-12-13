@@ -1,5 +1,6 @@
 import "server-only";
 
+import { commit, leasedWrite, requireSQL, type Lease } from "./news/write-fence.server";
 import { getD1 } from "../db";
 import type { PublicInstagramPost } from "./meta-instagram.server";
 
@@ -7,6 +8,7 @@ type ExistingRawPost = {
   raw_post_id: string;
   content_hash: string | null;
   current_revision_id: string | null;
+  unavailable_at: string | null;
   caption_raw: string | null;
   media_type: string;
   source_permalink: string;
@@ -49,28 +51,37 @@ async function stableRawPostId(source: string, sourcePostId: string): Promise<st
 
 export async function upsertRawPosts(
   posts: readonly PublicInstagramPost[],
+  context?: { database: D1Database; lease: Lease },
 ): Promise<RawPostUpsertResult[]> {
   if (posts.length === 0) return [];
 
-  const database = await getD1();
+  const database = context?.database ?? await getD1();
+  const save = (writes: D1PreparedStatement[]) => context
+    ? leasedWrite(database, context.lease, writes) : commit(database, writes);
   const observedAt = new Date().toISOString();
   const results: RawPostUpsertResult[] = [];
 
   for (const post of posts) {
     const existing = await database
-      .prepare(`SELECT raw_post_id, content_hash, current_revision_id, caption_raw, media_type, source_permalink, source_published_at
+      .prepare(`SELECT raw_post_id, content_hash, current_revision_id, unavailable_at, caption_raw, media_type, source_permalink, source_published_at
         FROM raw_posts WHERE source = ? AND source_post_id = ? LIMIT 1`)
       .bind(post.source, post.id)
       .first<ExistingRawPost>();
     const contentHash = await buildRawPostContentHash(post);
     const rawPostId = existing?.raw_post_id ?? await stableRawPostId(post.source, post.id);
 
+    // A withdrawal can change availability without changing the revision or hash.
+    const current = existing
+      ? requireSQL(database, `EXISTS (SELECT 1 FROM raw_posts WHERE raw_post_id=?
+          AND current_revision_id IS ? AND content_hash IS ? AND unavailable_at IS ?)`,
+        rawPostId, existing.current_revision_id, existing.content_hash, existing.unavailable_at)
+      : requireSQL(database, "NOT EXISTS (SELECT 1 FROM raw_posts WHERE raw_post_id=?)", rawPostId);
     if (existing?.content_hash === contentHash && existing.current_revision_id) {
-      const update = await database.prepare(`UPDATE raw_posts SET
+      const update = database.prepare(`UPDATE raw_posts SET
         last_seen_at = CASE WHEN ? > last_seen_at THEN ? ELSE last_seen_at END,
         unavailable_at = NULL
-        WHERE raw_post_id = ?`).bind(observedAt, observedAt, rawPostId).run();
-      if (!update.success) throw new Error("D1 failed to update an Instagram raw post.");
+        WHERE raw_post_id = ?`).bind(observedAt, observedAt, rawPostId);
+      await save([current, update]);
       results.push({ rawPostId, revisionId: existing.current_revision_id, created: false, revised: false });
       continue;
     }
@@ -117,8 +128,7 @@ export async function upsertRawPosts(
             post.permalink, publishedAt, observedAt,
           ),
         ];
-    const batch = await database.batch(statements);
-    if (batch.some((result) => !result.success)) throw new Error("D1 failed to persist an Instagram raw post revision.");
+    await save([current, ...statements]);
     results.push({ rawPostId, revisionId, created: !existing, revised: Boolean(existing) });
   }
   return results;
@@ -155,6 +165,9 @@ export async function purgeMetaPlatformPost(source: string, sourcePostId: string
     database.prepare("DELETE FROM source_assertions WHERE raw_post_id = ?").bind(id),
     database.prepare(`UPDATE event_merge_history SET processing_run_id = NULL WHERE processing_run_id IN (
       SELECT run_id FROM processing_runs WHERE raw_post_id = ?
+    )`).bind(id),
+    database.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN (
+      SELECT 'news-task:' || run_id FROM processing_runs WHERE raw_post_id = ?
     )`).bind(id),
     database.prepare("DELETE FROM processing_runs WHERE raw_post_id = ?").bind(id),
     database.prepare("DELETE FROM raw_post_revisions WHERE raw_post_id = ?").bind(id),
