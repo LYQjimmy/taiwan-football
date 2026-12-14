@@ -62,6 +62,22 @@ export async function beginFetch(db: D1Database, parent: Lease, limit: number) {
   return states;
 }
 
+// Re-read the live source and parent leases before each network dispatch.
+// A committed or superseded fetch cannot authorize another page.
+export async function authorizePage(db: D1Database, parent: Lease, source: string, fetchId: string) {
+  const permitted = await db.prepare(`SELECT 1 FROM pipeline_leases f
+    JOIN pipeline_leases route ON route.lease_name=? AND route.owner_token=?
+    JOIN pipeline_leases g ON g.lease_name='news-grant:'||? AND g.owner_token=json_extract(f.owner_token,'$.grant')
+    JOIN pipeline_leases access ON access.lease_name='news-access:'||? AND access.owner_token=g.owner_token
+    WHERE f.lease_name='news-fetch:'||? AND json_extract(f.owner_token,'$.id')=?
+      AND json_extract(f.owner_token,'$.route')=route.lease_name
+      AND json_extract(f.owner_token,'$.parent')=route.owner_token
+      AND json_extract(f.owner_token,'$.digest') IS NULL
+      AND min(f.expires_at,route.expires_at,g.expires_at,access.expires_at)>${sqlNow}`)
+    .bind(parent.name,parent.owner,source,source,source,fetchId).first();
+  if (!permitted) throw new Error("lease_invalid");
+}
+
 export function releaseFetch(db: D1Database, parent: Lease) {
   return db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN ('news-fetch:433','news-fetch:fabriziorom')
     AND json_extract(owner_token,'$.parent')=? AND json_extract(owner_token,'$.route')=?`).bind(parent.owner,parent.name);

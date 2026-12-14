@@ -2,7 +2,7 @@ import "server-only";
 
 import { getD1 } from "../../db";
 import { getInstagramSourcePages, INSTAGRAM_SOURCES, type InstagramSource } from "../meta-instagram.server";
-import { beginFetch, acceptFetch, releaseFetch, type Segment } from "./fetch.server";
+import { authorizePage, beginFetch, acceptFetch, releaseFetch, type Segment } from "./fetch.server";
 import { processPendingNews } from "./pipeline.server";
 import { commit, sqlNow } from "./write-fence.server";
 
@@ -20,7 +20,10 @@ export async function runNewsSync(options: { maxPages?: number; processLimit?: n
   try {
     const states=await beginFetch(database,parent,limit);
     const cursors=Object.fromEntries(states.map(s=>[s.source,s.next_cursor]));
-    const result=await (options.fetchPages ?? getInstagramSourcePages)({maxPages:limit,cursors});
+    const result=await (options.fetchPages ?? getInstagramSourcePages)({
+      maxPages:limit, cursors,
+      beforePage: source => authorizePage(database,parent,source,states.find(s=>s.source===source)!.fetch_id),
+    });
     failures.push(...result.failures);
     const segments:Segment[]=INSTAGRAM_SOURCES.map(source=>{
       const state=states.find(s=>s.source===source)!;

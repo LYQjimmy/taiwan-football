@@ -176,7 +176,7 @@ test("public news DTO includes only published article fields", async () => {
   database.exec(`INSERT INTO raw_post_observations VALUES ('obs','raw1','rev1',1,'op','content','now');
     UPDATE raw_posts SET current_observation_id='obs';
     UPDATE source_assertions SET observation_id='obs';
-    INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('news-grant:fabriziorom','mock','now','2099')`);
+    INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('news-grant:fabriziorom','mock','now','2099'), ('news-observation:obs','mock','now','2099')`);
   const response = await fetchWithD1("/api/news", database);
   const body = await response.text();
   const payload = JSON.parse(body);

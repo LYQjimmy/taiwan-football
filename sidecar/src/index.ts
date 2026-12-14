@@ -225,12 +225,33 @@ function metaClass(error: unknown): string {
   return (error.safe.http_status ?? 0) >= 500 ? "meta_http_5xx" : "meta_http_4xx";
 }
 
-async function fetchSource(state: SourceState, env: Env, fetcher: typeof fetch) {
+class DispatchDenied extends Error {}
+
+// This narrows the check-to-send interval. Authority can still change while
+// the response or the external request is in flight.
+async function authorize(env: Env, fetcher: typeof fetch, lease: string, stage: string, scope: object) {
+  try {
+    const response = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
+      method: "POST", body: JSON.stringify({ protocol: 2, action: "authorize", lease_token: lease, stage, ...scope }),
+    });
+    const body = response.body as { status?: string; result?: { authorized?: boolean } } | null;
+    if (response.status === 200 && body?.status === "ok" && body.result?.authorized === true) return;
+  } catch { /* Network failure is not authorization. */ }
+  throw new DispatchDenied("sites_authorization_failed");
+}
+
+function taskIdentity(task: PreparedTask) {
+  const { run_id, generation, revision_id, observation_id, observation_seq, content_hash } = task;
+  return { run_id, generation, revision_id, observation_id, observation_seq, content_hash };
+}
+
+async function fetchSource(state: SourceState, env: Env, fetcher: typeof fetch, lease: string) {
   const pages = [];
   let cursor = state.next_cursor;
   let safe: { http_status:number|null; google_code:number|null } | null = null;
   const visited = new Set<string>();
   for (let i=0; i<2; i++) {
+    await authorize(env,fetcher,lease,"meta",{source:state.source,fetch_id:state.fetch_id});
     try {
       if (cursor) visited.add(cursor);
       const page = await metaPage(state.source,cursor,env,fetcher);
@@ -307,6 +328,8 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
   let stage: Exclude<CycleProcessingStatus["stage"], "probe" | null> = "analysis";
   try {
     const input: RawPostAIInput = { source: task.source, source_post_timestamp: task.source_post_timestamp, caption: task.caption };
+    const taskRef = taskIdentity(task);
+    await authorize(env,fetcher,leaseToken,"analysis",taskRef);
     const analyzed = await gemini(GEMINI_ANALYSIS_SYSTEM, input, GEMINI_ANALYSIS_SCHEMA, (value) => {
       if (!value || typeof value !== "object") throw new Error("schema_invalid");
       return parseRawPostAnalysis({ ...(value as Record<string, unknown>), assertions: [], event_candidates: [] });
@@ -314,6 +337,7 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
     let combined = analyzed.value;
     if (combined.decision === "keep") {
       stage = "assertions";
+      await authorize(env,fetcher,leaseToken,"assertions",taskRef);
       const assertions = await gemini(GEMINI_ASSERTIONS_SYSTEM, input, GEMINI_ASSERTIONS_SCHEMA, (value) => {
         if (!value || typeof value !== "object") throw new Error("schema_invalid");
         const row = value as Record<string, unknown>;
@@ -335,6 +359,7 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
       // Preserve the index mapping without relaying model-authored free text.
       const quotes = combined.assertions.map(({ evidence_excerpt, subject_text, object_text, modality }) =>
         ({ evidence_excerpt, subject_text, object_text, modality }));
+      await authorize(env,fetcher,leaseToken,"events",taskRef);
       const events = await gemini(GEMINI_EVENTS_SYSTEM, { input, assertions: quotes }, GEMINI_EVENTS_SCHEMA, (value) => {
         if (!value || typeof value !== "object") throw new Error("schema_invalid");
         const { event_candidates } = value as Record<string, unknown>;
@@ -372,6 +397,9 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
             typeof a.assertion_id !== "string" || !/^[a-z0-9_-]{1,200}$/iu.test(a.assertion_id) ||
             (a.source !== undefined && a.source !== "433" && a.source !== "fabriziorom") ||
             (a.current_input !== undefined && typeof a.current_input !== "boolean"))) throw new Error("invalid_evidence");
+        await authorize(env,fetcher,leaseToken,"article",{
+          ...taskRef,event_key:draft.event_key,assertion_ids:draft.assertions.map(a=>a.assertion_id),
+        });
         const article = await gemini(GEMINI_ARTICLE_SYSTEM, articleInput(draft.assertions), GEMINI_ARTICLE_SCHEMA, parseArticleProposal, env, fetcher);
         const byId = new Map(draft.assertions.map(a => [a.assertion_id, a.supported_claim]));
         const claims = [...new Set(article.value.used_assertion_ids.map(id => byId.get(id)))];
@@ -382,6 +410,7 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
     }
     return { observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced, articles, usage: analyzed.usage, error: null, diagnostic_stage: null };
   } catch (error) {
+    if (error instanceof DispatchDenied) throw error;
     const safe = error instanceof UpstreamFailure ? error.safe : { error_class: "schema_invalid" as const, retryable: false, http_status: null, google_code: null, google_status: null };
     return { observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: verifiedAnalysis, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage };
   }
@@ -421,7 +450,7 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
   for (const source of SOURCES) {
     const sourceState = state.sources.find((item) => item.source === source);
     if (!sourceState?.fetch_id) throw new Error("sites_state_schema");
-    sourceResults.push(await fetchSource(sourceState, env, fetcher));
+    sourceResults.push(await fetchSource(sourceState, env, fetcher, state.lease_token));
   }
   const preparedResponse = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
     method: "POST", body: JSON.stringify({
@@ -437,6 +466,7 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
     throw new Error("sites_prepare_schema");
   let probe: { ok: boolean; error: SafeError | null } | null = null;
   if (state.ai_probe_required && prepared.tasks.length) {
+    await authorize(env,fetcher,state.lease_token,"probe",taskIdentity(prepared.tasks[0]));
     try {
       await gemini(GEMINI_MINIMAL_SYSTEM, { test: "ok" }, GEMINI_MINIMAL_SCHEMA, minimal, env, fetcher);
       probe = { ok: true, error: null };

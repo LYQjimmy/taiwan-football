@@ -29,6 +29,11 @@ for (const writerFailure of [false, true]) test("scheduled sidecar sends verifie
     if (url.hostname === "generativelanguage.googleapis.com" && url.pathname === "/") return new Response(null, { status: 404 });
     if (url.pathname.endsWith("/ingest")) {
       const body = JSON.parse(init.body);
+      if (body.action === "authorize") {
+        assert.ok(!body.caption && !body.analysis && !body.assertions);
+        calls.at(-1).preflight=body.stage;
+        return Response.json({status:"ok",result:{authorized:true}});
+      }
       if (body.action === "prepare") return Response.json({ status: "ok", result: { observed_posts: 0, tasks: [{ run_id: "run-1", generation: "generation-1", observation_id:"obs1",observation_seq:1,content_hash:"hash", revision_id: "rev-1", source: "fabriziorom", source_post_timestamp: "2026-08-09T13:00:00.000Z", caption: "Player A could join Club B" }] } });
       if (body.action === "evidence") assert.equal(body.generation, "generation-1");
       if (body.action === "evidence") return Response.json({ result: [{ event_key: "transfer|player a||club b||2026-summer", assertions: [{ assertion_id: "stable-fixture-id", supported_claim: "Player A 可能加盟 Club B。" }] }] });
@@ -75,7 +80,9 @@ for (const writerFailure of [false, true]) test("scheduled sidecar sends verifie
   assert.match(metaCalls[0].fields, /media\.limit\(12\)\.after\(cursor_ABC-123\)/);
   assert.doesNotMatch(metaCalls[0].fields, /["']/);
   assert.equal(calls.filter((call) => call.host === "generativelanguage.googleapis.com").length, 5);
-  assert.equal(calls.filter((call) => call.host.endsWith(".chatgpt.site")).length, 4);
+  assert.equal(calls.filter((call) => call.host.endsWith(".chatgpt.site") && !call.preflight).length, 4);
+  assert.deepEqual(calls.flatMap(call=>call.preflight?[call.preflight]:[]),
+    ["meta","meta","probe","analysis","assertions","events","article"]);
   assert.ok(calls.filter((call) => call.host.endsWith(".chatgpt.site")).every((call) => call.authorization));
   assert.equal(finalPayload.action, "results");
   assert.equal(finalPayload.ai_probe.ok, true);
@@ -98,6 +105,11 @@ test("Meta 4xx never retries with a query credential", async () => {
     if (url.hostname === "graph.facebook.com") return Response.json({ error: { code: 100 } }, { status: 400 });
     if (url.pathname.endsWith("/ingest")) {
       const body = JSON.parse(init.body);
+      if (body.action === "authorize") {
+        assert.ok(!body.caption && !body.analysis && !body.assertions);
+        calls.at(-1).preflight=body.stage;
+        return Response.json({status:"ok",result:{authorized:true}});
+      }
       if (body.action === "prepare") return Response.json({ status: "ok", result: { observed_posts: 0, tasks: [] } });
       return Response.json({ status: "ok", result: { succeeded: 0 } });
     }

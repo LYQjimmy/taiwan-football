@@ -1,10 +1,10 @@
 import "server-only";
+import { currentObservation, observationGrant, sqlNow } from "./observation-sql";
 import { NEWS_PIPELINE_VERSION } from "./types";
 import type { PendingRevision } from "./pipeline.server";
 
 export type Lease = { name: string; owner: string };
 export type Claim = { lease: Lease; generation: string; runId: string; retryCount: number };
-import { sqlNow } from "./observation-sql";
 export { sqlNow };
 
 // SQLite's NOT NULL constraint turns a failed pre/postcondition into a
@@ -57,8 +57,7 @@ export async function leasedWrite(db: D1Database, lease: Lease, statements: D1Pr
 export function inputGuard(db: D1Database, row: PendingRevision) {
   return requireSQL(db, `EXISTS (SELECT 1 FROM raw_posts p JOIN raw_post_revisions r
     ON r.raw_post_id=p.raw_post_id AND r.revision_id=p.current_revision_id AND p.content_hash=r.content_hash
-    JOIN raw_post_observations o ON o.observation_id=p.current_observation_id AND o.raw_post_id=p.raw_post_id
-      AND o.revision_id=r.revision_id AND o.kind IN ('baseline','content','restored')
+    ${currentObservation}
     JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow} AND EXISTS (SELECT 1 FROM pipeline_leases m
       WHERE m.lease_name='news-model:'||p.source AND m.owner_token=g.owner_token AND m.expires_at>${sqlNow})
       AND g.owner_token=? AND o.observation_id=? AND o.seq=?
@@ -96,7 +95,7 @@ export function versions(keys: string) {
     e.event_state,e.last_source_published_at,e.transfer_status,e.transfer_outcome,e.agreement_scope,e.bid_status,
     a.article_id,a.current_revision_number,a.article_status,a.updated_at,r.article_revision_id,
     (SELECT json_group_array(json_array(es.assertion_id,es.source_role,
-      p.current_revision_id,p.content_hash,p.unavailable_at,v.unavailable_at,p.current_observation_id,s.observation_id,es.raw_post_id,s.revision_id,s.source,
+      p.current_revision_id,p.content_hash,p.unavailable_at,v.unavailable_at,p.current_observation_id,s.observation_id,es.raw_post_id,s.revision_id,s.source,${observationGrant},
       (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-model:'||p.source AND expires_at>${sqlNow}),
       (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-grant:'||p.source AND expires_at>${sqlNow})) ORDER BY es.assertion_id)
       FROM event_sources es JOIN source_assertions s USING(assertion_id)

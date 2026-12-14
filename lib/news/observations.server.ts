@@ -1,7 +1,7 @@
 import "server-only";
 import { commit, requireSQL, type Lease, leaseGuard } from "./write-fence.server";
 
-import { granted, sqlNow } from "./observation-sql";
+import { granted, observationGrant, sqlNow } from "./observation-sql";
 export { currentObservation } from "./observation-sql";
 
 export function grantGuard(db: D1Database, source: string) {
@@ -33,6 +33,14 @@ export function observation(db: D1Database, id: string, raw: string, rev: string
     VALUES (?,?,?,?,?,?,?)`).bind(id, raw, rev, seq, op, kind, at);
 }
 
+// Use the existing private lease store. Never expose the owner in a DTO,
+// article snapshot, assertion payload, or sidecar response.
+export function bindObservation(db: D1Database, id: string, source: string) {
+  return db.prepare(`INSERT INTO pipeline_leases (lease_name,owner_token,acquired_at,expires_at)
+    SELECT 'news-observation:'||?,owner_token,${sqlNow},expires_at FROM pipeline_leases
+    WHERE lease_name='news-grant:'||? AND length(owner_token)>0 AND expires_at>${sqlNow}`).bind(id,source);
+}
+
 // Include pending material not yet in U. Retire only proven material holds.
 // Disputes survive even when the disputed assertion itself must be removed.
 export function invalidate(db: D1Database, h: Head, cause: string, kind: string, at: string) {
@@ -40,6 +48,7 @@ export function invalidate(db: D1Database, h: Head, cause: string, kind: string,
   const affected = "SELECT assertion_id FROM source_assertions WHERE raw_post_id=? AND observation_id IS ?";
   const next = ["withdrawn","revoked"].includes(kind) ? "retracted" : "superseded";
   return [
+    db.prepare("DELETE FROM pipeline_leases WHERE lease_name='news-observation:'||?").bind(old),
     db.prepare(`UPDATE news_events SET review_state='needs_review',updated_at=? WHERE event_id IN
       (SELECT es.event_id FROM event_sources es JOIN source_assertions s USING(assertion_id)
        WHERE s.raw_post_id=? AND s.observation_id IS ? AND
@@ -75,7 +84,8 @@ export function invalidate(db: D1Database, h: Head, cause: string, kind: string,
 export function installedHead(db: D1Database, post: string, id: string, seq: number) {
   return requireSQL(db, `EXISTS (${headSQL} JOIN raw_post_revisions v ON v.raw_post_id=p.raw_post_id
     AND v.revision_id=p.current_revision_id AND v.content_hash=p.content_hash
-    WHERE p.raw_post_id=? AND p.current_observation_id=? AND o.seq=? AND p.processed=0)`, post, id, seq);
+    WHERE p.raw_post_id=? AND p.current_observation_id=? AND o.seq=? AND p.processed=0
+      AND (p.unavailable_at IS NOT NULL OR ${observationGrant}))`, post, id, seq);
 }
 
 export type Action = "withdrawn" | "unavailable" | "revoked" | "restored";
@@ -98,6 +108,7 @@ export async function changeAvailability(db: D1Database, h: Head, kind: Action, 
     db.prepare("DELETE FROM pipeline_leases WHERE lease_name='news-fetch:'||?").bind(h.source),
     observation(db,id,h.raw_post_id,h.current_revision_id,h.seq+1,operation,kind,at),
     ...invalidate(db,h,id,kind,at),
+    ...(kind === "restored" ? [bindObservation(db,id,h.source)] : []),
     db.prepare("UPDATE raw_posts SET current_observation_id=?,unavailable_at=?,processed=0 WHERE raw_post_id=?")
       .bind(id,kind === "restored" ? null : at,h.raw_post_id),
     installedHead(db,h.raw_post_id,id,h.seq+1),
@@ -118,6 +129,8 @@ export async function revokeSource(db:D1Database, source:string, grantId:string,
     db.prepare("DELETE FROM pipeline_leases WHERE lease_name IN ('news-access:'||?,'news-model:'||?) AND owner_token=?")
       .bind(source,source,grantId),
     db.prepare("DELETE FROM pipeline_leases WHERE lease_name='news-fetch:'||?").bind(source),
+    db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN
+      (SELECT 'news-observation:'||current_observation_id FROM raw_posts WHERE source=?)`).bind(source),
     db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN (SELECT 'news-task:'||pr.run_id FROM processing_runs pr
       JOIN raw_posts p USING(raw_post_id) WHERE p.source=?)`).bind(source),
     db.prepare(`UPDATE news_articles SET article_status='superseded' WHERE article_status='published' AND article_id IN

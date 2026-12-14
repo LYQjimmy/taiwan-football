@@ -96,9 +96,11 @@ function usage(payload: Record<string, unknown>): AIUsage {
   };
 }
 
-async function generate<T>(systemInstruction: string, input: unknown, schema: unknown, parse: (value: unknown) => T): Promise<{ value: T; usage: AIUsage }> {
+async function generate<T>(systemInstruction: string, input: unknown, schema: unknown, parse: (value: unknown) => T,
+  beforeSend: (() => Promise<void>) | null): Promise<{ value: T; usage: AIUsage }> {
   if (unsafeNewsData(input)) throw new AIProviderError("schema_invalid", false);
   const key = await apiKey();
+  if (beforeSend !== null) await beforeSend();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
@@ -161,6 +163,7 @@ export async function runGeminiMinimalTest(): Promise<{ ok: true; model: string;
     { test: "ok" },
     GEMINI_MINIMAL_SCHEMA,
     minimalResult,
+    null, // Standalone configuration check, with no source or task data.
   );
   return { ok: true, model: GEMINI_NEWS_MODEL, usage: result.usage };
 }
@@ -169,11 +172,11 @@ export class GeminiProvider implements AIProvider {
   readonly provider = "gemini";
   readonly model = GEMINI_NEWS_MODEL;
 
-  analyzeRawPost(input: RawPostAIInput): Promise<{ value: RawPostAnalysis; usage: AIUsage }> {
-    return generate(GEMINI_ANALYSIS_SYSTEM, input, GEMINI_ANALYSIS_SCHEMA, parseRawPostAnalysis);
+  analyzeRawPost(input: RawPostAIInput, beforeSend: () => Promise<void>): Promise<{ value: RawPostAnalysis; usage: AIUsage }> {
+    return generate(GEMINI_ANALYSIS_SYSTEM, input, GEMINI_ANALYSIS_SCHEMA, parseRawPostAnalysis, beforeSend);
   }
 
-  writeArticle(input: Parameters<AIProvider["writeArticle"]>[0]): Promise<{ value: ArticleProposal; usage: AIUsage }> {
-    return generate(GEMINI_ARTICLE_SYSTEM, articleInput(input.assertions), GEMINI_ARTICLE_SCHEMA, parseArticleProposal);
+  writeArticle(input: Parameters<AIProvider["writeArticle"]>[0], beforeSend: () => Promise<void>): Promise<{ value: ArticleProposal; usage: AIUsage }> {
+    return generate(GEMINI_ARTICLE_SYSTEM, articleInput(input.assertions), GEMINI_ARTICLE_SCHEMA, parseArticleProposal, beforeSend);
   }
 }

@@ -113,9 +113,9 @@ export type AIUsage = { inputTokens: number | null; outputTokens: number | null 
 export interface AIProvider {
   readonly provider: string;
   readonly model: string;
-  analyzeRawPost(input: RawPostAIInput): Promise<{ value: RawPostAnalysis; usage: AIUsage }>;
+  analyzeRawPost(input: RawPostAIInput, beforeSend: () => Promise<void>): Promise<{ value: RawPostAnalysis; usage: AIUsage }>;
   writeArticle(input: {
     event: EventCandidateProposal;
     assertions: DraftEvidence[];
-  }): Promise<{ value: ArticleProposal; usage: AIUsage }>;
+  }, beforeSend: () => Promise<void>): Promise<{ value: ArticleProposal; usage: AIUsage }>;
 }

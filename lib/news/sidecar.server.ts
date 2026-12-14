@@ -8,8 +8,9 @@ import type { GeminiErrorClass } from "../ai/gemini-error";
 import type { PublicInstagramPost } from "../meta-instagram.server";
 import { currentObservation } from "./observations.server";
 import { buildEventKey, enforceAnalysisInvariants, unsafeAnalysis, unsafeNewsData } from "./rules";
-import { beginFetch, acceptFetch, releaseFetch, type Segment } from "./fetch.server";
+import { authorizePage, beginFetch, acceptFetch, releaseFetch, type Segment } from "./fetch.server";
 import {
+  authorizeModel,
   sidecarDraftEvidence,
   markRun,
   prepareSidecarTasks,
@@ -280,6 +281,36 @@ async function processingTask(database: D1Database, result: Record<string, unkno
   ).first<PendingRevision & { retry_count: number }>();
   if (!pending) throw new Error("run_not_claimed");
   return { pending, claim: { runId, retryCount: pending.retry_count, generation, lease: { name: LEASE_NAME, owner } } };
+}
+
+// An authenticated, point-in-time preflight. Return only the decision.
+// The Worker must never reuse a response for another dispatch.
+export async function authorizeDispatch(value: unknown, database: D1Database) {
+  const row = object(value);
+  if (row.protocol !== 2 || row.action !== "authorize") throw new Error("schema_invalid");
+  const owner = requiredString(row.lease_token,100);
+  const base = ["protocol","action","lease_token","stage"];
+  if (row.stage === "meta") {
+    exactKeys(row,[...base,"source","fetch_id"]);
+    const source = requiredString(row.source);
+    if (!SOURCES.has(source)) throw new Error("schema_invalid");
+    await authorizePage(database,{name:LEASE_NAME,owner},source,requiredString(row.fetch_id,100));
+  } else {
+    const stage = requiredString(row.stage);
+    if (!["probe","analysis","assertions","events","article"].includes(stage)) throw new Error("schema_invalid");
+    exactKeys(row,[...base,"run_id","generation","revision_id","observation_id","observation_seq","content_hash",
+      ...(stage === "article" ? ["event_key","assertion_ids"] : [])]);
+    const {pending,claim} = await processingTask(database,row,owner);
+    if (stage === "article") {
+      if (!Array.isArray(row.assertion_ids)) throw new Error("schema_invalid");
+      await authorizeModel(database,pending,claim,{
+        eventKey:requiredString(row.event_key,2000), ids:row.assertion_ids.map(id=>requiredString(id,200)),
+      });
+    } else {
+      await authorizeModel(database,pending,claim);
+    }
+  }
+  return { authorized: true };
 }
 
 export async function prepareArticleEvidence(value: unknown, database: D1Database) {

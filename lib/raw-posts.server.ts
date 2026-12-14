@@ -4,7 +4,7 @@ import { commit, leaseGuard, requireSQL, type Lease } from "./news/write-fence.s
 import { getD1 } from "../db";
 import type { PublicInstagramPost } from "./meta-instagram.server";
 
-import { changeAvailability, grantGuard, headGuard, headSQL, installedHead, invalidate, observation, type Head } from "./news/observations.server";
+import { bindObservation, changeAvailability, grantGuard, headGuard, headSQL, installedHead, invalidate, observation, type Head } from "./news/observations.server";
 
 export type RawPostUpsertResult = {
   rawPostId: string;
@@ -80,7 +80,7 @@ export async function upsertRawPosts(posts: readonly PublicInstagramPost[], cont
         last_fetch_id=? WHERE raw_post_id=?`).bind(now,fetchId,raw));
     } else {
       const id = crypto.randomUUID(), seq = (h?.seq ?? 0) + 1;
-      writes.push(observation(db,id,raw,rev,seq,fetchId,"content",now));
+      writes.push(observation(db,id,raw,rev,seq,fetchId,"content",now),bindObservation(db,id,post.source));
       if (h) writes.push(...invalidate(db,h,id,"content",now));
       writes.push(db.prepare(`UPDATE raw_posts SET caption_raw=?,media_type=?,source_permalink=?,source_published_at=?,
         last_seen_at=MAX(?,last_seen_at),processed=0,content_hash=?,current_revision_id=?,current_observation_id=?,
@@ -114,6 +114,7 @@ export async function initializeObservations(db: D1Database) {
     const id = crypto.randomUUID(), now = new Date().toISOString();
     await commit(db,[headGuard(db,h),observation(db,id,h.raw_post_id,h.current_revision_id,1,"baseline-v2",
       h.unavailable_at ? "unavailable" : "baseline",now),...invalidate(db,h,id,"baseline",now),
+      ...(h.unavailable_at ? [] : [bindObservation(db,id,h.source)]),
       db.prepare("UPDATE raw_posts SET current_observation_id=?,processed=0 WHERE raw_post_id=?").bind(id,h.raw_post_id),
       installedHead(db,h.raw_post_id,id,1)]);
     initialized++;

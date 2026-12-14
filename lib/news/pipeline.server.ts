@@ -30,7 +30,7 @@ import {
 } from "./rules";
 
 import { currentObservation } from "./observations.server";
-import { granted } from "./observation-sql";
+import { modelGrant } from "./observation-sql";
 
 export type PendingRevision = {
   observation_id: string;
@@ -395,7 +395,7 @@ async function eventEvidence(database: D1Database, eventId: string, event: Event
       event.clubs.some(club => club !== publicClub(event))) return [];
   const approvedIds = new Set(selected.map(a => a.assertion_id));
   const rows = await database.prepare(`SELECT s.assertion_id,s.subject_text,s.predicate,s.object_text,s.modality,s.evidence_excerpt,s.source,
-    ${citationOrigin} origin_json,v.caption_raw ${evidenceRelations} WHERE es.event_id=? AND ${eligibleEvidence} AND ${granted("p.source","model")}`)
+    ${citationOrigin} origin_json,v.caption_raw ${evidenceRelations} WHERE es.event_id=? AND ${eligibleEvidence} AND ${modelGrant}`)
     .bind(eventId).all<AssertionForArticle & { origin_json: string; caption_raw: string }>();
   const evidence = (rows.results ?? []).flatMap(({ caption_raw, origin_json, ...a }) => {
     const origin = JSON.parse(origin_json) as CitationOrigin;
@@ -411,15 +411,48 @@ async function eventEvidence(database: D1Database, eventId: string, event: Event
   return evidence.filter(a => currentClaims.has(a.draft.supported_claim));
 }
 
+type WriterRequest = { eventKey: string; ids: string[] };
+
+// Check the complete writer input, including candidates that might not end
+// up in U. No grant or lease owner is sent to a provider.
+export async function authorizeModel(db: D1Database, row: PendingRevision, claim: Claim, writer?: WriterRequest) {
+  const checks = [...taskGuards(db,row,claim),versionGuard(db,claim),evidenceGuard(db,claim)];
+  if (writer) {
+    const { eventKey, ids } = writer;
+    if (!ids.length || new Set(ids).size !== ids.length) throw new Error("run_not_claimed");
+    checks.push(requireSQL(db,`EXISTS (SELECT 1 FROM pipeline_leases task,
+      json_each(json_extract(task.owner_token,'$.keys')) k
+      JOIN news_events e ON e.event_key=json_extract(k.value,'$[0]')
+        AND e.transfer_window IS json_extract(k.value,'$[1]')
+      WHERE task.lease_name=? AND e.event_key=? AND e.merged_into_event_id IS NULL
+        AND (SELECT COUNT(DISTINCT s.assertion_id) ${evidenceRelations}
+          WHERE es.event_id=e.event_id AND ${eligibleEvidence} AND ${modelGrant}
+          AND s.assertion_id IN (SELECT value FROM json_each(?)))=?)`,
+      "news-task:"+claim.runId,eventKey,JSON.stringify(ids),ids.length));
+  }
+  await commit(db,checks);
+}
+
 async function planArticle(database: D1Database, writes: D1PreparedStatement[], row: Pick<PendingRevision,"observation_id"|"revision_id"|"source_published_at"|"caption_raw">, previous: ExistingEvent | null, material: boolean, eventId: string, event: EventCandidateProposal, selected: AssertionForArticle[], provider: AIProvider,
-  correction?: { approval?:string; revision:string; evidence:Awaited<ReturnType<typeof eventEvidence>> }): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
+  work: { correction: { approval?:string; revision:string; evidence:Awaited<ReturnType<typeof eventEvidence>> } }
+    | { authorize: (request: WriterRequest) => Promise<void> }): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
+  const correction = "correction" in work ? work.correction : undefined;
   const assertions = correction?.evidence ?? await eventEvidence(database, eventId, event, row.revision_id, selected);
   if (!assertions.length) throw new AIProviderError("schema_invalid", false);
+  const beforeSend = async () => {
+    if ("authorize" in work) await work.authorize({
+      eventKey: buildEventKey(event,row.source_published_at),
+      ids: assertions.map(a=>a.draft.assertion_id),
+    });
+  };
+  // Custom providers also need a guard on entry. Gemini checks again after
+  // its asynchronous configuration lookup, immediately before fetch.
+  await beforeSend();
   // Keep the validation snapshot independent of any mutations by a provider.
   const proposal = await provider.writeArticle({
     event: { ...event, assertion_indexes: [], event_proposition: assertions.map(a => a.draft.supported_claim).join("") },
     assertions: assertions.map(a => ({ ...a.draft })),
-  });
+  }, beforeSend);
   if (unsafeNewsData(proposal.value)) throw new AIProviderError("schema_invalid", false);
   const ids = proposal.value.used_assertion_ids;
   const byId = new Map(assertions.map(({ draft, origin, facts }) => [draft.assertion_id, { ...draft, origin, facts }]));
@@ -593,8 +626,9 @@ export async function processRevision(database: D1Database, row: PendingRevision
     return;
   }
   try {
-    await commit(database, taskGuards(database,row,claim));
-    const analyzed = await provider.analyzeRawPost(input);
+    const beforeSend = () => authorizeModel(database,row,claim);
+    await beforeSend();
+    const analyzed = await provider.analyzeRawPost(input,beforeSend);
     const proposal = enforceAnalysisInvariants(input, analyzed.value);
     if (proposal.decision === "reject") {
       await markRun(database, row, claim, "succeeded", { ...analyzed.usage, processed: true });
@@ -606,7 +640,8 @@ export async function processRevision(database: D1Database, row: PendingRevision
     const editions: D1PreparedStatement[] = [];
     // Stage every affected event before a provider failure can interrupt writing.
     for (const { staged, event } of drafts) {
-      const articleUsage = await planArticle(database, editions, row, staged.existing, staged.material, staged.eventId, event, staged.selected, provider);
+      const articleUsage = await planArticle(database, editions, row, staged.existing, staged.material, staged.eventId, event, staged.selected, provider,
+        { authorize: request => authorizeModel(database,row,claim,request) });
       articleInputTokens += articleUsage.inputTokens ?? 0;
       articleOutputTokens += articleUsage.outputTokens ?? 0;
     }
@@ -865,7 +900,7 @@ export async function recheckEdition(db:D1Database,eventId:string,decision?:Deci
     await planArticle(db,writes,row,e,false,eventId,event,[],{
       provider:"local",model:"controlled-recheck",analyzeRawPost:async()=>{throw new Error("invalid_operation");},
       writeArticle:async()=>({value:{title,summary:needed.join(""),used_assertion_ids:ids},usage:{inputTokens:null,outputTokens:null}}),
-    },{revision,approval,evidence});
+    },{correction:{revision,approval,evidence}});
     if (approval) writes.push(db.prepare(`INSERT INTO assertion_status_history
       (history_id,assertion_id,previous_status,next_status,reason,cause_observation_id,created_at)
       VALUES (?,?,'active','active',?,?,${sqlNow})`).bind(approval,ids[0],auditReason(revision),first.origin.observation_id),
