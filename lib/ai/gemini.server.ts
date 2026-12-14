@@ -8,10 +8,9 @@ import type {
   RawPostAIInput,
   RawPostAnalysis,
 } from "../news/types";
-import { parseArticleProposal, parseRawPostAnalysis } from "../news/validation";
+import { parseArticleProposal } from "../news/validation";
+import { analyzeGeminiPost } from "./gemini-analysis";
 import {
-  GEMINI_ANALYSIS_SCHEMA,
-  GEMINI_ANALYSIS_SYSTEM,
   GEMINI_ARTICLE_SCHEMA,
   articleInput,
   GeminiOutputError,
@@ -154,8 +153,17 @@ export class GeminiProvider implements AIProvider {
   readonly provider = "gemini";
   readonly model = GEMINI_NEWS_MODEL;
 
-  analyzeRawPost(input: RawPostAIInput): Promise<{ value: RawPostAnalysis; usage: AIUsage }> {
-    return generate(GEMINI_ANALYSIS_SYSTEM, input, GEMINI_ANALYSIS_SCHEMA, parseRawPostAnalysis);
+  async analyzeRawPost(input: RawPostAIInput): Promise<{ value: RawPostAnalysis; usage: AIUsage }> {
+    const usage: AIUsage = { inputTokens: null, outputTokens: null };
+    const value = await analyzeGeminiPost(input, async (_stage, system, data, schema, parse) => {
+      const result = await generate(system, data, schema, parse);
+      for (const key of ["inputTokens", "outputTokens"] as const) {
+        const tokens = result.usage[key];
+        if (tokens !== null) usage[key] = (usage[key] ?? 0) + tokens;
+      }
+      return result.value;
+    });
+    return { value, usage };
   }
 
   writeArticle(input: Parameters<AIProvider["writeArticle"]>[0]): Promise<{ value: ArticleProposal; usage: AIUsage }> {

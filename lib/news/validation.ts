@@ -54,7 +54,7 @@ function nullableEnum<T extends string>(value: unknown, allowed: Set<string>): T
   return value === null ? null : enumValue<T>(value, allowed);
 }
 
-function assertion(value: unknown): SourceAssertionProposal {
+function assertion(value: unknown, emptyObjectMeansNull: boolean): SourceAssertionProposal {
   const row = object(value);
   const confidence = row.confidence;
   if (typeof confidence !== "number") throw new NewsTypeError();
@@ -63,7 +63,7 @@ function assertion(value: unknown): SourceAssertionProposal {
     assertion_type: string(row.assertion_type, 100),
     subject_text: string(row.subject_text, 200),
     predicate: string(row.predicate, 100),
-    object_text: nullableString(row.object_text, 300),
+    object_text: emptyObjectMeansNull && row.object_text === "" ? null : nullableString(row.object_text, 300),
     modality: enumValue(row.modality, MODALITIES),
     evidence_excerpt: string(row.evidence_excerpt, 500),
     confidence,
@@ -113,16 +113,26 @@ function eventCandidate(value: unknown): EventCandidateProposal {
   };
 }
 
-export function parseRawPostAnalysis(value: unknown): RawPostAnalysis {
-  const row = object(value);
-  if (!Array.isArray(row.assertions) || !Array.isArray(row.event_candidates)) throw new NewsTypeError();
-  if (row.assertions.length > 30 || row.event_candidates.length > 8) {
-    throw new Error("schema_invalid");
-  }
-  const result: RawPostAnalysis = {
+export function parseDecision(row: Record<string, unknown>): Pick<RawPostAnalysis, "decision" | "reason_codes"> {
+  return {
     decision: enumValue(row.decision, DECISIONS),
     reason_codes: stringArray(row.reason_codes, 20),
-    assertions: row.assertions.map(assertion),
+  };
+}
+
+export function parseAssertions(value: unknown, format: "internal" | "gemini" = "internal"): SourceAssertionProposal[] {
+  if (!Array.isArray(value)) throw new NewsTypeError();
+  if (value.length > 30) throw new Error("schema_invalid");
+  return value.map(item => assertion(item, format === "gemini"));
+}
+
+export function parseRawPostAnalysis(value: unknown): RawPostAnalysis {
+  const row = object(value);
+  if (!Array.isArray(row.event_candidates)) throw new NewsTypeError();
+  if (row.event_candidates.length > 8) throw new Error("schema_invalid");
+  const result: RawPostAnalysis = {
+    ...parseDecision(row),
+    assertions: parseAssertions(row.assertions),
     event_candidates: row.event_candidates.map(eventCandidate),
   };
   if (result.event_candidates.some((event) => event.assertion_indexes.some((index) => index >= result.assertions.length))) {

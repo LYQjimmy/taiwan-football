@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { build } from "vite";
+import Ajv from "ajv";
 import { runScheduledCycle } from "../sidecar/.wrangler/sidecar-compiled/index.js";
 
 // Load the actual server adapter, with no credentials or Worker environment.
@@ -21,7 +22,15 @@ const { GeminiProvider } = await import("data:text/javascript;base64," + Buffer.
 const input = { source: "433", caption: "Player A could join Club B.", source_post_timestamp: "2026-08-09T00:00:00Z" };
 const claim = { assertion_type: "transfer", subject_text: "Player A", object_text: "Club B",
   predicate: "could_join", evidence_excerpt: input.caption, modality: "possible", confidence: 0.9 };
-const analysis = { decision: "keep", reason_codes: [], assertions: [claim], event_candidates: [] };
+const decision = { decision: "keep", reason_codes: ["transfer_report"] };
+const event = {
+  category: "transfer", subcategory: null, players: ["Player A"], clubs: ["Club B"], competitions: [],
+  from_club: null, to_club: "Club B", transfer_status: "rumour", bid_status: "none", transfer_outcome: "pending",
+  agreement_scope: null, official_basis: null, transfer_fee: null, contract_length: null,
+  event_proposition: input.caption, assertion_indexes: [0],
+};
+const analysis = { ...decision, assertions: [claim], event_candidates: [event] };
+
 const text = value => ({ text: JSON.stringify(value) });
 const packet = (...parts) => ({ candidates: [{ finishReason: "STOP", content: { parts } }] });
 const signed = value => packet(
@@ -30,36 +39,96 @@ const signed = value => packet(
 );
 const endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent";
 
-test("runtime site excludes thoughts and signatures from analysis and writer", async t => {
+// Validate the synthetic reply against the actual outgoing schema, including
+// additionalProperties. The decision response never supplies downstream data.
+function mockSite(t, responses) {
+  const ajv = new Ajv();
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, endpoint);
+    const body = JSON.parse(init.body);
+    const schema = body.generationConfig.responseJsonSchema;
+    const value = responses[calls.length];
+    assert.ok(ajv.validate(schema, value), ajv.errorsText());
+    calls.push({ schema, input: JSON.parse(body.contents[0].parts[0].text) });
+    return Response.json({ ...signed(value), usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 } });
+  });
+  return calls;
+}
+
+test("RUNTIME-04 site combines schema-valid signed replies and forwards verified quotes only", async t => {
   const provider = new GeminiProvider();
   const article = { title: "A", summary: "B", used_assertion_ids: ["id"] };
-  let n = 0;
-  t.mock.method(globalThis, "fetch", async url => {
-    assert.equal(url, endpoint);
-    return Response.json(signed(n++ ? article : analysis));
-  });
-  assert.deepEqual((await provider.analyzeRawPost(input)).value, analysis);
+  const calls = mockSite(t, [decision, { assertions: [claim] }, { event_candidates: [event] }, article]);
+  const result = await provider.analyzeRawPost(input);
+  assert.deepEqual(result.value, analysis);
+  assert.deepEqual(result.usage, { inputTokens: 12, outputTokens: 15 });
   assert.deepEqual((await provider.writeArticle({ assertions: [] })).value, article);
+  assert.deepEqual(calls.map(c => c.schema.required), [
+    ["decision", "reason_codes"], ["assertions"], ["event_candidates"], ["title", "summary", "used_assertion_ids"],
+  ]);
+  assert.equal(calls[0].schema.additionalProperties, false);
+  assert.ok(!("maxItems" in calls[1].schema.properties.assertions));
+  assert.deepEqual(calls[2].input, { input, assertions: [{
+    evidence_excerpt: input.caption, subject_text: "Player A", object_text: "Club B", modality: "possible",
+  }] });
+  assert.doesNotMatch(JSON.stringify({ calls, result }), /canary/);
 });
 
-for (const [name, payload, reason] of [
-  ["empty signature", packet({ ...text(analysis), thoughtSignature: "" }), "part_structure"],
+for (const outcome of ["reject", "needs_review"]) test("RUNTIME-04 site stops on " + outcome, async t => {
+  const response = { decision: outcome, reason_codes: ["editorial"] };
+  const calls = mockSite(t, [response]);
+  const result = await new GeminiProvider().analyzeRawPost(input);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(result.value, { ...response, assertions: [], event_candidates: [] });
+});
+
+test("RUNTIME-04 site stops only after receiving an actual empty assertions array", async t => {
+  const calls = mockSite(t, [decision, { assertions: [] }]);
+  const result = await new GeminiProvider().analyzeRawPost(input);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(result.value, { ...decision, assertions: [], event_candidates: [] });
+});
+
+test("RUNTIME-04 site normalizes the provider's missing object marker before events", async t => {
+  const calls = mockSite(t, [decision, { assertions: [{ ...claim, object_text: "" }] }, { event_candidates: [] }]);
+  const { value } = await new GeminiProvider().analyzeRawPost(input);
+  assert.equal(value.assertions[0].object_text, null);
+  assert.equal(calls[2].input.assertions[0].object_text, null);
+});
+
+for (const [name, payload, reason, stage = "analysis"] of [
+  ["empty signature", packet({ ...text(decision), thoughtSignature: "" }), "part_structure"],
   ["multiple candidates", { candidates: [{}, {}] }, "candidate_count"],
   ["empty candidates", { candidates: [] }, "candidate_count"],
   ["truncated", { candidates: [{ finishReason: "MAX_TOKENS" }] }, "finish_reason"],
-  ["tool inside thought", packet({ thought: true, text: "x", functionCall: {} }, text(analysis)), "part_structure"],
-  ["unknown part key", packet({ ...text(analysis), unexpected: true }), "part_structure"],
-  ["bad signature type", packet({ ...text(analysis), thoughtSignature: 42 }), "part_structure"],
-  ["bad thought type", packet({ ...text(analysis), thought: "false" }), "part_structure"],
-  ["only thought", packet({ ...text(analysis), thought: true }), "missing_answer"],
+  ["tool inside thought", packet({ thought: true, text: "x", functionCall: {} }, text(decision)), "part_structure"],
+  ["unknown part key", packet({ ...text(decision), unexpected: true }), "part_structure"],
+  ["bad signature type", packet({ ...text(decision), thoughtSignature: 42 }), "part_structure"],
+  ["bad thought type", packet({ ...text(decision), thought: "false" }), "part_structure"],
+  ["only thought", packet({ ...text(decision), thought: true }), "missing_answer"],
   ["invalid JSON", packet({ text: "private-canary{" }), "json_parse"],
-  ["unsafe data", packet(text({ ...analysis, tools: [] })), "unsafe_output"],
-  ["wrong type", signed({ ...analysis, assertions: [{ ...claim, confidence: "1" }] }), "data_type"],
-  ["bad confidence", signed({ ...analysis, assertions: [{ ...claim, confidence: 2 }] }), "business_rule"],
-  ["31 assertions", signed({ ...analysis, assertions: Array(31).fill(claim) }), "business_rule"],
+  ["unsafe data", packet(text({ ...decision, tools: [] })), "unsafe_output"],
+  ["unexpected full analysis", signed(analysis), "business_rule"],
+  ["missing assertions", signed({}), "data_type", "assertions"],
+  ["wrong type", signed({ assertions: [{ ...claim, confidence: "1" }] }), "data_type", "assertions"],
+  ["bad confidence", signed({ assertions: [{ ...claim, confidence: 2 }] }), "business_rule", "assertions"],
+  ["31 assertions", signed({ assertions: Array(31).fill(claim) }), "business_rule", "assertions"],
+  ["unsupported quote", signed({ assertions: [{ ...claim, evidence_excerpt: "absent" }] }), "evidence_mismatch", "assertions"],
+  ["missing events", signed({}), "data_type", "events"],
+  ["bad event index", signed({ event_candidates: [{ ...event, assertion_indexes: [1] }] }), "business_rule", "events"],
 ]) test("runtime site rejects " + name, async t => {
-  t.mock.method(globalThis, "fetch", async () => Response.json(payload));
+  const stages = [];
+  const order = ["analysis", "assertions", "events"];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    const fields = JSON.parse(init.body).generationConfig.responseJsonSchema.properties;
+    const current = fields.decision ? "analysis" : fields.assertions ? "assertions" : "events";
+    stages.push(current);
+    if (current === stage) return Response.json(payload);
+    return Response.json(signed(fields.decision ? decision : { assertions: [claim] }));
+  });
   await assert.rejects(new GeminiProvider().analyzeRawPost(input), error => {
+    assert.deepEqual(stages, order.slice(0, order.indexOf(stage) + 1));
     assert.equal(error.errorClass, "schema_invalid");
     assert.equal(error.retryable, false);
     assert.equal(error.metadata.httpStatus, 200);
@@ -137,13 +206,14 @@ for (const [name, reply, reason] of [
 });
 
 test("runtime site combines only answer text and extracts numeric usage", async t => {
-  const raw = JSON.stringify(analysis);
+  const rejected = { decision: "reject", reason_codes: ["score"] };
+  const raw = JSON.stringify(rejected);
   const response = packet({ text: raw.slice(0, 8), thoughtSignature: "synthetic-canary" },
     { text: "private-canary", thought: true }, { text: raw.slice(8) });
   response.usageMetadata = { promptTokenCount: 4, candidatesTokenCount: 5 };
   t.mock.method(globalThis, "fetch", async () => Response.json(response));
   assert.deepEqual(await new GeminiProvider().analyzeRawPost(input), {
-    value: analysis, usage: { inputTokens: 4, outputTokens: 5 },
+    value: { ...rejected, assertions: [], event_candidates: [] }, usage: { inputTokens: 4, outputTokens: 5 },
   });
 });
 

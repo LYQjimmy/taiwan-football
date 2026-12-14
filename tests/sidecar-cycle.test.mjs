@@ -42,7 +42,7 @@ for (const writerFailure of [false, "upstream", "evidence"]) test("scheduled sid
       if (system.includes("requested structured object")) return geminiResponse({ ok: true });
       if (system.includes("source-assertion extraction engine")) return geminiResponse({ assertions: analysis.assertions });
       if (system.includes("event proposal engine")) return geminiResponse({ event_candidates: analysis.event_candidates });
-      if (system.includes("extraction engine")) return geminiResponse(analysis);
+      if (system.includes("extraction engine")) return geminiResponse({ decision: analysis.decision, reason_codes: analysis.reason_codes });
       assert.deepEqual(JSON.parse(body.contents[0].parts[0].text), {assertions:[{assertion_id:"stable-fixture-id",supported_claim:"Player A 可能加盟 Club B。"}]});
       if (writerFailure === "evidence") return geminiResponse({ title: "unverified", summary: "unverified", used_assertion_ids: ["stable-fixture-id"] });
       if (writerFailure === "upstream") return Response.json({ error: { code: 503, status: "UNAVAILABLE" } }, { status: 503 });

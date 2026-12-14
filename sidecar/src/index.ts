@@ -1,8 +1,5 @@
+import { analyzeGeminiPost } from "../../lib/ai/gemini-analysis";
 import {
-  GEMINI_ANALYSIS_SCHEMA,
-  GEMINI_ANALYSIS_SYSTEM,
-  GEMINI_ASSERTIONS_SCHEMA,
-  GEMINI_ASSERTIONS_SYSTEM,
   GEMINI_ARTICLE_SCHEMA,
   articleInput,
   GeminiOutputError,
@@ -10,8 +7,6 @@ import {
   minimalResult,
   type OutputFailure,
   GEMINI_ARTICLE_SYSTEM,
-  GEMINI_EVENTS_SCHEMA,
-  GEMINI_EVENTS_SYSTEM,
   GEMINI_MINIMAL_SCHEMA,
   GEMINI_MINIMAL_SYSTEM,
   GEMINI_NEWS_MODEL,
@@ -20,7 +15,7 @@ import { classifyGeminiHttpError, safeGoogleCode, safeGoogleStatus, type GeminiE
 import { supportedClaim } from "../../lib/news/article-evidence";
 import { buildEventKey, enforceAnalysisInvariants, publicClub, unsafeNewsData } from "../../lib/news/rules";
 import type { AIUsage, DraftEvidence, RawPostAnalysis, RawPostAIInput } from "../../lib/news/types";
-import { parseArticleProposal, parseRawPostAnalysis } from "../../lib/news/validation";
+import { parseArticleProposal } from "../../lib/news/validation";
 
 const META_ORIGIN = "https://graph.facebook.com";
 const GEMINI_ORIGIN = "https://generativelanguage.googleapis.com";
@@ -296,42 +291,13 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
   let stage: Exclude<CycleProcessingStatus["stage"], "probe" | null> = "analysis";
   try {
     const input: RawPostAIInput = { source: task.source, source_post_timestamp: task.source_post_timestamp, caption: task.caption };
-    const analyzed = await gemini(GEMINI_ANALYSIS_SYSTEM, input, GEMINI_ANALYSIS_SCHEMA, (value) => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) throw new GeminiOutputError("data_type");
-      return parseRawPostAnalysis({ ...(value as Record<string, unknown>), assertions: [], event_candidates: [] });
-    }, env, fetcher);
-    let combined = analyzed.value;
-    if (combined.decision === "keep") {
-      stage = "assertions";
-      const assertions = await gemini(GEMINI_ASSERTIONS_SYSTEM, input, GEMINI_ASSERTIONS_SCHEMA, (value) => {
-        if (!value || typeof value !== "object" || Array.isArray(value)) throw new GeminiOutputError("data_type");
-        const row = value as Record<string, unknown>;
-        const normalized = Array.isArray(row.assertions) ? row.assertions.map((item) => {
-          if (!item || typeof item !== "object") return item;
-          const assertion = item as Record<string, unknown>;
-          return { ...assertion, object_text: assertion.object_text === "" ? null : assertion.object_text };
-        }) : row.assertions;
-        const parsed = parseRawPostAnalysis({ decision: "keep", reason_codes: [], assertions: normalized, event_candidates: [] }).assertions;
-        if (parsed.some(a => !input.caption.includes(a.evidence_excerpt) ||
-            !a.evidence_excerpt.includes(a.subject_text) || (a.object_text && !a.evidence_excerpt.includes(a.object_text)))) {
-          throw new GeminiOutputError("evidence_mismatch");
-        }
-        return parsed;
-      }, env, fetcher);
-      combined = { ...combined, assertions: assertions.value };
-    }
-    if (combined.decision === "keep" && combined.assertions.length > 0) {
-      stage = "events";
-      // Preserve the index mapping without relaying model-authored free text.
-      const quotes = combined.assertions.map(({ evidence_excerpt, subject_text, object_text, modality }) =>
-        ({ evidence_excerpt, subject_text, object_text, modality }));
-      const events = await gemini(GEMINI_EVENTS_SYSTEM, { input, assertions: quotes }, GEMINI_EVENTS_SCHEMA, (value) => {
-        if (!value || typeof value !== "object" || Array.isArray(value)) throw new GeminiOutputError("data_type");
-        const { event_candidates } = value as Record<string, unknown>;
-        return parseRawPostAnalysis({ decision: "keep", reason_codes: [], assertions: combined.assertions, event_candidates }).event_candidates;
-      }, env, fetcher);
-      combined = { ...combined, event_candidates: events.value };
-    }
+    let analysisUsage: AIUsage = { inputTokens: null, outputTokens: null };
+    const combined = await analyzeGeminiPost(input, async (step, system, data, schema, parse) => {
+      stage = step;
+      const result = await gemini(system, data, schema, parse, env, fetcher);
+      if (step === "analysis") analysisUsage = result.usage;
+      return result.value;
+    });
     const enforced = enforceAnalysisInvariants(input, combined);
     verifiedAnalysis = enforced;
     const articles = [];
@@ -373,7 +339,7 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
         articles.push({ event_key: draft.event_key, ...article.value, usage: article.usage });
       }
     }
-    return { run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced, articles, usage: analyzed.usage, error: null, diagnostic_stage: null };
+    return { run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced, articles, usage: analysisUsage, error: null, diagnostic_stage: null };
   } catch (error) {
     const safe = error instanceof UpstreamFailure ? error.safe : { error_class: "schema_invalid" as const, retryable: false, http_status: null, google_code: null, google_status: null };
     return { run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: verifiedAnalysis, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage,

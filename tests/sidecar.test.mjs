@@ -1346,9 +1346,7 @@ async function interceptedPublication(t, route, attack) {
       let response;
       if (fields.decision) {
         calls.push("analysis");
-        // Site adapter expects a complete analysis even though its advertised
-        // schema requests a decision only (audit I, outside this test).
-        response = route === "site" ? analysis : { decision: "keep", reason_codes: [] };
+        response = { decision: analysis.decision, reason_codes: analysis.reason_codes };
       } else if (fields.assertions) {
         calls.push("assertions");
         response = { assertions: analysis.assertions };
@@ -1384,10 +1382,10 @@ async function interceptedPublication(t, route, attack) {
   const expected = route === "site" ? [] : ["state", "meta", "meta", "prepare"];
   if (!captions[attack]) {
     expected.push("analysis");
-    if (route === "sidecar" && !["invalid", "missing"].includes(attack)) {
+    if (!["invalid", "missing"].includes(attack)) {
       expected.push("assertions");
       if (attack !== "predicate") expected.push("events");
-      if (!["predicate", "event"].includes(attack)) expected.push("evidence");
+      if (route === "sidecar" && !["predicate", "event"].includes(attack)) expected.push("evidence");
     }
     if (!["predicate", "event", "draft", "unbound", "invalid", "missing"].includes(attack)) expected.push("article");
   }
@@ -2010,9 +2008,8 @@ for (const route of ["site", "sidecar"]) for (const revised of [false, true]) {
   }
 }
 
-test("runtime Miniflare D1 keeps invalid signed assertions in review without storing diagnostics", async t => {
+async function runtimeDatabase(t) {
   const { Miniflare } = await import("miniflare");
-  const { runScheduledCycle } = await import("../sidecar/.wrangler/sidecar-compiled/index.js");
   const mf = new Miniflare({
     modules: true, script: "export default { fetch() { return new Response(null) } }",
     d1Databases: ["DB"], d1Persist: false,
@@ -2025,6 +2022,12 @@ test("runtime Miniflare D1 keeps invalid signed assertions in review without sto
     const sql = await readFile(path.join(root, "drizzle", tag + ".sql"), "utf8");
     await db.batch(sql.split("--> statement-breakpoint").map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
   }
+  return db;
+}
+
+test("runtime Miniflare D1 keeps invalid signed assertions in review without storing diagnostics", async t => {
+  const { runScheduledCycle } = await import("../sidecar/.wrangler/sidecar-compiled/index.js");
+  const db = await runtimeDatabase(t);
   const post = { id: "synthetic", media_type: "IMAGE", caption: "Player A could join Club B.",
     permalink: "https://www.instagram.com/p/synthetic/", timestamp: "2026-08-09T13:00:00Z" };
   const result = await runScheduledCycle({
@@ -2060,4 +2063,52 @@ test("runtime Miniflare D1 keeps invalid signed assertions in review without sto
   assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM news_articles").first("n"), 0);
   assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM source_assertions").first("n"), 0);
   assert.deepEqual((await db.prepare("PRAGMA foreign_key_check").all()).results, []);
+});
+
+test("RUNTIME-04 site Miniflare D1 binds published evidence to the real staged analysis", async t => {
+  const database = await runtimeDatabase(t);
+  const raw = await siteModule("lib/raw-posts.server.ts");
+  const { processPendingNews } = await sitePipeline();
+  const caption = "Player A could join Club B.";
+  globalThis.__SITES_D1_TEST_DATABASE__ = database;
+  try {
+    await raw.upsertRawPosts([{ source: "fabriziorom", id: "synthetic", caption, media_type: "IMAGE",
+      permalink: "https://www.instagram.com/p/synthetic/", timestamp: "2026-08-09T13:00:00Z" }]);
+  } finally { delete globalThis.__SITES_D1_TEST_DATABASE__; }
+
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent");
+    const body = JSON.parse(init.body);
+    const fields = body.generationConfig.responseJsonSchema.properties;
+    calls.push(Object.keys(fields)[0]);
+    let value;
+    if (fields.decision) value = { decision: "keep", reason_codes: ["transfer_report"] };
+    else if (fields.assertions) value = { assertions: [{ assertion_type: "transfer", subject_text: "Player A",
+      predicate: "could_join", object_text: "Club B", modality: "possible", evidence_excerpt: caption, confidence: 0.9 }] };
+    else if (fields.event_candidates) value = { event_candidates: [{ category: "transfer", subcategory: null,
+      players: ["Player A"], clubs: ["Club B"], competitions: [], from_club: null, to_club: "Club B",
+      transfer_status: "rumour", bid_status: "none", transfer_outcome: "pending", agreement_scope: null,
+      official_basis: null, transfer_fee: null, contract_length: null, event_proposition: caption, assertion_indexes: [0] }] };
+    else {
+      const [citation] = JSON.parse(body.contents[0].parts[0].text).assertions;
+      value = { title: citation.supported_claim, summary: citation.supported_claim, used_assertion_ids: [citation.assertion_id] };
+    }
+    return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [
+      { thought: true, text: "thought-canary" }, { text: JSON.stringify(value), thoughtSignature: "synthetic-canary" },
+    ] } }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 } });
+  });
+  const summary = await processPendingNews({ database });
+  assert.deepEqual(calls, ["decision", "assertions", "event_candidates", "title"]);
+  assert.equal(summary.succeeded, 1);
+  const run = await database.prepare("SELECT status,input_tokens,output_tokens FROM processing_runs").first();
+  assert.deepEqual(run, { status: "succeeded", input_tokens: 16, output_tokens: 20 });
+  const evidence = await database.prepare(`SELECT s.evidence_excerpt,r.title,r.summary FROM article_evidence e
+    JOIN source_assertions s ON s.assertion_id=e.assertion_id
+    JOIN article_revisions r ON r.article_revision_id=e.article_revision_id
+    JOIN news_articles a ON a.article_id=r.article_id WHERE a.article_status='published'`).all();
+  assert.equal(evidence.results.length, 1);
+  assert.equal(evidence.results[0].evidence_excerpt, caption);
+  assert.doesNotMatch(JSON.stringify(evidence.results), /canary/);
+  assert.deepEqual((await database.prepare("PRAGMA foreign_key_check").all()).results, []);
 });
