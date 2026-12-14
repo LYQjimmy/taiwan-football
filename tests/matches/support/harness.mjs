@@ -37,6 +37,9 @@ const MODULE_IDS = {
   apiRoute: "/app/api/matches/route.ts",
   ingestRoute: "/app/api/internal/matches-sidecar/ingest/route.ts",
   quota: "/lib/matches/quota.server.ts",
+  quotaConfig: "/lib/matches/quota-config.ts",
+  quotaContract: "/lib/matches/quota-contract.ts",
+  claimRoute: "/app/api/internal/matches-sidecar/quota/claim/route.ts",
 };
 
 // The baseline migrations every existing suite runs against. Kept as-is so the
@@ -110,6 +113,8 @@ function statement(sqlite, sql, bound) {
   const prepared = sqlite.prepare(sql);
   const rowReturning = returnsRows(sql);
   return {
+    // Exposed so a test hook can target a specific statement in a batch.
+    sql,
     bind(...values) {
       return statement(sqlite, sql, values.map(toSqliteValue));
     },
@@ -159,8 +164,8 @@ export async function createTestDatabase(migrations = MIGRATIONS) {
     // calls `batch()` can be raced here: `beforeBatch` runs after that read and
     // before the batch opens its transaction, which is exactly the window a
     // second instance would use to take a lease over. `beforeStatement` runs
-    // inside the transaction before statement `index`. Both hooks fire once
-    // and are then cleared, so a retry inside a hook is not re-entered.
+    // inside the transaction before each statement; returning `false` keeps
+    // the hook installed to scan later statements, otherwise it fires once.
     beforeBatch: null,
     beforeStatement: null,
     prepare(sql) {
@@ -180,8 +185,8 @@ export async function createTestDatabase(migrations = MIGRATIONS) {
         for (const [index, item] of list.entries()) {
           if (typeof d1.beforeStatement === "function") {
             const hook = d1.beforeStatement;
-            d1.beforeStatement = null;
-            await hook(index, item);
+            const clear = await hook(index, item);
+            if (clear !== false) d1.beforeStatement = null;
           }
           results.push(await item.run());
         }
@@ -355,6 +360,10 @@ export function apiFootballFixtures(fixtures, { errors = [] } = {}) {
   };
 }
 
+export function apiFootballStatus({ used = 0, limit = 1000 } = {}) {
+  return { response: { requests: { current: used, limit_day: limit } } };
+}
+
 export function footballDataTeam({ id, name, shortName = null, crest = null }) {
   return { id, name, shortName, crest };
 }
@@ -406,26 +415,117 @@ export const TEST_ENV = {
 
 export function providerRouter(overrides = {}) {
   return (url) => {
-    if (url.hostname === "v3.football.api-sports.io" && url.pathname === "/leagues") {
-      return overrides.leagues
-        ? overrides.leagues(url)
-        : { body: apiFootballLeagues([]) };
-    }
-    if (url.hostname === "v3.football.api-sports.io" && url.pathname === "/fixtures") {
-      return overrides.fixtures
-        ? overrides.fixtures(url)
-        : { body: apiFootballFixtures([]) };
+    if (url.hostname === "v3.football.api-sports.io") {
+      if (url.pathname === "/status") {
+        return overrides.status
+          ? overrides.status(url)
+          : { body: apiFootballStatus() };
+      }
+      if (url.pathname === "/leagues") {
+        return overrides.leagues
+          ? overrides.leagues(url)
+          : { body: apiFootballLeagues([]) };
+      }
+      if (url.pathname === "/fixtures") {
+        return overrides.fixtures
+          ? overrides.fixtures(url)
+          : { body: apiFootballFixtures([]) };
+      }
     }
     if (url.hostname === "api.football-data.org") {
       return overrides.footballData
         ? overrides.footballData(url)
         : { body: footballDataMatches([]) };
     }
+    if (url.hostname === "sites.test" && url.pathname.endsWith("/quota/claim")) {
+      return overrides.claim
+        ? overrides.claim(url)
+        : { status: 500, body: { error: "quota_store_unavailable" } };
+    }
     if (url.hostname === "sites.test" && url.pathname.endsWith("/ingest")) {
       return overrides.ingest ? overrides.ingest(url) : { body: { ok: true } };
     }
     throw new Error(`unexpected_request:${url}`);
   };
+}
+
+/**
+ * Wire the real claim and ingest routes into the fetch mock. Provider traffic
+ * still comes from `overrides`; Sites traffic executes the actual route module
+ * against the local D1 shim, so the pipeline test covers auth, policy
+ * resolution, the ledger claim/settlement and the final atomic batch.
+ */
+export function governedRouter(harness, overrides = {}) {
+  const provider = providerRouter(overrides);
+  return async (url, init) => {
+    if (url.hostname === "sites.test") {
+      if (url.pathname.endsWith("/ingest") && overrides.ingest) {
+        return overrides.ingest(url);
+      }
+      const request = new Request(url.toString(), {
+        method: init.method ?? "GET",
+        headers: init.headers,
+        body: init.body ?? undefined,
+      });
+      if (url.pathname.endsWith("/quota/claim")) {
+        return harness.modules.claimRoute.POST(request);
+      }
+      if (url.pathname.endsWith("/ingest")) {
+        return harness.modules.ingestRoute.POST(request);
+      }
+    }
+    return provider(url);
+  };
+}
+
+export function fakeClock(start = new Date()) {
+  let current = start instanceof Date ? start.getTime() : Date.parse(start);
+  const sleeps = [];
+  return {
+    clock: () => new Date(current),
+    async sleep(milliseconds) {
+      sleeps.push(milliseconds);
+      current += milliseconds;
+    },
+    advance(milliseconds) {
+      current += milliseconds;
+    },
+    sleeps,
+    today() {
+      return new Date(current).toISOString().slice(0, 10);
+    },
+  };
+}
+
+export const GOVERNANCE_ENV = {
+  MATCHES_QUOTA_GOVERNANCE: "enabled",
+  MATCHES_QUOTA_CAP_SCHEDULE: "50",
+  MATCHES_QUOTA_CAP_RETRY: "10",
+  MATCHES_QUOTA_CAP_MANUAL: "10",
+  MATCHES_QUOTA_SAFETY_BUFFER: "0",
+  MATCHES_QUOTA_LIMIT: "1000",
+};
+
+/**
+ * Apply deployment-like env values for one test and restore the previous ones.
+ * The claim/ingest routes and the sidecar read their flags from the runtime env,
+ * exactly like a real deployment.
+ */
+export async function withEnv(values, run) {
+  const previous = new Map();
+  for (const [name, value] of Object.entries(values)) {
+    previous.set(name, process.env[name]);
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  try {
+    return await run();
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
 }
 
 export async function runSidecar(harness, options = {}) {
@@ -435,18 +535,34 @@ export async function runSidecar(harness, options = {}) {
     overrides = {},
     handler,
     requestIntervalMs,
+    clock,
+    sleep,
+    purpose,
+    subrequestLimit,
   } = options;
   const mock = installFetchMock(handler ?? providerRouter(overrides));
+  const previousClock = globalThis.__SITES_MATCHES_TEST_CLOCK__;
+  if (clock !== undefined) globalThis.__SITES_MATCHES_TEST_CLOCK__ = clock;
   try {
+    const runOptions = {};
+    if (requestIntervalMs !== undefined) runOptions.requestIntervalMs = requestIntervalMs;
+    if (clock !== undefined) runOptions.clock = clock;
+    if (sleep !== undefined) runOptions.sleep = sleep;
+    if (purpose !== undefined) runOptions.purpose = purpose;
+    if (subrequestLimit !== undefined) runOptions.subrequestLimit = subrequestLimit;
     const result = await harness.modules.sidecar.runScheduledMatchSync(
       { ...TEST_ENV, ...env },
       now,
-      requestIntervalMs === undefined ? undefined : { requestIntervalMs },
+      runOptions,
     );
-    const ingestCall = mock.calls.find((call) => call.method === "POST");
+    const ingestCall = mock.calls.find(
+      (call) => call.method === "POST" && call.pathname.endsWith("/ingest"),
+    );
     const payload = ingestCall?.body ? JSON.parse(ingestCall.body) : null;
     return { result, payload, calls: mock.calls };
   } finally {
+    if (previousClock === undefined) delete globalThis.__SITES_MATCHES_TEST_CLOCK__;
+    else globalThis.__SITES_MATCHES_TEST_CLOCK__ = previousClock;
     mock.restore();
   }
 }

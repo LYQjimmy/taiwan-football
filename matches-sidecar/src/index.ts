@@ -14,12 +14,35 @@ import type {
   NormalizedFixture,
   NormalizedTeam,
 } from "../../lib/matches/types";
+import {
+  derivePlanDigest,
+} from "../../lib/matches/quota-contract";
+import type {
+  QuotaPhase,
+  QuotaPlanItem,
+  QuotaPurpose,
+  QuotaSettlementEnvelopeShape,
+} from "../../lib/matches/quota-contract";
+
+type QuotaObservation = {
+  used: number;
+  limit: number | null;
+  observedAt: string;
+  source: "status" | "header" | "config";
+};
 
 interface Env {
   API_FOOTBALL_KEY?: string;
   FOOTBALL_DATA_KEY?: string;
   MATCHES_SIDECAR_TOKEN?: string;
   SITES_INTERNAL_BASE_URL: string;
+  /**
+   * Deployment switch for Phase 1A-6b-2. Default off keeps the exact baseline
+   * request/payload contract. The Sites Worker has its own flag and refuses a
+   * claim while its side is off, so a half-enabled deployment fails closed
+   * before the first billable provider call.
+   */
+  MATCHES_QUOTA_GOVERNANCE?: string;
 }
 
 interface ExecutionContext {
@@ -502,8 +525,7 @@ async function apiFootballResults(
   return { requests: 1 + tasks.length, results };
 }
 
-async function footballDataResults(env: Env, from: string, to: string) {
-  const key = env.FOOTBALL_DATA_KEY?.trim();
+async function footballDataResults(env: Env, from: string, to: string) {  const key = env.FOOTBALL_DATA_KEY?.trim();
   const unsupported = COMPETITIONS.filter((competition) => !competition.footballDataCode)
     .map((competition) => ({
       competitionId: competition.id,
@@ -560,6 +582,1277 @@ async function footballDataResults(env: Env, from: string, to: string) {
   return { requests: supported.length, results: [...results, ...unsupported] };
 }
 
+/* -------------------------------------------------------------------------- */
+/* Phase 1A-6b-2 governed pipeline (Mode A only)                              */
+/* -------------------------------------------------------------------------- */
+
+const GOVERNANCE_FLAG = "MATCHES_QUOTA_GOVERNANCE";
+const CLAIM_PATH = "/api/internal/matches-sidecar/quota/claim";
+const INGEST_PATH = "/api/internal/matches-sidecar/ingest";
+const MAX_SUBREQUESTS = 50;
+/**
+ * Minimum tail reserved after each step. Tails only cover calls that must
+ * still happen for the settlement to be deliverable; the optional football-data
+ * audit and `/status` probe are not reserved (they are skipped when the budget
+ * cannot hold them). Worst-case full run stays at 49 calls (§11.1).
+ */
+const STATUS_TAIL = 4; // claim A + /leagues + claim B + ingest
+const CLAIM_A_TAIL = 3; // /leagues + claim B + ingest
+const CATALOG_TAIL = 2; // claim B + ingest
+const GOVERNED_TIMEOUT_MS = 20_000;
+const DAILY_LIMIT_HEADER = "x-ratelimit-requests-limit";
+const DAILY_REMAINING_HEADER = "x-ratelimit-requests-remaining";
+const MINUTE_LIMIT_HEADER = "x-ratelimit-limit";
+const MINUTE_REMAINING_HEADER = "x-ratelimit-remaining";
+
+type GovernedClock = () => Date;
+type GovernedSleep = (milliseconds: number) => Promise<void>;
+
+/**
+ * A controlled stop: the run did not start the refused call, so its unit is
+ * not counted as consumed. Only `GovernedStop` means "nothing was sent"; a
+ * plain rejection from `fetch()` is a network failure and still counts.
+ */
+class GovernedStop extends Error {
+  readonly code: string;
+
+  constructor(code: string) {
+    super(code);
+    this.name = "GovernedStop";
+    this.code = code;
+  }
+}
+
+type GovernedContext = {
+  env: Env;
+  clock: GovernedClock;
+  sleep: GovernedSleep;
+  purpose: QuotaPurpose;
+  quotaDay: string;
+  ownerToken: string;
+  runId: string;
+  budget: { used: number; limit: number };
+  leaseExpiresAt: number | null;
+  observation: QuotaObservation | null;
+  lastSentObservationAt: string | null;
+  providerRemaining: number | null;
+  nextRequestAt: number;
+  minuteCooldownUntil: number;
+  providerRequests: number;
+  footballDataRequests: number;
+  tags: Set<string>;
+};
+
+type GovernedPlanTask = {
+  leagueId: number;
+  season: number;
+  competitionIds: string[];
+};
+
+type GovernedClaim =
+  | {
+      granted: true;
+      reservationId: string;
+      leaseEpoch: string;
+      leaseExpiresAt: string;
+      replayed: boolean;
+    }
+  | { granted: false; reason: string };
+
+function isGovernanceEnabled(env: Env) {
+  return env[GOVERNANCE_FLAG]?.trim().toLowerCase() === "enabled";
+}
+
+function readInteger(value: unknown): number | null {
+  if (typeof value === "number" && Number.isSafeInteger(value)) return value;
+  if (typeof value !== "string" || !/^\d+$/.test(value.trim())) return null;
+  const parsed = Number(value.trim());
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function utcDay(date: Date) {
+  return date.toISOString().slice(0, 10);
+}
+
+function isValidDay(value: string | null): value is string {
+  if (value === null || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function apiFootballHeaders(env: Env) {
+  return {
+    "x-apisports-key": env.API_FOOTBALL_KEY?.trim() ?? "",
+    accept: "application/json",
+  };
+}
+
+function footballDataHeaders(env: Env) {
+  return {
+    "X-Auth-Token": env.FOOTBALL_DATA_KEY?.trim() ?? "",
+    accept: "application/json",
+  };
+}
+
+function assertCanFetch(
+  ctx: GovernedContext,
+  options: { tail?: number; crossDay?: boolean; timeoutMs?: number } = {},
+) {
+  const tail = options.tail ?? 0;
+  const timeoutMs = options.timeoutMs ?? GOVERNED_TIMEOUT_MS;
+  if (ctx.budget.used + 1 + tail > ctx.budget.limit) {
+    throw new GovernedStop("subrequest_budget_exhausted");
+  }
+  if (
+    ctx.leaseExpiresAt !== null &&
+    ctx.clock().getTime() + timeoutMs >= ctx.leaseExpiresAt
+  ) {
+    throw new GovernedStop("lease_expired");
+  }
+  if (!options.crossDay && utcDay(ctx.clock()) !== ctx.quotaDay) {
+    throw new GovernedStop("quota_day_boundary");
+  }
+}
+
+/**
+ * The single outbound wrapper for every governed call. Budget and the live
+ * lease deadline are checked before the request (G-03/G-06); a refused call
+ * never reaches the network and is never counted as a provider request.
+ */
+async function governedRequest(
+  ctx: GovernedContext,
+  url: URL,
+  init: RequestInit,
+  options: { tail?: number; crossDay?: boolean; timeoutMs?: number } = {},
+): Promise<JsonResponse> {
+  assertCanFetch(ctx, options);
+  const timeoutMs = options.timeoutMs ?? GOVERNED_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  ctx.budget.used += 1;
+  try {
+    const response = await fetch(url, {
+      ...init,
+      headers: init.headers,
+      signal: controller.signal,
+      redirect: "error",
+    });
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    return { response, body };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function waitForPacing(ctx: GovernedContext, intervalMs: number) {
+  const now = ctx.clock().getTime();
+  const wait = Math.max(
+    0,
+    ctx.nextRequestAt - now,
+    ctx.minuteCooldownUntil - now,
+  );
+  if (wait > 0) await ctx.sleep(wait);
+  ctx.nextRequestAt = ctx.clock().getTime() + intervalMs;
+}
+
+function applyObservation(ctx: GovernedContext, observation: QuotaObservation) {
+  if (observation.observedAt.slice(0, 10) !== ctx.quotaDay) {
+    // G-04: a sample attributed to another UTC day is not a transient error.
+    throw new GovernedStop("day_mismatch");
+  }
+  if (ctx.observation && observation.used < ctx.observation.used) {
+    // A newer same-day counter regression is anomalous, not a network failure.
+    throw new GovernedStop("quota_counter_mismatch");
+  }
+  if (
+    ctx.observation &&
+    observation.observedAt <= ctx.observation.observedAt
+  ) {
+    return;
+  }
+  ctx.observation = observation;
+  if (observation.limit !== null) {
+    ctx.providerRemaining = Math.max(0, observation.limit - observation.used);
+  }
+}
+
+function observeDailyHeaders(
+  ctx: GovernedContext,
+  headers: Headers,
+  observedAt: string,
+) {
+  const remainingRaw = headers.get(DAILY_REMAINING_HEADER);
+  const limitRaw = headers.get(DAILY_LIMIT_HEADER);
+  // Missing headers are explicitly not an error (§7.5 rule 7). One present
+  // header cannot be converted, so it is also treated as absent.
+  if (remainingRaw === null || limitRaw === null) return;
+  const remaining = readInteger(remainingRaw);
+  const limit = readInteger(limitRaw);
+  if (
+    remaining === null ||
+    limit === null ||
+    limit <= 0 ||
+    remaining < 0 ||
+    remaining > limit
+  ) {
+    // Contradictory or unparsable quota headers are an invalid observation,
+    // never a network failure that proceeds on the ledger (G-04).
+    throw new GovernedStop("observation_invalid");
+  }
+  applyObservation(ctx, {
+    used: limit - remaining,
+    limit,
+    observedAt,
+    source: "header",
+  });
+}
+
+function observeMinuteHeaders(ctx: GovernedContext, headers: Headers) {
+  const remainingRaw = headers.get(MINUTE_REMAINING_HEADER);
+  const limitRaw = headers.get(MINUTE_LIMIT_HEADER);
+  if (remainingRaw === null || limitRaw === null) return;
+  const remaining = readInteger(remainingRaw);
+  const limit = readInteger(limitRaw);
+  if (
+    remaining === null ||
+    limit === null ||
+    limit <= 0 ||
+    remaining < 0 ||
+    remaining > limit
+  ) {
+    throw new GovernedStop("observation_invalid");
+  }
+  if (remaining <= 2) {
+    // Do not spend the last two units of the minute window (§7.6).
+    const now = ctx.clock().getTime();
+    ctx.minuteCooldownUntil = Math.ceil(now / 60_000) * 60_000 + 250;
+  }
+}
+
+function parseStatusObservation(body: unknown, observedAt: string): QuotaObservation {
+  const response = isRecord(body) ? body.response : null;
+  const requests = isRecord(response) ? response.requests : null;
+  const used = isRecord(requests) ? readInteger(requests.current) : null;
+  const limit = isRecord(requests) ? readInteger(requests.limit_day) : null;
+  // §7.5 rule 6: a response that cannot yield both a used count and a positive
+  // limit is a contradictory observation, not "unreachable". Never invent an
+  // observation from it.
+  if (used === null || used < 0 || limit === null || limit <= 0 || used > limit) {
+    throw new GovernedStop("observation_invalid");
+  }
+  return { used, limit, observedAt, source: "status" };
+}
+
+function observationForClaim(ctx: GovernedContext) {
+  if (!ctx.observation) return undefined;
+  if (
+    ctx.lastSentObservationAt !== null &&
+    ctx.observation.observedAt <= ctx.lastSentObservationAt
+  ) {
+    return undefined;
+  }
+  return { ...ctx.observation };
+}
+
+function governedUrl(env: Env, path: string) {
+  return new URL(path, new URL(env.SITES_INTERNAL_BASE_URL));
+}
+
+async function postClaim(
+  ctx: GovernedContext,
+  body: Record<string, unknown>,
+  tail: number,
+): Promise<GovernedClaim> {
+  const token = ctx.env.MATCHES_SIDECAR_TOKEN?.trim();
+  if (!token) throw new GovernedStop("missing_internal_secret");
+  let result: JsonResponse;
+  try {
+    result = await governedRequest(
+      ctx,
+      governedUrl(ctx.env, CLAIM_PATH),
+      {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify(body),
+      },
+      { tail },
+    );
+  } catch (error) {
+    if (error instanceof GovernedStop) throw error;
+    return { granted: false, reason: "quota_store_unavailable" };
+  }
+
+  const parsed = result.body;
+  if (!result.response.ok) {
+    if (result.response.status === 401) {
+      throw new GovernedStop("missing_internal_secret");
+    }
+    // A denial and a store failure both fail closed. The body carries the
+    // ledger's reason (e.g. `quota_rate_limited` with HTTP 429); never turn a
+    // 429 into `quota_store_unavailable` and never proceed.
+    const reason = isRecord(parsed) && typeof parsed.reason === "string"
+      ? parsed.reason
+      : isRecord(parsed) && typeof parsed.error === "string"
+        ? parsed.error
+        : "quota_store_unavailable";
+    return { granted: false, reason };
+  }
+  if (!isRecord(parsed) || parsed.granted !== true) {
+    return {
+      granted: false,
+      reason: isRecord(parsed) && typeof parsed.reason === "string"
+        ? parsed.reason
+        : "quota_denied",
+    };
+  }
+  if (
+    typeof parsed.reservationId !== "string" ||
+    typeof parsed.leaseExpiresAt !== "string" ||
+    Number.isNaN(Date.parse(parsed.leaseExpiresAt))
+  ) {
+    throw new GovernedStop("quota_store_unavailable");
+  }
+  return {
+    granted: true,
+    reservationId: parsed.reservationId,
+    leaseEpoch: typeof parsed.leaseEpoch === "string" ? parsed.leaseEpoch : "",
+    leaseExpiresAt: parsed.leaseExpiresAt,
+    replayed: parsed.replayed === true,
+  };
+}
+
+async function postIngest(
+  ctx: GovernedContext,
+  payload: MatchSyncPayload,
+): Promise<{ ok: true; status: number } | { ok: false; reason: string; status: number }> {
+  const token = ctx.env.MATCHES_SIDECAR_TOKEN?.trim();
+  if (!token) return { ok: false, reason: "missing_internal_secret", status: 0 };
+  try {
+    const result = await governedRequest(
+      ctx,
+      governedUrl(ctx.env, INGEST_PATH),
+      {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify(payload),
+      },
+      // Settlement deliberately keeps its own reservation day even when the
+      // wall clock crossed midnight (G-06 is a claim rule, §7.7).
+      { tail: 0, crossDay: true },
+    );
+    if (!result.response.ok) {
+      const body = result.body;
+      const reason = isRecord(body) && typeof body.error === "string"
+        ? body.error
+        : `sites_http_${result.response.status}`;
+      return { ok: false, reason, status: result.response.status };
+    }
+    return { ok: true, status: result.response.status };
+  } catch (error) {
+    if (error instanceof GovernedStop) {
+      return { ok: false, reason: error.code, status: 0 };
+    }
+    return { ok: false, reason: "sites_network", status: 0 };
+  }
+}
+
+function apiFootballResult(
+  competitionId: string,
+  success: boolean,
+  fixtures: NormalizedFixture[],
+  errorClass?: string,
+): CompetitionSyncResult {
+  return {
+    competitionId,
+    provider: "api_football",
+    supported: true,
+    success,
+    fixtures,
+    ...(errorClass ? { errorClass } : {}),
+  };
+}
+
+function unsupportedFootballDataResults(): CompetitionSyncResult[] {
+  return COMPETITIONS.filter((competition) => !competition.footballDataCode).map(
+    (competition) => ({
+      competitionId: competition.id,
+      provider: "football_data" as const,
+      supported: false,
+      success: true,
+      fixtures: [],
+    }),
+  );
+}
+
+function pushTaskResults(
+  results: CompetitionSyncResult[],
+  task: GovernedPlanTask,
+  success: boolean,
+  fixtures: NormalizedFixture[],
+  errorClass?: string,
+) {
+  for (const competitionId of task.competitionIds) {
+    results.push(apiFootballResult(
+      competitionId,
+      success,
+      fixtures.map((fixture) => ({ ...fixture, competitionId })),
+      errorClass,
+    ));
+  }
+}
+
+function requiredFixtureUpperBound() {
+  const leagueIds = new Set<number>();
+  for (const competition of COMPETITIONS) {
+    for (const leagueId of getApiFootballFixtureLeagueIds(competition)) {
+      leagueIds.add(leagueId);
+    }
+  }
+  // Two overlapping seasons is the documented worst case (§9.5). The exact
+  // plan is re-checked after the catalog, so this is only a preflight bound.
+  return leagueIds.size * 2;
+}
+
+function seasonRange(season: Record<string, unknown>) {
+  const start = typeof season.start === "string" && season.start.length
+    ? season.start.slice(0, 10)
+    : null;
+  const end = typeof season.end === "string" && season.end.length
+    ? season.end.slice(0, 10)
+    : null;
+  if (start === null && end === null) return { undated: true } as const;
+  if (!isValidDay(start) || !isValidDay(end) || start > end) {
+    return { malformed: true } as const;
+  }
+  return { start, end } as const;
+}
+
+/**
+ * R-05/§10: fix the plan from the catalog before any fixture unit is claimed.
+ * A malformed catalog (missing league entry, unparsable season) is
+ * `catalog_incomplete` and stops the run; a valid but disjoint season is a
+ * legal empty success. Zero-overlap items are never required items.
+ */
+function buildGovernedPlan(
+  entries: Map<number, Record<string, unknown>>,
+  from: string,
+  to: string,
+): { plan: GovernedPlanTask[]; incomplete: boolean } {
+  const tasks = new Map<string, GovernedPlanTask>();
+
+  for (const competition of COMPETITIONS) {
+    for (const leagueId of getApiFootballFixtureLeagueIds(competition)) {
+      const entry = entries.get(leagueId);
+      if (!entry || !Array.isArray(entry.seasons) || entry.seasons.length === 0) {
+        return { plan: [], incomplete: true };
+      }
+      const candidates: Array<{ season: number; current: boolean }> = [];
+      for (const raw of entry.seasons) {
+        if (!isRecord(raw) || !Number.isInteger(raw.year) || (raw.year as number) <= 0) {
+          return { plan: [], incomplete: true };
+        }
+        const range = seasonRange(raw);
+        if ("malformed" in range) return { plan: [], incomplete: true };
+        if ("undated" in range) {
+          // An undated `current` season cannot be proved disjoint, so it is
+          // requested; an undated historical entry without `current` is not a
+          // required season (baseline 1A-5 behaviour).
+          if (raw.current === true) {
+            candidates.push({ season: raw.year as number, current: true });
+          }
+          continue;
+        }
+        if (range.start <= to && range.end >= from) {
+          candidates.push({
+            season: raw.year as number,
+            current: raw.current === true,
+          });
+        }
+      }
+
+      candidates.sort(
+        (left, right) =>
+          Number(right.current) - Number(left.current) ||
+          right.season - left.season,
+      );
+      for (const candidate of candidates) {
+        const key = `${leagueId}:${candidate.season}`;
+        const existing = tasks.get(key);
+        if (existing) {
+          if (!existing.competitionIds.includes(competition.id)) {
+            existing.competitionIds.push(competition.id);
+          }
+        } else {
+          tasks.set(key, {
+            leagueId,
+            season: candidate.season,
+            competitionIds: [competition.id],
+          });
+        }
+      }
+    }
+  }
+
+  return { plan: [...tasks.values()], incomplete: false };
+}
+
+function summaryStatus(results: CompetitionSyncResult[]) {
+  const byCompetition = new Map<string, CompetitionSyncResult[]>();
+  for (const result of results) {
+    if (!result.supported) continue;
+    byCompetition.set(result.competitionId, [
+      ...(byCompetition.get(result.competitionId) ?? []),
+      result,
+    ]);
+  }
+  let succeeded = 0;
+  let partial = 0;
+  for (const competition of COMPETITIONS) {
+    const supported = byCompetition.get(competition.id) ?? [];
+    if (supported.length === 0) continue;
+    if (supported.every((result) => result.success)) {
+      succeeded += 1;
+    } else if (supported.some((result) => result.success)) {
+      partial += 1;
+    }
+  }
+  if (succeeded === COMPETITIONS.length) return "succeeded" as const;
+  return succeeded + partial > 0 ? "partial" as const : "failed" as const;
+}
+
+function governedRunResult(
+  ctx: GovernedContext,
+  from: string,
+  to: string,
+  posted: { ok: true; status: number } | { ok: false; reason: string; status: number },
+  status: "succeeded" | "partial" | "failed",
+  reason?: string,
+) {
+  return {
+    ok: posted.ok,
+    ...(reason ? { reason } : {}),
+    status,
+    windowFrom: from,
+    windowTo: to,
+    apiFootballRequests: ctx.providerRequests,
+    footballDataRequests: ctx.footballDataRequests,
+    sitesStatus: posted.status,
+    runId: ctx.runId,
+    tags: [...ctx.tags],
+  };
+}
+
+async function governedFootballData(
+  ctx: GovernedContext,
+  from: string,
+  to: string,
+): Promise<{ results: CompetitionSyncResult[]; stop: string | null }> {
+  const unsupported = unsupportedFootballDataResults();
+  const supported = COMPETITIONS.filter((competition) => competition.footballDataCode);
+  const key = ctx.env.FOOTBALL_DATA_KEY?.trim();
+  if (!key) {
+    return {
+      results: [
+        ...supported.map((competition) =>
+          failure(competition.id, "football_data", "missing_secret"),
+        ),
+        ...unsupported,
+      ],
+      stop: null,
+    };
+  }
+
+  let stop: string | null = null;
+  // 6 parallel calls is exactly the 6-connection ceiling and 6/10 of the
+  // minute cap. A failed call is not retried inside the run (§7.6).
+  const results = await Promise.all(supported.map(async (competition) => {
+    try {
+      const url = new URL(
+        `https://api.football-data.org/v4/competitions/${competition.footballDataCode}/matches`,
+      );
+      url.searchParams.set("dateFrom", from);
+      url.searchParams.set("dateTo", to);
+      const result = await governedRequest(ctx, url, {
+        headers: footballDataHeaders(ctx.env),
+      }, { tail: 1 });
+      ctx.footballDataRequests += 1;
+
+      const available = readInteger(result.response.headers.get("x-requestsavailable"));
+      const reset = readInteger(result.response.headers.get("x-requestcounter-reset"));
+      if (available !== null && reset !== null && available <= 2) {
+        ctx.minuteCooldownUntil = Math.max(
+          ctx.minuteCooldownUntil,
+          ctx.clock().getTime() + reset * 1_000 + 250,
+        );
+      }
+
+      if (!result.response.ok) {
+        const code = result.response.status === 429
+          ? "quota_rate_limited"
+          : safeErrorClass(result.response);
+        if (code === "quota_rate_limited" || code === "provider_auth") {
+          stop = code;
+        }
+        return failure(competition.id, "football_data", code);
+      }
+      if (!isRecord(result.body) || !Array.isArray(result.body.matches)) {
+        return failure(competition.id, "football_data", "provider_invalid_response");
+      }
+      const fixtures = result.body.matches.flatMap((fixture) => {
+        const parsed = parseFootballDataFixture(fixture, competition.id);
+        return parsed ? [parsed] : [];
+      });
+      return {
+        competitionId: competition.id,
+        provider: "football_data" as const,
+        supported: true,
+        success: true,
+        fixtures,
+      };
+    } catch (error) {
+      if (error instanceof GovernedStop) {
+        stop = error.code;
+        return failure(competition.id, "football_data", error.code);
+      }
+      ctx.footballDataRequests += 1;
+      return failure(
+        competition.id,
+        "football_data",
+        error instanceof DOMException && error.name === "AbortError"
+          ? "provider_timeout"
+          : "provider_network",
+      );
+    }
+  }));
+
+  return { results: [...results, ...unsupported], stop };
+}
+
+function governedEnvelopes(
+  ctx: GovernedContext,
+  claimA: Extract<GovernedClaim, { granted: true }> | null,
+  claimB: Extract<GovernedClaim, { granted: true }> | null,
+  plan: GovernedPlanTask[],
+  planDigest: string | null,
+  catalogAttempted: boolean,
+  fixturesAttempted: number,
+): QuotaSettlementEnvelopeShape[] {
+  const envelopes: QuotaSettlementEnvelopeShape[] = [];
+  if (claimA) {
+    envelopes.push({
+      reservationId: claimA.reservationId,
+      ownerToken: ctx.ownerToken,
+      quotaDay: ctx.quotaDay,
+      consumed: catalogAttempted ? 1 : 0,
+      providerRemainingAfter: ctx.providerRemaining,
+    });
+  }
+  if (claimB && planDigest) {
+    envelopes.push({
+      reservationId: claimB.reservationId,
+      ownerToken: ctx.ownerToken,
+      quotaDay: ctx.quotaDay,
+      consumed: fixturesAttempted,
+      planDigest,
+      reportedItems: plan
+        .slice(0, fixturesAttempted)
+        .map(({ leagueId, season }) => ({ leagueId, season })),
+      providerRemainingAfter: ctx.providerRemaining,
+    });
+  }
+  return envelopes;
+}
+
+/**
+ * The optional, quota-free `/status` probe. Only an unreachable or non-2xx
+ * response is degraded; a contradictory body is `observation_invalid`, and an
+ * auth/plan/application quota error is never downgraded to a network failure
+ * (§7.5, G-04).
+ */
+async function tryStatusObservation(ctx: GovernedContext) {
+  const result = await governedRequest(
+    ctx,
+    new URL("https://v3.football.api-sports.io/status"),
+    { headers: apiFootballHeaders(ctx.env) },
+    { tail: STATUS_TAIL },
+  );
+  const applicationError = isRecord(result.body)
+    ? providerApplicationErrorClass(result.body.errors)
+    : null;
+  if (
+    applicationError === "provider_auth" ||
+    applicationError === "provider_permission"
+  ) {
+    throw new GovernedStop(applicationError);
+  }
+  if (result.response.status === 401 || result.response.status === 403) {
+    throw new GovernedStop("provider_auth");
+  }
+  if (applicationError === "provider_quota" || applicationError === "provider_5xx") {
+    throw new GovernedStop("quota_unknown");
+  }
+  if (!result.response.ok) {
+    ctx.tags.add("quota_observation_degraded");
+    return;
+  }
+  const observation = parseStatusObservation(result.body, ctx.clock().toISOString());
+  applyObservation(ctx, observation);
+}
+
+async function runGovernedMatchSync(
+  env: Env,
+  runNow: Date,
+  options: RunOptions,
+) {
+  const startedAt = runNow.toISOString();
+  const { from, to } = syncWindow(runNow, 42);
+  const clock: GovernedClock = options.clock ?? (() => new Date());
+  const sleep: GovernedSleep = options.sleep ??
+    ((milliseconds: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
+  const requestIntervalMs =
+    options.requestIntervalMs ?? API_FOOTBALL_REQUEST_INTERVAL_MS;
+  const purpose: QuotaPurpose = options.purpose ?? "schedule";
+
+  if (!env.MATCHES_SIDECAR_TOKEN?.trim()) {
+    return unsuccessfulRun("missing_internal_secret", from, to);
+  }
+  try {
+    const base = new URL(env.SITES_INTERNAL_BASE_URL);
+    if (base.protocol !== "https:") return unsuccessfulRun("invalid_internal_url", from, to);
+  } catch {
+    return unsuccessfulRun("invalid_internal_url", from, to);
+  }
+  const hasApiFootballKey = Boolean(env.API_FOOTBALL_KEY?.trim());
+  const hasFootballDataKey = Boolean(env.FOOTBALL_DATA_KEY?.trim());
+  if (!hasApiFootballKey && !hasFootballDataKey) {
+    return unsuccessfulRun("missing_provider_credentials", from, to);
+  }
+  if (!hasApiFootballKey) {
+    return runGovernedFootballDataOnly(env, runNow, clock, sleep, options, from, to);
+  }
+
+  const quotaDay = utcDay(clock());
+  const ownerToken = `owner_${crypto.randomUUID().replace(/-/g, "")}`;
+  const runId = `run_${crypto.randomUUID().replace(/-/g, "")}`;
+  const limit = options.subrequestLimit ?? MAX_SUBREQUESTS;
+  const fdUpper = COMPETITIONS.filter((competition) => competition.footballDataCode).length;
+
+  const ctx: GovernedContext = {
+    env,
+    clock,
+    sleep,
+    purpose,
+    quotaDay,
+    ownerToken,
+    runId,
+    budget: { used: 0, limit },
+    leaseExpiresAt: null,
+    observation: null,
+    lastSentObservationAt: null,
+    providerRemaining: null,
+    nextRequestAt: 0,
+    minuteCooldownUntil: 0,
+    providerRequests: 0,
+    footballDataRequests: 0,
+    tags: new Set<string>(),
+  };
+
+  // Optional `/status`: quota-free, but it is still an HTTP subrequest. Skip it
+  // when it would not leave room for the minimum run; the Ledger then decides
+  // from an existing same-day row (Q-36/Q-37).
+  if (ctx.budget.used + 1 + STATUS_TAIL <= limit) {
+    try {
+      await tryStatusObservation(ctx);
+    } catch (error) {
+      if (error instanceof GovernedStop) {
+        ctx.tags.add(error.code);
+        return unsuccessfulRun(error.code, from, to, { tags: [...ctx.tags] });
+      }
+      ctx.tags.add("quota_observation_degraded");
+    }
+  } else {
+    ctx.tags.add("quota_observation_degraded");
+  }
+
+  // Claim A: exactly one unit, acquiring the lease inside the claim batch.
+  const observationA = observationForClaim(ctx);
+  let claimA: GovernedClaim;
+  try {
+    claimA = await postClaim(ctx, {
+      provider: "api_football",
+      mode: "A",
+      purpose,
+      phase: "catalog",
+      ownerToken,
+      quotaDay,
+      requested: 1,
+      ...(observationA ? { observation: observationA } : {}),
+    }, CLAIM_A_TAIL);
+  } catch (error) {
+    if (error instanceof GovernedStop) {
+      return unsuccessfulRun(error.code, from, to, { tags: [...ctx.tags] });
+    }
+    throw error;
+  }
+  if (!claimA.granted) {
+    return unsuccessfulRun(claimA.reason, from, to, { tags: [...ctx.tags] });
+  }
+  if (observationA) ctx.lastSentObservationAt = observationA.observedAt;
+  ctx.leaseExpiresAt = Date.parse(claimA.leaseExpiresAt);
+
+  let catalogAttempted = false;
+  let catalogBody: unknown = null;
+  let catalogFailure: string | null = null;
+  try {
+    // The catalog is the first billable provider request; pace it against any
+    // prior request in this process and make the next fixture wait its turn.
+    await waitForPacing(ctx, requestIntervalMs);
+    const result = await governedRequest(
+      ctx,
+      new URL("https://v3.football.api-sports.io/leagues"),
+      { headers: apiFootballHeaders(env) },
+      { tail: CATALOG_TAIL },
+    );
+    catalogAttempted = true;
+    catalogBody = result.body;
+    ctx.providerRequests += 1;
+    const observedAt = clock().toISOString();
+    observeDailyHeaders(ctx, result.response.headers, observedAt);
+    observeMinuteHeaders(ctx, result.response.headers);
+
+    const failureClass = providerFailureClass(result.response, result.body);
+    if (failureClass) {
+      catalogFailure = failureClass === "provider_quota"
+        ? result.response.status === 429
+          ? "quota_rate_limited"
+          : "quota_provider_exhausted"
+        : failureClass === "provider_auth" || failureClass === "provider_permission"
+          ? failureClass
+          : "catalog_unavailable";
+    } else if (!isRecord(result.body) || !Array.isArray(result.body.response)) {
+      catalogFailure = "catalog_unavailable";
+    }
+  } catch (error) {
+    if (error instanceof GovernedStop) {
+      // The catalog call was refused before it was sent: settle A with
+      // consumed = 0 (unused_returned) and stop.
+      const envelopes = governedEnvelopes(
+        ctx,
+        claimA,
+        null,
+        [],
+        null,
+        catalogAttempted,
+        0,
+      );
+      const results = [
+        ...COMPETITIONS.map((competition) =>
+          apiFootballResult(competition.id, false, [], error.code),
+        ),
+        ...unsupportedFootballDataResults(),
+      ];
+      ctx.tags.add(error.code);
+      const posted = await postIngest(ctx, {
+        startedAt,
+        completedAt: clock().toISOString(),
+        windowFrom: from,
+        windowTo: to,
+        requestCounts: {
+          apiFootball: ctx.providerRequests,
+          footballData: ctx.footballDataRequests,
+        },
+        results,
+        runId,
+        quota: envelopes,
+        tags: [...ctx.tags],
+      });
+      return governedRunResult(ctx, from, to, posted, "failed", error.code);
+    }
+    catalogAttempted = true;
+    ctx.providerRequests += 1;
+    catalogFailure = error instanceof DOMException && error.name === "AbortError"
+      ? "catalog_unavailable"
+      : "catalog_unavailable";
+  }
+
+  if (catalogFailure || !isRecord(catalogBody) || !Array.isArray(catalogBody.response)) {
+    const reason = catalogFailure ?? "catalog_unavailable";
+    ctx.tags.add(reason);
+    const results = [
+      ...COMPETITIONS.map((competition) =>
+        apiFootballResult(competition.id, false, [], reason),
+      ),
+      ...unsupportedFootballDataResults(),
+      ...COMPETITIONS
+        .filter((competition) => competition.footballDataCode)
+        .map((competition) => failure(competition.id, "football_data", "not_attempted")),
+    ];
+    const envelopes = governedEnvelopes(ctx, claimA, null, [], null, catalogAttempted, 0);
+    const posted = await postIngest(ctx, {
+      startedAt,
+      completedAt: clock().toISOString(),
+      windowFrom: from,
+      windowTo: to,
+      requestCounts: {
+        apiFootball: ctx.providerRequests,
+        footballData: ctx.footballDataRequests,
+      },
+      results,
+      runId,
+      quota: envelopes,
+      tags: [...ctx.tags],
+    });
+    return governedRunResult(ctx, from, to, posted, "failed", reason);
+  }
+
+  const entries = new Map<number, Record<string, unknown>>();
+  for (const raw of catalogBody.response) {
+    if (
+      isRecord(raw) &&
+      isRecord(raw.league) &&
+      typeof raw.league.id === "number"
+    ) {
+      entries.set(raw.league.id, raw);
+    }
+  }
+  const { plan, incomplete } = buildGovernedPlan(entries, from, to);
+
+  if (incomplete) {
+    const reason = "catalog_incomplete";
+    ctx.tags.add(reason);
+    const results = [
+      ...COMPETITIONS.map((competition) =>
+        apiFootballResult(competition.id, false, [], reason),
+      ),
+      ...unsupportedFootballDataResults(),
+      ...COMPETITIONS
+        .filter((competition) => competition.footballDataCode)
+        .map((competition) => failure(competition.id, "football_data", "not_attempted")),
+    ];
+    const envelopes = governedEnvelopes(ctx, claimA, null, [], null, true, 0);
+    const posted = await postIngest(ctx, {
+      startedAt,
+      completedAt: clock().toISOString(),
+      windowFrom: from,
+      windowTo: to,
+      requestCounts: {
+        apiFootball: ctx.providerRequests,
+        footballData: ctx.footballDataRequests,
+      },
+      results,
+      runId,
+      quota: envelopes,
+      tags: [...ctx.tags],
+    });
+    return governedRunResult(ctx, from, to, posted, "failed", reason);
+  }
+
+  // Every competition with no required item is a legal empty success; it must
+  // not become `partial` just because the window has no fixtures (§10).
+  const competitionHasTask = new Set(
+    plan.flatMap((task) => task.competitionIds),
+  );
+  const emptySuccessResults = COMPETITIONS
+    .filter((competition) => !competitionHasTask.has(competition.id))
+    .map((competition) =>
+      apiFootballResult(competition.id, true, [], "no_required_seasons"),
+    );
+
+  const planItems: QuotaPlanItem[] = plan.map(({ leagueId, season }) => ({
+    leagueId,
+    season,
+  }));
+  const planDigest = plan.length > 0
+    ? await derivePlanDigest("api_football", quotaDay, planItems)
+    : null;
+
+  const results: CompetitionSyncResult[] = [...emptySuccessResults];
+  let fixturesAttempted = 0;
+  let stop: string | null = null;
+  let claimB: GovernedClaim | null = null;
+
+  if (plan.length === 0) {
+    ctx.tags.add("no_required_seasons");
+  } else {
+    // Re-check with the exact plan before claim B. The optional football-data
+    // audit is not reserved; if it does not fit later it is skipped, but every
+    // required fixture plus the settlement POST must fit.
+    if (ctx.budget.used + 1 + plan.length + 1 > limit) {
+      stop = "subrequest_budget_exhausted";
+    } else {
+      const observationB = observationForClaim(ctx);
+      try {
+        claimB = await postClaim(ctx, {
+          provider: "api_football",
+          mode: "A",
+          purpose,
+          phase: "fixtures",
+          ownerToken,
+          quotaDay,
+          requested: plan.length,
+          planDigest,
+          planItems,
+          ...(observationB ? { observation: observationB } : {}),
+        }, plan.length + 1);
+      } catch (error) {
+        if (error instanceof GovernedStop) {
+          stop = error.code;
+        } else {
+          throw error;
+        }
+      }
+      if (claimB && !claimB.granted) {
+        const reason = claimB.reason;
+        claimB = null;
+        if (
+          reason === "lease_expired" ||
+          reason === "lease_lost" ||
+          reason === "sync_in_progress" ||
+          reason === "quota_store_unavailable"
+        ) {
+          // The lease is gone; settlement would only fail. Nothing more can be
+          // applied and the catalog reservation stays reserved (§7.4).
+          ctx.tags.add(reason);
+          return unsuccessfulRun(reason, from, to, {
+            tags: [...ctx.tags],
+            apiFootballRequests: ctx.providerRequests,
+          });
+        }
+        stop = reason;
+      } else if (claimB?.granted) {
+        if (observationB) ctx.lastSentObservationAt = observationB.observedAt;
+        ctx.leaseExpiresAt = Date.parse(claimB.leaseExpiresAt);
+      }
+    }
+  }
+
+  if (plan.length > 0 && stop === null && claimB?.granted) {
+    for (let index = 0; index < plan.length; index += 1) {
+      const task = plan[index];
+      // Pace before every fixture request, including the first after /leagues.
+      await waitForPacing(ctx, requestIntervalMs);
+      const url = new URL("https://v3.football.api-sports.io/fixtures");
+      url.searchParams.set("league", String(task.leagueId));
+      url.searchParams.set("season", String(task.season));
+      url.searchParams.set("from", from);
+      url.searchParams.set("to", to);
+      url.searchParams.set("timezone", "UTC");
+
+      let attempted = false;
+      try {
+        const result = await governedRequest(
+          ctx,
+          url,
+          { headers: apiFootballHeaders(env) },
+          { tail: (plan.length - index - 1) + 1 },
+        );
+        attempted = true;
+        fixturesAttempted += 1;
+        ctx.providerRequests += 1;
+        const observedAt = clock().toISOString();
+        observeDailyHeaders(ctx, result.response.headers, observedAt);
+        observeMinuteHeaders(ctx, result.response.headers);
+
+        const failureClass = providerFailureClass(result.response, result.body);
+        if (failureClass) {
+          const code = failureClass === "provider_quota"
+            ? result.response.status === 429
+              ? "quota_rate_limited"
+              : "quota_provider_exhausted"
+            : failureClass;
+          pushTaskResults(results, task, false, [], code);
+          if (
+            code === "quota_rate_limited" ||
+            code === "quota_provider_exhausted" ||
+            code === "provider_auth" ||
+            code === "provider_permission"
+          ) {
+            stop = code;
+            for (const remaining of plan.slice(index + 1)) {
+              pushTaskResults(results, remaining, false, [], code);
+            }
+            break;
+          }
+          continue;
+        }
+        if (!isRecord(result.body) || !Array.isArray(result.body.response)) {
+          pushTaskResults(results, task, false, [], "provider_invalid_response");
+          continue;
+        }
+        const fixtures = result.body.response.flatMap((fixture) => {
+          const parsed = parseApiFootballFixture(
+            fixture,
+            task.competitionIds[0],
+            task.leagueId,
+          );
+          return parsed ? [parsed] : [];
+        });
+        pushTaskResults(results, task, true, fixtures);
+      } catch (error) {
+        if (error instanceof GovernedStop) {
+          stop = error.code;
+          // The refused call was not sent, so it is not a consumed unit.
+          for (const remaining of plan.slice(index)) {
+            pushTaskResults(results, remaining, false, [], error.code);
+          }
+          break;
+        }
+        attempted = true;
+        fixturesAttempted += 1;
+        ctx.providerRequests += 1;
+        pushTaskResults(
+          results,
+          task,
+          false,
+          [],
+          error instanceof DOMException && error.name === "AbortError"
+            ? "provider_timeout"
+            : "provider_network",
+        );
+      }
+      void attempted;
+    }
+  } else if (plan.length > 0 && stop !== null) {
+    // Claim B denied or refused before any fixture call: every planned item is
+    // reported with the reason, and no fixture HTTP request was sent.
+    for (const task of plan) {
+      pushTaskResults(results, task, false, [], stop);
+    }
+  }
+
+  if (stop !== null) ctx.tags.add(stop);
+
+  // Football-data is audit-only: no claim, no daily counter. It is skipped
+  // after a 429/auth/quota stop (§11.1) and when the budget cannot hold the
+  // whole parallel batch plus the ingest POST.
+  if (stop === null) {
+    if (ctx.budget.used + fdUpper + 1 <= limit) {
+      await waitForPacing(ctx, 0);
+      const footballData = await governedFootballData(ctx, from, to);
+      results.push(...footballData.results);
+      if (footballData.stop) {
+        stop = footballData.stop;
+        ctx.tags.add(footballData.stop);
+      }
+    } else {
+      // The audit-only batch is optional. Do not start six calls that would
+      // leave no room for the settlement POST; record the guard in the run tags.
+      ctx.tags.add("subrequest_budget_exhausted");
+    }
+  } else {
+    results.push(
+      ...COMPETITIONS
+        .filter((competition) => competition.footballDataCode)
+        .map((competition) => failure(competition.id, "football_data", "not_attempted")),
+      ...unsupportedFootballDataResults(),
+    );
+  }
+
+  const envelopes = governedEnvelopes(
+    ctx,
+    claimA,
+    claimB?.granted ? claimB : null,
+    plan,
+    planDigest,
+    catalogAttempted,
+    fixturesAttempted,
+  );
+  const status = summaryStatus(results);
+  const posted = await postIngest(ctx, {
+    startedAt,
+    completedAt: clock().toISOString(),
+    windowFrom: from,
+    windowTo: to,
+    requestCounts: {
+      apiFootball: ctx.providerRequests,
+      footballData: ctx.footballDataRequests,
+    },
+    results,
+    runId,
+    quota: envelopes,
+    tags: [...ctx.tags],
+  });
+  return governedRunResult(ctx, from, to, posted, status, stop ?? undefined);
+}
+
+async function runGovernedFootballDataOnly(
+  env: Env,
+  runNow: Date,
+  clock: GovernedClock,
+  sleep: GovernedSleep,
+  options: RunOptions,
+  from: string,
+  to: string,
+) {
+  const startedAt = runNow.toISOString();
+  const limit = options.subrequestLimit ?? MAX_SUBREQUESTS;
+  const fdUpper = COMPETITIONS.filter((competition) => competition.footballDataCode).length;
+  const ctx: GovernedContext = {
+    env,
+    clock,
+    sleep,
+    purpose: options.purpose ?? "schedule",
+    quotaDay: utcDay(clock()),
+    ownerToken: "",
+    runId: `run_${crypto.randomUUID().replace(/-/g, "")}`,
+    budget: { used: 0, limit },
+    leaseExpiresAt: null,
+    observation: null,
+    lastSentObservationAt: null,
+    providerRemaining: null,
+    nextRequestAt: 0,
+    minuteCooldownUntil: 0,
+    providerRequests: 0,
+    footballDataRequests: 0,
+    tags: new Set<string>(["football_data_only"]),
+  };
+
+  if (ctx.budget.used + fdUpper + 1 > limit) {
+    return unsuccessfulRun("subrequest_budget_exhausted", from, to, { tags: [] });
+  }
+  // No API-Football claim is made: football-data is rate-only and the ledger
+  // would refuse a claim for it. The same budget and pacing guards still apply.
+  await waitForPacing(ctx, 0);
+  const footballData = await governedFootballData(ctx, from, to);
+  if (footballData.stop) ctx.tags.add(footballData.stop);
+  const status = summaryStatus(footballData.results);
+  const posted = await postIngest(ctx, {
+    startedAt,
+    completedAt: clock().toISOString(),
+    windowFrom: from,
+    windowTo: to,
+    requestCounts: {
+      apiFootball: 0,
+      footballData: ctx.footballDataRequests,
+    },
+    results: footballData.results,
+    runId: ctx.runId,
+    tags: [...ctx.tags],
+  });
+  return governedRunResult(
+    ctx,
+    from,
+    to,
+    posted,
+    status,
+    footballData.stop ?? undefined,
+  );
+}
+
 async function postToSites(env: Env, payload: MatchSyncPayload) {
   const token = env.MATCHES_SIDECAR_TOKEN?.trim();
   if (!token) throw new Error("missing_internal_secret");
@@ -594,17 +1887,35 @@ type RunOptions = {
    * does not spend minutes waiting between mocked requests.
    */
   requestIntervalMs?: number;
+  /** Trusted live clock. Tests inject a fake clock; production reads the wall. */
+  clock?: () => Date;
+  /** Pacing seam. Tests can observe/advance without real waits. */
+  sleep?: (milliseconds: number) => Promise<void>;
+  /** Purpose bucket for claims. The cron path is always `schedule`. */
+  purpose?: QuotaPurpose;
+  /** Test seam for the subrequest ceiling; production is fixed at 50. */
+  subrequestLimit?: number;
 };
 
-function unsuccessfulRun(reason: string, from: string, to: string) {
+function unsuccessfulRun(
+  reason: string,
+  from: string,
+  to: string,
+  extras: {
+    tags?: string[];
+    apiFootballRequests?: number;
+    footballDataRequests?: number;
+  } = {},
+) {
   return {
     ok: false,
     reason,
     windowFrom: from,
     windowTo: to,
-    apiFootballRequests: 0,
-    footballDataRequests: 0,
+    apiFootballRequests: extras.apiFootballRequests ?? 0,
+    footballDataRequests: extras.footballDataRequests ?? 0,
     sitesStatus: null,
+    ...(extras.tags ? { tags: extras.tags } : {}),
   };
 }
 
@@ -613,6 +1924,13 @@ export async function runScheduledMatchSync(
   now = new Date(),
   options: RunOptions = {},
 ) {
+  // Governance is deployed off by default. When the sidecar flag is on, the
+  // Phase 1A-6b-2 pipeline claims before every billable provider call; the
+  // baseline contract below stays byte-for-byte unchanged otherwise.
+  if (isGovernanceEnabled(env)) {
+    return runGovernedMatchSync(env, now, options);
+  }
+
   const startedAt = new Date().toISOString();
   const { from, to } = syncWindow(now, 42);
 
