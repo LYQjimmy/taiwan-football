@@ -1,0 +1,103 @@
+import "server-only";
+import { commit, requireSQL, type Lease, leaseGuard } from "./write-fence.server";
+
+import { granted } from "./observation-sql";
+export { currentObservation } from "./observation-sql";
+
+export function grantGuard(db: D1Database, source: string) {
+  return requireSQL(db, granted("?"), source);
+}
+
+export type Head = {
+  raw_post_id: string; current_revision_id: string; current_observation_id: string | null;
+  seq: number | null; content_hash: string; last_fetch_id: string | null;
+  unavailable_at: string | null; kind: string | null; source: string;
+};
+
+export const headSQL = `SELECT p.raw_post_id,p.current_revision_id,p.content_hash,p.last_fetch_id,
+  p.current_observation_id,p.unavailable_at,p.source,o.seq,o.kind FROM raw_posts p
+  LEFT JOIN raw_post_observations o ON o.observation_id=p.current_observation_id
+  AND o.raw_post_id=p.raw_post_id AND o.revision_id=p.current_revision_id`;
+
+export function headGuard(db: D1Database, h: Head) {
+  return requireSQL(db, `EXISTS (${headSQL} WHERE p.raw_post_id=? AND p.current_revision_id=?
+    AND p.current_observation_id IS ? AND o.seq IS ? AND p.content_hash=? AND p.last_fetch_id IS ?
+    AND p.unavailable_at IS ? AND o.kind IS ?)`, h.raw_post_id, h.current_revision_id, h.current_observation_id,
+    h.seq, h.content_hash, h.last_fetch_id, h.unavailable_at, h.kind);
+}
+
+export function observation(db: D1Database, id: string, raw: string, rev: string, seq: number,
+  op: string, kind: string, at: string) {
+  return db.prepare(`INSERT INTO raw_post_observations
+    (observation_id,raw_post_id,revision_id,seq,operation_id,kind,observed_at)
+    VALUES (?,?,?,?,?,?,?)`).bind(id, raw, rev, seq, op, kind, at);
+}
+
+// Include pending material not yet in U. Retire only proven material holds.
+// Disputes survive even when the disputed assertion itself must be removed.
+export function invalidate(db: D1Database, h: Head, cause: string, kind: string, at: string) {
+  const post = h.raw_post_id, old = h.current_observation_id;
+  const affected = "SELECT assertion_id FROM source_assertions WHERE raw_post_id=? AND observation_id IS ?";
+  const next = ["withdrawn","revoked"].includes(kind) ? "retracted" : "superseded";
+  return [
+    db.prepare(`UPDATE news_events SET review_state='needs_review',updated_at=? WHERE event_id IN
+      (SELECT es.event_id FROM event_sources es JOIN source_assertions s USING(assertion_id)
+       WHERE s.raw_post_id=? AND s.observation_id IS ? AND
+       (es.source_role IN ('contradicting','needs_review') OR s.assertion_status='needs_review'))`).bind(at, post, old),
+    db.prepare(`UPDATE news_articles SET article_status='superseded',updated_at=? WHERE article_status='published'
+      AND (EXISTS (SELECT 1 FROM article_revisions r JOIN article_evidence ae USING(article_revision_id)
+        WHERE r.article_id=news_articles.article_id AND r.revision_number=news_articles.current_revision_number
+        AND ae.assertion_id IN (${affected}))
+      OR event_id IN (SELECT event_id FROM event_sources WHERE source_role='pending_revision'
+        AND assertion_id IN (${affected})))`).bind(at, post, old, post, old),
+    db.prepare(`INSERT INTO assertion_status_history
+      (history_id,assertion_id,previous_status,next_status,reason,cause_observation_id,created_at)
+      SELECT lower(hex(randomblob(16))),assertion_id,assertion_status,?,?,?,? FROM source_assertions
+      WHERE raw_post_id=? AND observation_id IS ? AND assertion_status IN ('active','needs_review')`)
+      .bind(next, kind, cause, at, post, old),
+    db.prepare(`UPDATE event_sources SET source_role='retired_revision'
+      WHERE source_role='pending_revision' AND assertion_id IN (${affected} AND assertion_status='active')
+      AND EXISTS (SELECT 1 FROM assertion_status_history h WHERE h.assertion_id=event_sources.assertion_id
+        AND h.cause_observation_id=? AND h.next_status=?)`).bind(post, old, cause, next),
+    db.prepare(`UPDATE source_assertions SET assertion_status=?,updated_at=? WHERE raw_post_id=?
+      AND observation_id IS ? AND assertion_status IN ('active','needs_review')`).bind(next, at, post, old),
+    db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN (SELECT 'news-task:'||run_id FROM processing_runs
+      WHERE raw_post_id=? AND input_observation_id IS ?)`).bind(post, old),
+    db.prepare(`UPDATE processing_runs SET status='failed',error_class='observation_changed',completed_at=?,updated_at=?
+      WHERE raw_post_id=? AND input_observation_id IS ? AND status='processing'`).bind(at, at, post, old),
+    requireSQL(db, `NOT EXISTS (SELECT 1 FROM source_assertions WHERE raw_post_id=? AND observation_id IS ?
+      AND assertion_status IN ('active','needs_review'))`, post, old),
+  ];
+}
+
+export function installedHead(db: D1Database, post: string, id: string, seq: number) {
+  return requireSQL(db, `EXISTS (${headSQL} JOIN raw_post_revisions v ON v.raw_post_id=p.raw_post_id
+    AND v.revision_id=p.current_revision_id AND v.content_hash=p.content_hash
+    WHERE p.raw_post_id=? AND p.current_observation_id=? AND o.seq=? AND p.processed=0)`, post, id, seq);
+}
+
+export type Action = "withdrawn" | "unavailable" | "revoked" | "restored";
+export async function changeAvailability(db: D1Database, h: Head, kind: Action, operation: string,
+  at: string, authority?: Lease) {
+  const prior = await db.prepare("SELECT kind FROM raw_post_observations WHERE raw_post_id=? AND operation_id=?")
+    .bind(h.raw_post_id,operation).first<{kind:string}>();
+  if (prior?.kind === kind) return false;
+  if (prior || !h.seq || !operation || (kind !== "unavailable" && authority?.name !== "news-admin"))
+    throw new Error("control_denied");
+  if (kind === "restored" && !h.unavailable_at) throw new Error("control_denied");
+  const id = crypto.randomUUID();
+  const controls = () => [
+    ...(authority ? [leaseGuard(db, authority)] : []),
+    ...(kind === "restored" ? [grantGuard(db,h.source)] : []),
+  ];
+  await commit(db, [
+    ...controls(), headGuard(db,h),
+    db.prepare("DELETE FROM pipeline_leases WHERE lease_name='news-fetch:'||?").bind(h.source),
+    observation(db,id,h.raw_post_id,h.current_revision_id,h.seq+1,operation,kind,at),
+    ...invalidate(db,h,id,kind,at),
+    db.prepare("UPDATE raw_posts SET current_observation_id=?,unavailable_at=?,processed=0 WHERE raw_post_id=?")
+      .bind(id,kind === "restored" ? null : at,h.raw_post_id),
+    installedHead(db,h.raw_post_id,id,h.seq+1), ...controls(),
+  ]);
+  return true;
+}

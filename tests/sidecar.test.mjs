@@ -22,7 +22,21 @@ async function migrations() {
     const name = tag + ".sql";
     database.exec((await readFile(path.join(root, "drizzle", name), "utf8")).replaceAll("--> statement-breakpoint", ""));
   }
+  for (const source of ["433","fabriziorom"]) database.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?, 'mock', '2099-01-01', 'mock')").run("news-grant:"+source);
   return database;
+}
+
+// Exercise the v2 wire format even for the original v1 regression fixtures.
+// Derive identifiers only from responses delivered to this simulated client.
+const cycles = new Map(), issued = new Map();
+function envelope(body) {
+  const result = item => ({...issued.get(item.generation),...item});
+  if (body.action === "prepare") return {protocol:2,...body,sources:body.sources.map(({posts,...s})=>{
+    const state=cycles.get(body.lease_token)?.find(x=>x.source===s.source);
+    return {...s,fetch_id:state?.fetch_id,watermark_post_id:[...posts].sort((a,b)=>Date.parse(b.timestamp)-Date.parse(a.timestamp))[0]?.id ?? null,
+      pages:[{cursor:state?.next_cursor ?? null,next:s.next_cursor,end:s.success&&!s.next_cursor,error:s.error_class,posts}]};
+  })};
+  return body.results ? {protocol:2,...body,results:body.results.map(result)} : {protocol:2,...result(body)};
 }
 
 function d1(database) {
@@ -45,14 +59,22 @@ function d1(database) {
   };
 }
 
-async function call(database, pathname, { method = "GET", auth = token, body, binding = d1(database) } = {}) {
+async function call(database, pathname, { method = "GET", auth = token, body, protocol = "2", binding = d1(database) } = {}) {
   globalThis.__SITES_D1_TEST_DATABASE__ = binding;
   try {
-    return await worker.fetch(new Request(`${productionUrl}${pathname}`, {
+    if (body?.action && body.protocol === undefined) body=envelope(body);
+    const response = await worker.fetch(new Request(`${productionUrl}${pathname}`, {
       method,
-      headers: { accept: "application/json", ...(auth === null ? {} : { authorization: `Bearer ${auth}` }), ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      headers: { "x-news-protocol":protocol, accept: "application/json", ...(auth === null ? {} : { authorization: `Bearer ${auth}` }), ...(body === undefined ? {} : { "content-type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
     }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) }, DB: binding, NEWS_SIDECAR_TOKEN: token }, { waitUntil() {}, passThroughOnException() {} });
+    if (response.ok && pathname.includes("news-sidecar")) {
+      const data=await response.clone().json();
+      if (data.lease_token) cycles.set(data.lease_token,data.sources);
+      for (const {generation,observation_id,observation_seq,content_hash} of data.result?.tasks ?? [])
+        issued.set(generation,{observation_id,observation_seq,content_hash});
+    }
+    return response;
   } finally { delete globalThis.__SITES_D1_TEST_DATABASE__; }
 }
 
@@ -116,7 +138,7 @@ test("sidecar ingestion preserves a good cursor and completes the existing news 
   const nextState = await (await call(database, "/api/internal/news-sidecar/state")).json();
   const repeated = await call(database, "/api/internal/news-sidecar/ingest", { method: "POST", body: {
     action: "prepare", lease_token: nextState.lease_token, sources: [
-      { source: "433", success: true, posts: [], next_cursor: "good_cursor", possible_gap: true, error_class: null },
+      { source: "433", success: true, posts: [], next_cursor: "next_verified", possible_gap: true, error_class: null },
       { source: "fabriziorom", success: true, posts: [post], next_cursor: null, possible_gap: false, error_class: null },
     ],
   } });
@@ -183,6 +205,7 @@ async function report(db, day, outcome, { status = "agreement", bid = "none", de
   if (route === "site") {
     const { processRevision } = await sitePipeline();
     const row = db.prepare("SELECT p.raw_post_id,p.source,r.revision_id,r.content_hash,r.caption_raw,r.source_published_at FROM raw_posts p JOIN raw_post_revisions r ON p.current_revision_id=r.revision_id WHERE r.revision_id=?").get(task.revision_id);
+    Object.assign(row,issued.get(task.generation),{grant_id:"mock"});
     const summary = { attempted: 0, succeeded: 0, needsReview: 0, rejected: 0, retryable: 0 };
     await processRevision(d1(db), row, { provider: "test", model: "test",
       analyzeRawPost: async () => ({ value: analysis, usage }),
@@ -1103,7 +1126,7 @@ for (const route of ["site", "sidecar"]) {
     assert.equal(original.published_at, editions[0].published_at);
     assert.equal(original.article_revision_id, editions[0].article_revision_id);
     assert.equal(original.revision_number, 1);
-    assert.equal(original.format_version, 1);
+    assert.equal(original.format_version, 2);
     assert.deepEqual(original.article, first);
     assert.deepEqual(JSON.parse(editions[1].public_snapshot_json).article, second);
   });
@@ -1297,6 +1320,7 @@ async function interceptedPublication(t, route, attack) {
     VALUES ('p','fabriziorom','synthetic',?,'IMAGE',?,?,?, ?,0,'hash','v')`).run(caption, link, at, at, at);
   db.prepare(`INSERT INTO raw_post_revisions (revision_id,raw_post_id,revision_number,content_hash,caption_raw,
     media_type,source_permalink,source_published_at,observed_at) VALUES ('v','p',1,'hash',?,'IMAGE',?,?,?)`).run(caption, link, at, at);
+  db.exec("INSERT INTO raw_post_observations VALUES ('obs','p','v',1,'op','content','now'); UPDATE raw_posts SET current_observation_id='obs'");
   db.exec("INSERT INTO pipeline_health(pipeline_name,last_success_at) VALUES ('gemini-sidecar-probe','ok')");
   const analysis = {
     decision: "keep", reason_codes: ["transfer_report"],
@@ -1675,6 +1699,17 @@ async function race(t, count = 1) {
   return { db, owner, prepare, post, draft, local, state, advance, ingest };
 }
 
+async function siteObservation(db,binding,input) {
+  const raw=await siteModule("lib/raw-posts.server.ts");
+  const lease={name:"news-fetch:"+input.source,owner:crypto.randomUUID()};
+  db.prepare("INSERT OR REPLACE INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?,?,'2099','now')").run(lease.name,lease.owner);
+  try {
+    return await raw.upsertRawPosts([input],{database:binding,lease,fetchId:crypto.randomUUID(),guards:()=>[]});
+  } finally {
+    db.prepare("DELETE FROM pipeline_leases WHERE lease_name=? AND owner_token=?").run(lease.name,lease.owner);
+  }
+}
+
 function interleave(db, pattern, before, after) {
   const binding = d1(db);
   const batch = binding.batch;
@@ -1742,7 +1777,8 @@ test("TCS-011 stale original after evidence cannot finish or mark processed", as
   const prepare = await ingest({ action: "prepare", lease_token: owner.lease_token,
     sources: ["433", "fabriziorom"].map(source => ({ source, success: true, posts: source === "fabriziorom" ?
       [post(0, "Player A could join Club C.")] : [], next_cursor: null, possible_gap: false, error_class: null })) });
-  assert.equal(prepare.status, 200);
+  assert.equal(prepare.status, 409);
+  await siteObservation(db,d1(db),{source:"fabriziorom", ...post(0,"Player A could join Club C.")});
   const before = state();
   await owner.finish(articles);
   assert.equal(db.prepare("SELECT processed FROM raw_posts").get().processed, 0);
@@ -1859,9 +1895,9 @@ test("TCS-011 task generation is mandatory on evidence and even on error results
   const { run_id, revision_id } = owner.task;
   for (const generation of [undefined, "foreign"]) {
     const response = await ingest({ action: "evidence", lease_token: owner.lease_token,
-      run_id, revision_id, generation, analysis: {} });
+      ...issued.get(owner.task.generation), run_id, revision_id, generation, analysis: {} });
     assert.equal(response.status, generation ? 409 : 400);
-    assert.equal((await owner.finish([], { generation, analysis: null,
+    assert.equal((await owner.finish([], { ...issued.get(owner.task.generation), generation, analysis: null,
       error: { error_class: "network", retryable: true, http_status: null, google_code: null, google_status: null } })).status,
       generation ? 409 : 400);
     assert.deepEqual(state(), before);
@@ -1894,7 +1930,9 @@ test("TCS-011 same parent lease and run still rotate generation after a retryabl
   const response = await ingest({ action: "prepare", lease_token: owner.lease_token,
     sources: ["433", "fabriziorom"].map(source => ({ source, success: true, posts: [],
       next_cursor: null, possible_gap: false, error_class: null })) });
-  const { result: { tasks: [again] } } = await response.json();
+  assert.equal(response.status,409);
+  const {tasks:[again]}=await (await sitePipeline()).prepareSidecarTasks({database:d1(db),lease:{name:"news-sidecar-sync-v1",owner:owner.lease_token},provider:{provider:"test",model:"mock"}});
+  issued.set(again.generation,issued.get(task.generation));
   assert.equal(again.run_id, task.run_id);
   assert.notEqual(again.generation, task.generation);
   const before = state();
@@ -1971,7 +2009,7 @@ for (const route of ["site", "sidecar"]) for (const revised of [false, true]) {
       if (route === "site") {
         globalThis.__SITES_D1_TEST_DATABASE__ = binding;
         try {
-          const [result] = await raw.upsertRawPosts([{ source, ...input }]);
+          const [result] = await siteObservation(db,binding,{source,...input});
           outcome = result.revised ? "revised" : "observed";
         } catch (error) {
           outcome = error.message;

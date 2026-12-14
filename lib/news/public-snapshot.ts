@@ -2,19 +2,21 @@ import type { citedFacts } from "./article-evidence";
 import type { PublicNewsArticle, PublicNewsSource } from "./public.server";
 
 // This version belongs to article_revisions, independent of the extraction prompt.
-export const ARTICLE_SCHEMA_VERSION = "news-public-snapshot-v1";
+export const ARTICLE_SCHEMA_VERSION = "news-public-snapshot-v2";
 
 // Use identical provenance on initial selection, in the commit gate, and on read.
 // Only the matched span is archived, never the full post or internal event state.
 export const citationOrigin = `json_object(
   'assertion_id',s.assertion_id,'raw_post_id',s.raw_post_id,'revision_id',v.revision_id,
-  'content_hash',v.content_hash,'source',s.source,'permalink',v.source_permalink,
+  'observation_id',o.observation_id,'observation_seq',o.seq,'content_hash',v.content_hash,'source',s.source,'permalink',v.source_permalink,
   'published_at',v.source_published_at,'evidence_excerpt',s.evidence_excerpt)`;
 
 export type CitationOrigin = {
   assertion_id: string;
   raw_post_id: string;
   revision_id: string;
+  observation_id: string;
+  observation_seq: number;
   content_hash: string;
   source: string;
   permalink: string;
@@ -80,11 +82,11 @@ export function publicArticle(row: Edition, facts: Facts, claims: EditionClaim[]
   };
 }
 
-// The v1 encoding is canonical. Rebuild it from live evidence on public reads
+// The v2 encoding is canonical. Rebuild it from live evidence on public reads
 // rather than parsing or serving potentially corrupt stored JSON.
 export function encodeSnapshot(row: Edition, article: PublicNewsArticle, claims: EditionClaim[]) {
   return JSON.stringify({
-    format_version: 1, event_id: row.event_id, event_key: row.event_key, transfer_window: row.transfer_window,
+    format_version: 2, event_id: row.event_id, event_key: row.event_key, transfer_window: row.transfer_window,
     article_revision_id: row.article_revision_id, revision_number: row.revision_number,
     published_at: row.revision_published_at, article,
     evidence: claims.map(({ origin, evidence_excerpt, supported_claim, facts }, position) => {

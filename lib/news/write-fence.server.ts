@@ -4,7 +4,8 @@ import type { PendingRevision } from "./pipeline.server";
 
 export type Lease = { name: string; owner: string };
 export type Claim = { lease: Lease; generation: string; runId: string; retryCount: number };
-export const sqlNow = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+import { sqlNow } from "./observation-sql";
+export { sqlNow };
 
 // SQLite's NOT NULL constraint turns a failed pre/postcondition into a
 // statement error. D1 rolls back the batch, including earlier statements.
@@ -56,9 +57,13 @@ export async function leasedWrite(db: D1Database, lease: Lease, statements: D1Pr
 export function inputGuard(db: D1Database, row: PendingRevision) {
   return requireSQL(db, `EXISTS (SELECT 1 FROM raw_posts p JOIN raw_post_revisions r
     ON r.raw_post_id=p.raw_post_id AND r.revision_id=p.current_revision_id AND p.content_hash=r.content_hash
+    JOIN raw_post_observations o ON o.observation_id=p.current_observation_id AND o.raw_post_id=p.raw_post_id
+      AND o.revision_id=r.revision_id AND o.kind IN ('baseline','content','restored')
+    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow}
+      AND g.owner_token=? AND o.observation_id=? AND o.seq=?
     WHERE p.raw_post_id=? AND r.revision_id=? AND r.content_hash=? AND p.source=?
     AND r.caption_raw IS ? AND r.source_published_at=? AND p.unavailable_at IS NULL AND r.unavailable_at IS NULL)`,
-    row.raw_post_id, row.revision_id, row.content_hash, row.source, row.caption_raw, row.source_published_at);
+    row.grant_id,row.observation_id,row.observation_seq,row.raw_post_id, row.revision_id, row.content_hash, row.source, row.caption_raw, row.source_published_at);
 }
 
 // One short-lived child lease per run. Its owner is a server-side JSON
@@ -73,11 +78,13 @@ export function taskGuards(db: D1Database, row: PendingRevision, claim: Claim) {
   return [leaseGuard(db, claim.lease), inputGuard(db, row),
     requireSQL(db, `EXISTS (SELECT 1 FROM processing_runs pr JOIN pipeline_leases t
       ON t.lease_name='news-task:'||pr.run_id WHERE pr.run_id=? AND pr.raw_post_id=? AND pr.revision_id=?
-      AND pr.input_content_hash=? AND pr.pipeline_version=? AND pr.status='processing'
+      AND pr.input_content_hash=? AND pr.pipeline_version=? AND pr.input_observation_id=?
+      AND json_extract(t.owner_token,'$.obs')=? AND json_extract(t.owner_token,'$.seq')=?
+      AND json_extract(t.owner_token,'$.grant')=? AND pr.status='processing'
       AND json_extract(t.owner_token,'$.route')=? AND json_extract(t.owner_token,'$.owner')=?
       AND json_extract(t.owner_token,'$.generation')=? AND t.expires_at > ${sqlNow})`,
       claim.runId, row.raw_post_id, row.revision_id, row.content_hash, NEWS_PIPELINE_VERSION,
-      claim.lease.name, claim.lease.owner, claim.generation)];
+      row.observation_id,row.observation_id,row.observation_seq,row.grant_id,claim.lease.name, claim.lease.owner, claim.generation)];
 }
 
 // Deterministic version vector, including missing events, nullable windows,
@@ -88,7 +95,8 @@ function versions(keys: string) {
     e.event_state,e.last_source_published_at,e.transfer_status,e.transfer_outcome,e.agreement_scope,e.bid_status,
     a.article_id,a.current_revision_number,a.article_status,a.updated_at,r.article_revision_id,
     (SELECT json_group_array(json_array(es.assertion_id,es.source_role,
-      p.current_revision_id,p.content_hash,p.unavailable_at,v.unavailable_at) ORDER BY es.assertion_id)
+      p.current_revision_id,p.content_hash,p.unavailable_at,v.unavailable_at,p.current_observation_id,s.observation_id,
+      (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-grant:'||p.source AND expires_at>${sqlNow})) ORDER BY es.assertion_id)
       FROM event_sources es JOIN source_assertions s USING(assertion_id)
       JOIN raw_posts p ON p.raw_post_id=s.raw_post_id JOIN raw_post_revisions v ON v.revision_id=s.revision_id
       WHERE es.event_id=e.event_id)) ORDER BY k.key,e.event_id)

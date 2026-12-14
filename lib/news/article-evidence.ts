@@ -1,3 +1,4 @@
+import { currentObservation, granted } from "./observation-sql";
 import { unsafeNewsData } from "./rules";
 import type { AssertionForArticle, EventCandidateProposal } from "./types";
 
@@ -6,9 +7,10 @@ export const evidenceRelations = `FROM event_sources es
   JOIN source_assertions s ON s.assertion_id = es.assertion_id AND s.raw_post_id = es.raw_post_id
   JOIN raw_posts p ON p.raw_post_id = s.raw_post_id AND p.source = s.source
   JOIN raw_post_revisions v ON v.raw_post_id = p.raw_post_id AND v.revision_id = s.revision_id
-    AND p.current_revision_id = v.revision_id AND v.content_hash = p.content_hash`;
+    AND p.current_revision_id = v.revision_id AND v.content_hash = p.content_hash
+  ${currentObservation} AND o.observation_id=s.observation_id`;
 
-export const eligibleEvidence = `s.assertion_status = 'active' AND es.source_role IN ('primary','corroborating','pending_revision')
+export const eligibleEvidence = `${granted('p.source')} AND s.assertion_status = 'active' AND es.source_role IN ('primary','corroborating','pending_revision')
   AND p.unavailable_at IS NULL AND v.unavailable_at IS NULL AND s.source IN ('433','fabriziorom')
   AND length(trim(s.evidence_excerpt)) > 0 AND instr(v.caption_raw,s.evidence_excerpt) > 0
   AND (v.source_permalink LIKE 'https://www.instagram.com/%' OR v.source_permalink LIKE 'https://instagram.com/%')`;

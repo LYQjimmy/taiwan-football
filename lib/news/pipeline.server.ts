@@ -29,7 +29,12 @@ import {
   transferWindowFor,
 } from "./rules";
 
+import { currentObservation } from "./observations.server";
+
 export type PendingRevision = {
+  observation_id: string;
+  observation_seq: number;
+  grant_id: string;
   raw_post_id: string;
   revision_id: string;
   content_hash: string;
@@ -39,6 +44,7 @@ export type PendingRevision = {
 };
 
 type ExistingArticle = {
+  article_status: string;
   published_at: string | null;
   article_id: string;
   current_revision_number: number;
@@ -87,36 +93,42 @@ const ready = `(pr.status IN ('pending','retryable') AND (pr.next_retry_at IS NU
 
 async function pendingRows(database: D1Database, limit: number) {
   const rows = await database.prepare(`SELECT p.raw_post_id, r.revision_id, r.content_hash, p.source,
-    r.caption_raw, r.source_published_at FROM raw_posts p
+    o.observation_id,o.seq observation_seq,g.owner_token grant_id,
+    r.caption_raw, r.source_published_at FROM raw_posts p ${currentObservation}
+    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow} AND length(g.owner_token)>0
     JOIN raw_post_revisions r ON r.revision_id=p.current_revision_id AND r.raw_post_id=p.raw_post_id AND p.content_hash=r.content_hash
     LEFT JOIN processing_runs pr ON pr.revision_id=r.revision_id AND pr.pipeline_version=?
-    WHERE p.unavailable_at IS NULL AND r.unavailable_at IS NULL AND (pr.run_id IS NULL OR ${ready})
+    WHERE p.unavailable_at IS NULL AND r.unavailable_at IS NULL AND (pr.run_id IS NULL OR (pr.input_observation_id IS NOT o.observation_id AND NOT ${liveTask}) OR ${ready})
     ORDER BY r.source_published_at ASC LIMIT ?`).bind(NEWS_PIPELINE_VERSION, limit).all<PendingRevision>();
   return rows.results ?? [];
 }
 
 async function claimProcessingRun(db: D1Database, row: PendingRevision,
   provider: Pick<AIProvider, "provider" | "model">, lease: Lease): Promise<Claim | null> {
-  const existing = await db.prepare(`SELECT run_id, retry_count FROM processing_runs
+  const existing = await db.prepare(`SELECT run_id, input_observation_id, retry_count FROM processing_runs
     WHERE revision_id=? AND pipeline_version=?`).bind(row.revision_id, NEWS_PIPELINE_VERSION)
-    .first<{ run_id: string; retry_count: number }>();
+    .first<{ run_id: string; input_observation_id: string | null; retry_count: number }>();
   const runId = existing?.run_id ?? crypto.randomUUID();
   const generation = crypto.randomUUID();
-  const token = JSON.stringify({ route: lease.name, owner: lease.owner, generation });
-  const claim = { runId, retryCount: existing?.retry_count ?? 0, lease, generation };
+  const token = JSON.stringify({ route: lease.name, owner: lease.owner, generation,
+    obs: row.observation_id, seq: row.observation_seq, grant: row.grant_id });
+  const claim = { runId, retryCount: existing?.input_observation_id === row.observation_id ? existing.retry_count : 0, lease, generation };
   try {
     await commit(db, [
       leaseGuard(db, lease), inputGuard(db, row),
-      existing ? requireSQL(db, `EXISTS (SELECT 1 FROM processing_runs pr WHERE run_id=? AND retry_count=? AND (${ready}))`,
-        runId, existing.retry_count) :
+      existing ? requireSQL(db, `EXISTS (SELECT 1 FROM processing_runs pr WHERE run_id=? AND retry_count=? AND input_observation_id IS ?
+        AND ((pr.input_observation_id IS NOT ? AND NOT ${liveTask}) OR ${ready}))`,
+        runId, existing.retry_count, existing.input_observation_id, row.observation_id) :
         requireSQL(db, "NOT EXISTS (SELECT 1 FROM processing_runs WHERE revision_id=? AND pipeline_version=?)",
           row.revision_id, NEWS_PIPELINE_VERSION),
       existing ? db.prepare(`UPDATE processing_runs SET status='processing', started_at=${sqlNow}, updated_at=${sqlNow},
-        completed_at=NULL, next_retry_at=NULL, error_class=NULL WHERE run_id=?`).bind(runId) :
-        db.prepare(`INSERT INTO processing_runs (run_id, raw_post_id, revision_id, input_content_hash,
+        completed_at=NULL, next_retry_at=NULL, error_class=NULL, input_observation_id=?, retry_count=?, input_tokens=NULL,
+        output_tokens=NULL, provider=?, model=?, prompt_version=?, schema_version=? WHERE run_id=?`).bind(
+          row.observation_id,claim.retryCount,provider.provider,provider.model,NEWS_PROMPT_VERSION,NEWS_SCHEMA_VERSION,runId) :
+        db.prepare(`INSERT INTO processing_runs (run_id, raw_post_id, revision_id, input_observation_id, input_content_hash,
           pipeline_version, provider, model, prompt_version, schema_version, status, retry_count, started_at, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', 0, ${sqlNow}, ${sqlNow}, ${sqlNow})`).bind(
-          runId, row.raw_post_id, row.revision_id, row.content_hash, NEWS_PIPELINE_VERSION,
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', 0, ${sqlNow}, ${sqlNow}, ${sqlNow})`).bind(
+          runId, row.raw_post_id, row.revision_id, row.observation_id, row.content_hash, NEWS_PIPELINE_VERSION,
           provider.provider, provider.model, NEWS_PROMPT_VERSION, NEWS_SCHEMA_VERSION),
       db.prepare(`INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at)
         SELECT ?,?,expires_at,${sqlNow} FROM pipeline_leases WHERE lease_name=? AND owner_token=?
@@ -165,8 +177,8 @@ async function planAssertions(database: D1Database, writes: D1PreparedStatement[
     ON v.revision_id=p.current_revision_id AND v.raw_post_id=p.raw_post_id AND v.content_hash=p.content_hash
     WHERE p.raw_post_id=? AND v.revision_id=? AND p.source=? AND p.unavailable_at IS NULL AND v.unavailable_at IS NULL`).bind(row.raw_post_id, row.revision_id, row.source).first();
   if (!current) throw new AIProviderError("schema_invalid", false);
-  const stored = await database.prepare("SELECT * FROM source_assertions WHERE revision_id=?")
-    .bind(row.revision_id).all<AssertionForArticle & { assertion_type: string; raw_post_id: string }>();
+  const stored = await database.prepare("SELECT * FROM source_assertions WHERE observation_id=?")
+    .bind(row.observation_id).all<AssertionForArticle & { assertion_type: string; raw_post_id: string }>();
   // Rejoin the analysis to durable IDs by immutable extraction content. A retry
   // can reorder the model output. An ambiguous or changed extraction needs review.
   const identity = (a: Pick<AssertionForArticle, "subject_text" | "predicate" | "object_text" | "modality" | "evidence_excerpt"> & { assertion_type: string }) =>
@@ -184,9 +196,6 @@ async function planAssertions(database: D1Database, writes: D1PreparedStatement[
     });
   }
 
-  const superseded = await database.prepare(`SELECT assertion_id, assertion_status FROM source_assertions
-    WHERE raw_post_id = ? AND revision_id <> ? AND assertion_status IN ('active','needs_review')`)
-    .bind(row.raw_post_id, row.revision_id).all<{ assertion_id: string; assertion_status: string }>();
   const assertions = proposal.assertions.map((assertion) => ({
     ...assertion,
     assertion_id: crypto.randomUUID(),
@@ -194,30 +203,21 @@ async function planAssertions(database: D1Database, writes: D1PreparedStatement[
   }));
   if (assertions.length === 0) return [];
   const statements = [
-    ...(superseded.results ?? []).flatMap((assertion) => [
-      database.prepare("UPDATE source_assertions SET assertion_status = 'superseded', updated_at = ? WHERE assertion_id = ?")
-        .bind(now, assertion.assertion_id),
-      database.prepare(`INSERT INTO assertion_status_history (
-        history_id, assertion_id, previous_status, next_status, reason, processing_run_id, created_at
-      ) VALUES (?, ?, ?, 'superseded', 'raw_post_revision', ?, ?)`).bind(
-        crypto.randomUUID(), assertion.assertion_id, assertion.assertion_status, runId, now,
-      ),
-    ]),
     ...assertions.flatMap((assertion) => [
     database.prepare(`INSERT INTO source_assertions (
-      assertion_id, raw_post_id, revision_id, source, assertion_type, subject_text, predicate,
+      assertion_id, raw_post_id, revision_id, observation_id, source, assertion_type, subject_text, predicate,
       object_text, modality, evidence_excerpt, confidence, normalized_json, assertion_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`).bind(
-      assertion.assertion_id, row.raw_post_id, row.revision_id, row.source, assertion.assertion_type,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`).bind(
+      assertion.assertion_id, row.raw_post_id, row.revision_id, row.observation_id, row.source, assertion.assertion_type,
       assertion.subject_text, assertion.predicate, assertion.object_text, assertion.modality,
       assertion.evidence_excerpt, assertion.confidence,
       proposal.decision === "needs_review" ? "needs_review" : "active", now, now,
     ),
     database.prepare(`INSERT INTO assertion_status_history (
-      history_id, assertion_id, previous_status, next_status, reason, processing_run_id, created_at
-    ) VALUES (?, ?, NULL, ?, 'initial_extraction', ?, ?)`).bind(
+      history_id, assertion_id, previous_status, next_status, reason, processing_run_id, cause_observation_id, created_at
+    ) VALUES (?, ?, NULL, ?, 'initial_extraction', ?, ?, ?)`).bind(
       crypto.randomUUID(), assertion.assertion_id,
-      proposal.decision === "needs_review" ? "needs_review" : "active", runId, now,
+      proposal.decision === "needs_review" ? "needs_review" : "active", runId, row.observation_id, now,
     ),
     ]),
   ];
@@ -373,10 +373,10 @@ async function stageEvent(database: D1Database, writes: D1PreparedStatement[], r
     if (blocked) {
       statements.push(
         database.prepare(`INSERT INTO assertion_status_history
-          (history_id, assertion_id, previous_status, next_status, reason, processing_run_id, created_at)
-          SELECT ?, assertion_id, assertion_status, 'needs_review', ?, ?, ? FROM source_assertions
+          (history_id, assertion_id, previous_status, next_status, reason, processing_run_id, cause_observation_id, created_at)
+          SELECT ?, assertion_id, assertion_status, 'needs_review', ?, ?, ?, ? FROM source_assertions
           WHERE assertion_id = ? AND assertion_status = 'active'`)
-          .bind(crypto.randomUUID(), disputed ? "transfer_conflict" : "event_review", runId, now, assertion.assertion_id),
+          .bind(crypto.randomUUID(), disputed ? "transfer_conflict" : "event_review", runId, row.observation_id, now, assertion.assertion_id),
         database.prepare("UPDATE source_assertions SET assertion_status = 'needs_review', updated_at = ? WHERE assertion_id = ? AND assertion_status = 'active'")
           .bind(now, assertion.assertion_id),
       );
@@ -444,12 +444,13 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
     const text = byId.get(id)!.supported_claim;
     return [id, claimBinding(text, position, text === proposal.value.title, progress, retained)];
   }));
-  const existing = await database.prepare(`SELECT a.article_id, a.published_at, a.current_revision_number,
+  const existing = await database.prepare(`SELECT a.article_id, a.article_status, a.published_at, a.current_revision_number,
     (SELECT article_revision_id FROM article_revisions WHERE article_id = a.article_id AND revision_number = a.current_revision_number) AS current_revision_id,
     (SELECT used_assertion_ids_json FROM article_revisions WHERE article_id = a.article_id AND revision_number = a.current_revision_number) AS current_used_assertion_ids_json
     FROM news_articles a WHERE a.event_id = ? LIMIT 1`).bind(eventId).first<ExistingArticle>();
   const evidenceKey = JSON.stringify([...proposal.value.used_assertion_ids].sort());
-  if (existing?.current_used_assertion_ids_json) {
+  if (existing?.article_status === "superseded" && !used.some(a => a?.current_input)) throw new AIProviderError("schema_invalid", false);
+  if (existing?.article_status === "published" && existing.current_used_assertion_ids_json) {
     try {
       const currentKey = JSON.stringify((JSON.parse(existing.current_used_assertion_ids_json) as string[]).sort());
       if (currentKey === evidenceKey && !material) {
@@ -487,17 +488,18 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
     AND e.event_key = ? AND e.transfer_window IS ?
     AND e.category = ? AND e.person_text IS ? AND e.to_club_text IS ? AND e.competition_text IS ?
     AND e.from_club_text IS NULL AND e.subcategory IS NULL
-    AND e.last_source_published_at = ? AND NOT EXISTS (${PENDING_ARTICLE} AND (held.revision_id <> ? OR ? = 0)))`;
+    AND e.last_source_published_at = ? AND NOT EXISTS (${PENDING_ARTICLE} AND (held.observation_id IS NOT ? OR held.assertion_status IS NOT 'active'
+      OR held.assertion_id NOT IN (SELECT value FROM json_each(?)) OR ? = 0)))`;
   const guard = [
     eventId, JSON.stringify(citations.map(c => c.origin)), ids.length, edition.event_key, edition.transfer_window,
     edition.category, edition.person_text, edition.to_club_text, edition.competition_text,
-    previous?.last_source_published_at ?? row.source_published_at, row.revision_id, material ? 1 : 0,
+    previous?.last_source_published_at ?? row.source_published_at, row.observation_id, evidenceKey, material ? 1 : 0,
   ];
   const installed = "EXISTS (SELECT 1 FROM article_revisions WHERE article_revision_id = ?)";
   const statements = [
     existing
-      ? database.prepare(`UPDATE news_articles SET current_revision_number = ?, published_at = COALESCE(published_at, ?), updated_at = ?
-          WHERE article_id = ? AND article_status = 'published' AND current_revision_number = ? AND published_at IS ? AND ${gate}`)
+      ? database.prepare(`UPDATE news_articles SET article_status='published', current_revision_number = ?, published_at = COALESCE(published_at, ?), updated_at = ?
+          WHERE article_id = ? AND article_status IN ('published','superseded') AND current_revision_number = ? AND published_at IS ? AND ${gate}`)
         .bind(revisionNumber, now, now, articleId, existing.current_revision_number, existing.published_at, ...guard)
       : database.prepare(`INSERT INTO news_articles (article_id, event_id, language, current_revision_number, article_status, published_at, created_at, updated_at)
         SELECT ?, ?, 'zh-Hant-TW', 1, 'published', ?, ?, ? WHERE ${gate}`).bind(articleId, eventId, now, now, now, ...guard),
@@ -528,8 +530,8 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
     ),
     database.prepare(`UPDATE event_sources SET source_role = 'corroborating'
       WHERE event_id = ? AND source_role = 'pending_revision' AND assertion_id IN
-      (SELECT assertion_id FROM source_assertions WHERE revision_id = ?) AND ${installed}`)
-      .bind(eventId, row.revision_id, revisionId),
+      (SELECT assertion_id FROM source_assertions WHERE observation_id = ?) AND ${installed}`)
+      .bind(eventId, row.observation_id, revisionId),
   ];
   writes.push(...statements,
     requireEvidence(database, `EXISTS (SELECT 1 FROM news_articles a JOIN article_revisions r

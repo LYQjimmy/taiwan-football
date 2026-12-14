@@ -43,6 +43,7 @@ type SafeError = {
   google_status: string | null;
 };
 type SourceState = {
+  fetch_id: string;
   source: Source;
   watermark_post_id: string | null;
   watermark_published_at: string | null;
@@ -50,6 +51,7 @@ type SourceState = {
   possible_gap: boolean;
 };
 type StateResponse = {
+  protocol: number;
   status: "ok";
   lease_token: string;
   sources: SourceState[];
@@ -57,7 +59,7 @@ type StateResponse = {
 };
 type InstagramPost = { id: string; caption: string | null; media_type: string; permalink: string; timestamp: string };
 type MetaPage = { posts: InstagramPost[]; nextCursor: string | null };
-type PreparedTask = { run_id: string; generation: string; revision_id: string; source: Source; source_post_timestamp: string; caption: string };
+type PreparedTask = { observation_id: string; observation_seq: number; content_hash: string; run_id: string; generation: string; revision_id: string; source: Source; source_post_timestamp: string; caption: string };
 type ScheduledController = { scheduledTime?: number; cron?: string };
 type ExecutionContext = { waitUntil(promise: Promise<unknown>): void };
 type CycleSourceStatus = {
@@ -141,6 +143,7 @@ async function sitesJson(path: string, env: Env, fetcher: typeof fetch, init: Re
     response = await fetchWithTimeout(new URL(path, baseUrl(env)), {
       ...init,
       headers: {
+        "x-news-protocol": "2",
         accept: "application/json",
         authorization: `Bearer ${required(env.NEWS_SIDECAR_TOKEN, "sidecar_token")}`,
         ...(init.body ? { "content-type": "application/json" } : {}),
@@ -219,33 +222,30 @@ function metaClass(error: unknown): string {
 }
 
 async function fetchSource(state: SourceState, env: Env, fetcher: typeof fetch) {
-  let head: MetaPage;
-  try { head = await metaPage(state.source, null, env, fetcher); }
-  catch (error) {
-    const safe = error instanceof UpstreamFailure ? error.safe : null;
-    return { source: state.source, success: false, posts: [], next_cursor: null, possible_gap: true, error_class: metaClass(error), http_status: safe?.http_status ?? null, provider_code: safe?.google_code ?? null };
-  }
-  const posts = [...head.posts];
-  const watermarkFound = Boolean(state.watermark_post_id && posts.some((post) => post.id === state.watermark_post_id));
-  const continuation = state.possible_gap && state.next_cursor
-    ? state.next_cursor
-    : state.watermark_post_id && !watermarkFound
-      ? head.nextCursor
-      : !state.watermark_post_id
-        ? head.nextCursor
-        : null;
-  if (continuation) {
+  const pages = [];
+  let cursor = state.next_cursor;
+  let safe: { http_status:number|null; google_code:number|null } | null = null;
+  const visited = new Set<string>();
+  for (let i=0; i<2; i++) {
     try {
-      const page = await metaPage(state.source, continuation, env, fetcher);
-      const seen = new Set(posts.map((post) => post.id));
-      posts.push(...page.posts.filter((post) => !seen.has(post.id)));
-      return { source: state.source, success: true, posts, next_cursor: page.nextCursor, possible_gap: Boolean(page.nextCursor), error_class: null, http_status: null, provider_code: null };
+      if (cursor) visited.add(cursor);
+      const page = await metaPage(state.source,cursor,env,fetcher);
+      if (page.nextCursor && visited.has(page.nextCursor)) throw new Error("meta_schema");
+      pages.push({cursor,next:page.nextCursor,end:!page.nextCursor,error:null,posts:page.posts});
+      cursor=page.nextCursor;
+      if (!cursor) break;
     } catch (error) {
-      const safe = error instanceof UpstreamFailure ? error.safe : null;
-      return { source: state.source, success: false, posts, next_cursor: null, possible_gap: true, error_class: metaClass(error), http_status: safe?.http_status ?? null, provider_code: safe?.google_code ?? null };
+      safe=error instanceof UpstreamFailure ? error.safe : null;
+      pages.push({cursor,next:null,end:false,error:metaClass(error),posts:[]});
+      cursor=null;
+      break;
     }
   }
-  return { source: state.source, success: true, posts, next_cursor: null, possible_gap: false, error_class: null, http_status: null, provider_code: null };
+  const newest=pages.flatMap(p=>p.posts).sort((a,b)=>Date.parse(b.timestamp)-Date.parse(a.timestamp))[0];
+  const error_class=pages.at(-1)!.error;
+  return {source:state.source,fetch_id:state.fetch_id,success:!error_class,pages,watermark_post_id:newest?.id ?? null,
+    next_cursor:cursor,possible_gap:Boolean(cursor || error_class),error_class,
+    http_status:safe?.http_status ?? null,provider_code:safe?.google_code ?? null};
 }
 
 function geminiUsage(payload: Record<string, unknown>): AIUsage {
@@ -345,7 +345,7 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
       stage = "article";
       const snapshot = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
         method: "POST", body: JSON.stringify({
-          action: "evidence", lease_token: leaseToken, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced
+          protocol: 2, action: "evidence", lease_token: leaseToken, observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced
         })
       });
       const drafts = (snapshot.body as { result?: { event_key: string; assertions: DraftEvidence[] }[] })?.result;
@@ -376,10 +376,10 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
         articles.push({ event_key: draft.event_key, ...article.value, usage: article.usage });
       }
     }
-    return { run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced, articles, usage: analyzed.usage, error: null, diagnostic_stage: null };
+    return { observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced, articles, usage: analyzed.usage, error: null, diagnostic_stage: null };
   } catch (error) {
     const safe = error instanceof UpstreamFailure ? error.safe : { error_class: "schema_invalid" as const, retryable: false, http_status: null, google_code: null, google_status: null };
-    return { run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: verifiedAnalysis, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage };
+    return { observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: verifiedAnalysis, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage };
   }
 }
 
@@ -410,24 +410,24 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
   if (stateResponse.status === 409) return { busy: true, observed: 0, tasks: 0, succeeded: 0, sources: [], ai_probe: null, processing: [] };
   if (stateResponse.status !== 200) throw new Error(`sites_state_http_${stateResponse.status}`);
   const state = stateResponse.body as StateResponse;
-  if (!state || state.status !== "ok" || typeof state.lease_token !== "string" || !Array.isArray(state.sources) || state.sources.length !== 2) throw new Error("sites_state_schema");
+  if (!state || state.protocol !== 2 || state.status !== "ok" || typeof state.lease_token !== "string" || !Array.isArray(state.sources) || state.sources.length !== 2) throw new Error("sites_state_schema");
   const sourceResults = [];
   for (const source of SOURCES) {
     const sourceState = state.sources.find((item) => item.source === source);
-    if (!sourceState) throw new Error("sites_state_schema");
+    if (!sourceState?.fetch_id) throw new Error("sites_state_schema");
     sourceResults.push(await fetchSource(sourceState, env, fetcher));
   }
   const preparedResponse = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
     method: "POST", body: JSON.stringify({
-      action: "prepare",
+      protocol: 2, action: "prepare",
       lease_token: state.lease_token,
-      sources: sourceResults.map(({ source, success, posts, next_cursor, possible_gap, error_class }) => ({ source, success, posts, next_cursor, possible_gap, error_class })),
+      sources: sourceResults.map(({ http_status, provider_code, ...segment }) => segment),
     }),
   });
   if (preparedResponse.status !== 200) throw new Error(`sites_prepare_http_${preparedResponse.status}`);
   const prepared = (preparedResponse.body as { result?: { tasks?: PreparedTask[]; observed_posts?: number } }).result;
   if (!prepared || !Array.isArray(prepared.tasks) || prepared.tasks.length > 1 ||
-      prepared.tasks.some(task => typeof task.generation !== "string" || !task.generation || task.generation.length > 100))
+      prepared.tasks.some(task => !task.observation_id || !Number.isSafeInteger(task.observation_seq) || !task.content_hash || typeof task.generation !== "string" || !task.generation || task.generation.length > 100))
     throw new Error("sites_prepare_schema");
   let probe: { ok: boolean; error: SafeError | null } | null = null;
   if (state.ai_probe_required) {
@@ -440,16 +440,16 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
   }
   const results = [];
   for (const task of prepared.tasks) {
-    if (probe && !probe.ok) results.push({ run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: probe.error, diagnostic_stage: "probe" as const });
+    if (probe && !probe.ok) results.push({ observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: probe.error, diagnostic_stage: "probe" as const });
     else results.push(await processTask(task, state.lease_token, env, fetcher));
   }
   const finished = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
     method: "POST", body: JSON.stringify({
-      action: "results",
+      protocol: 2, action: "results",
       lease_token: state.lease_token,
       ai_probe: probe,
-      results: results.map(({ run_id, generation, revision_id, analysis, articles, usage, error }) =>
-        ({ run_id, generation, revision_id, analysis, articles, usage, error })),
+      results: results.map(({ run_id, generation, revision_id, observation_id, observation_seq, content_hash, analysis, articles, usage, error }) =>
+        ({ run_id, generation, revision_id, observation_id, observation_seq, content_hash, analysis, articles, usage, error })),
     }),
   });
   if (finished.status !== 200) throw new Error(`sites_results_http_${finished.status}`);
