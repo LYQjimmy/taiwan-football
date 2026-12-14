@@ -15,6 +15,7 @@ export type GeminiErrorMetadata = {
   httpStatus: number | null;
   googleCode: number | null;
   googleStatus: string | null;
+  outputField?: import("../news/validation").NewsField;
   outputFailure?: import("./gemini-contract").OutputFailure;
 };
 
@@ -48,5 +49,6 @@ export function persistedGeminiError(errorClass: GeminiErrorClass, metadata: Gem
   if (metadata.googleCode !== null) fields.push(`google_${metadata.googleCode}`);
   if (metadata.googleStatus !== null) fields.push(metadata.googleStatus);
   if (metadata.outputFailure) fields.push(metadata.outputFailure);
+  if (metadata.outputField) fields.push(metadata.outputField);
   return fields.join(":");
 }

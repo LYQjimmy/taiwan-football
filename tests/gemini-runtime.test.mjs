@@ -97,7 +97,7 @@ test("RUNTIME-04 site normalizes the provider's missing object marker before eve
   assert.equal(calls[2].input.assertions[0].object_text, null);
 });
 
-for (const [name, payload, reason, stage = "analysis"] of [
+for (const [name, payload, reason, stage = "analysis", field] of [
   ["empty signature", packet({ ...text(decision), thoughtSignature: "" }), "part_structure"],
   ["multiple candidates", { candidates: [{}, {}] }, "candidate_count"],
   ["empty candidates", { candidates: [] }, "candidate_count"],
@@ -110,13 +110,13 @@ for (const [name, payload, reason, stage = "analysis"] of [
   ["invalid JSON", packet({ text: "private-canary{" }), "json_parse"],
   ["unsafe data", packet(text({ ...decision, tools: [] })), "unsafe_output"],
   ["unexpected full analysis", signed(analysis), "business_rule"],
-  ["missing assertions", signed({}), "data_type", "assertions"],
-  ["wrong type", signed({ assertions: [{ ...claim, confidence: "1" }] }), "data_type", "assertions"],
-  ["bad confidence", signed({ assertions: [{ ...claim, confidence: 2 }] }), "business_rule", "assertions"],
-  ["31 assertions", signed({ assertions: Array(31).fill(claim) }), "business_rule", "assertions"],
-  ["unsupported quote", signed({ assertions: [{ ...claim, evidence_excerpt: "absent" }] }), "evidence_mismatch", "assertions"],
-  ["missing events", signed({}), "data_type", "events"],
-  ["bad event index", signed({ event_candidates: [{ ...event, assertion_indexes: [1] }] }), "business_rule", "events"],
+  ["missing assertions", signed({}), "data_type", "assertions", "assertions"],
+  ["wrong type", signed({ assertions: [{ ...claim, confidence: "1" }] }), "data_type", "assertions", "confidence"],
+  ["bad confidence", signed({ assertions: [{ ...claim, confidence: 2 }] }), "business_rule", "assertions", "confidence"],
+  ["31 assertions", signed({ assertions: Array(31).fill(claim) }), "business_rule", "assertions", "assertions"],
+  ["unsupported quote", signed({ assertions: [{ ...claim, evidence_excerpt: "absent" }] }), "evidence_mismatch", "assertions", "evidence_excerpt"],
+  ["missing events", signed({}), "data_type", "events", "event_candidates"],
+  ["bad event index", signed({ event_candidates: [{ ...event, assertion_indexes: [1] }] }), "business_rule", "events", "assertion_indexes"],
 ]) test("runtime site rejects " + name, async t => {
   const stages = [];
   const order = ["analysis", "assertions", "events"];
@@ -133,14 +133,15 @@ for (const [name, payload, reason, stage = "analysis"] of [
     assert.equal(error.retryable, false);
     assert.equal(error.metadata.httpStatus, 200);
     assert.equal(error.metadata.outputFailure, reason);
-    assert.equal(error.persistedClass(), "schema_invalid:http_200:" + reason);
+    assert.equal(error.metadata.outputField, field);
+    assert.equal(error.persistedClass(), ["schema_invalid", "http_200", reason, field].filter(Boolean).join(":"));
     assert.doesNotMatch(JSON.stringify(error), /canary/);
     return true;
   });
 });
 
 // Mock transport only. The compiled Worker constructs requests and validates responses.
-async function cycle(reply) {
+async function cycle(reply, eventsReply = { event_candidates: [] }) {
   const env = { SITES_INTERNAL_BASE_URL: "https://test.chatgpt.site", NEWS_SIDECAR_TOKEN: "synthetic",
     META_PAGE_ACCESS_TOKEN: "synthetic", META_GRAPH_VERSION: "v23.0", META_IG_BUSINESS_ACCOUNT_ID: "123456",
     GEMINI_API_KEY: "synthetic" };
@@ -169,7 +170,7 @@ async function cycle(reply) {
       return reply();
     }
     events++;
-    return Response.json(signed({ event_candidates: [] }));
+    return Response.json(signed(eventsReply));
   });
   assert.doesNotMatch(JSON.stringify({ sent, result }), /canary/);
   return { schema, final, events, status: result.processing[0] };
@@ -203,6 +204,7 @@ for (const [name, reply, reason] of [
   assert.deepEqual(final.results[0].articles, []);
   assert.equal(final.results[0].error.error_class, "schema_invalid");
   assert.ok(!("output_failure" in final.results[0].error));
+  if (name === "modality" || name === "type") assert.equal(status.output_field, "modality");
 });
 
 test("runtime site combines only answer text and extracts numeric usage", async t => {
@@ -228,4 +230,56 @@ test("runtime sidecar distinguishes vendor HTTP 400 from local output failures",
   assert.equal(status.error_class, "request_invalid");
   assert.equal(status.retryable, false);
   assert.ok(!("output_failure" in status));
+});
+
+const fee = { precision: "exact", amount: 20, currency: "EUR", base_fee: null, add_ons: null, wording: "€20m" };
+for (const [key, bad, reason] of [
+  ["precision", "invalid-canary", "business_rule"], ["amount", -1, "business_rule"],
+  ["currency", "canary".repeat(3), "business_rule"], ["base_fee", "0", "data_type"],
+  ["add_ons", -1, "business_rule"], ["wording", " ", "business_rule"],
+  ["amount", undefined, "data_type"], ["wording", "€20m", "evidence_mismatch"],
+  ["extra-canary", true, "business_rule"],
+]) test("RUNTIME-03 both adapters reject fee " + key + " " + reason + " without relaying data", async t => {
+  const response = { event_candidates: [{ ...event, transfer_fee: { ...fee, [key]: bad } }] };
+  const field = key === "extra-canary" ? "transfer_fee" : "transfer_fee." + key;
+  const replies = [decision, { assertions: [claim] }, response];
+  t.mock.method(globalThis, "fetch", async () => Response.json(signed(replies.shift())));
+  await assert.rejects(new GeminiProvider().analyzeRawPost(input), error => {
+    assert.equal(error.metadata.httpStatus, 200);
+    assert.equal(error.metadata.outputFailure, reason);
+    assert.equal(error.metadata.outputField, field);
+    assert.equal(error.persistedClass(), "schema_invalid:http_200:" + reason + ":" + field);
+    assert.doesNotMatch(JSON.stringify(error), /canary|€20m/);
+    return true;
+  });
+  const { status, final } = await cycle(() => Response.json(signed({ assertions: [claim] })), response);
+  assert.equal(status.stage, "events");
+  assert.equal(status.output_failure, reason);
+  assert.equal(status.output_field, field);
+  assert.equal(status.retryable, false);
+  assert.equal(status.http_status, 200);
+  assert.equal(final.results[0].analysis, null);
+  assert.deepEqual(final.results[0].articles, []);
+  assert.doesNotMatch(JSON.stringify(final), /output_field|output_failure|transfer_fee|canary/);
+});
+
+test("RUNTIME-03 fee wording must occur in a referenced excerpt, not just elsewhere in the caption", async t => {
+  const caption = input.caption + " The fee is €20m.";
+  const other = { ...claim, evidence_excerpt: caption };
+  mockSite(t, [decision, { assertions: [claim, other] }, { event_candidates: [{ ...event, transfer_fee: fee }] }]);
+  await assert.rejects(new GeminiProvider().analyzeRawPost({ ...input, caption }), error =>
+    error.metadata.outputFailure === "evidence_mismatch" && error.metadata.outputField === "transfer_fee.wording");
+});
+
+test("RUNTIME-03 exact transfer status spelling is mandatory at the Worker boundary", async () => {
+  const { status } = await cycle(() => Response.json(signed({ assertions: [claim] })),
+    { event_candidates: [{ ...event, transfer_status: "rumor" }] });
+  assert.equal(status.output_field, "transfer_status");
+  assert.equal(status.output_failure, "business_rule");
+});
+
+test("RUNTIME-03 provider object_text requires a string and never treats null as the empty marker", async () => {
+  const { status } = await cycle(() => Response.json(signed({ assertions: [{ ...claim, object_text: null }] })));
+  assert.equal(status.output_field, "object_text");
+  assert.equal(status.output_failure, "data_type");
 });

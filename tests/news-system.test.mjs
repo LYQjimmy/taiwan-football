@@ -1,17 +1,18 @@
+import Ajv from "ajv";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import ts from "typescript";
+import { build } from "vite";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 async function importStandalone(relativePath) {
-  const source = await readFile(path.join(root, relativePath), "utf8");
-  const output = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
+  const [bundle] = await build({ configFile: false, logLevel: "silent",
+    build: { write: false, target: "es2022", lib: { entry: path.join(root, relativePath), formats: ["es"] } },
+  });
+  const output = bundle.output.find(item => item.isEntry).code;
   return import(`data:text/javascript;base64,${Buffer.from(output).toString("base64")}`);
 }
 
@@ -130,3 +131,72 @@ test("public requests cannot invoke Meta or Gemini processing", async () => {
   assert.match(sidecar, /async scheduled/);
   assert.doesNotMatch(sidecar, /async fetch\s*\(/);
 });
+
+const { NEWS_ENUMS } = await importStandalone("lib/news/vocabulary.ts");
+const contract = await importStandalone("lib/ai/gemini-contract.ts");
+const ajv = new Ajv();
+const schemas = Object.fromEntries(["MINIMAL", "ANALYSIS", "ASSERTIONS", "EVENTS", "ARTICLE"]
+  .map(stage => [stage, contract["GEMINI_" + stage + "_SCHEMA"]]));
+const compiled = Object.fromEntries(Object.entries(schemas).map(([k, schema]) => [k, ajv.compile(schema)]));
+
+test("RUNTIME-03 five schemas are closed and keep complex array limits local", () => {
+  function check(schema) {
+    if (schema.properties) {
+      assert.equal(schema.additionalProperties, false);
+      assert.deepEqual(schema.required.toSorted(), Object.keys(schema.properties).toSorted());
+      for (const child of Object.values(schema.properties)) check(child);
+    }
+    if (schema.items) check(schema.items);
+    for (const key of ["uniqueItems", "minLength", "maxLength"]) assert.ok(!(key in schema));
+  }
+  for (const schema of Object.values(schemas)) check(schema);
+  for (const items of [schemas.ASSERTIONS.properties.assertions, schemas.EVENTS.properties.event_candidates]) {
+    assert.ok(!("maxItems" in items || "minItems" in items));
+  }
+  assert.deepEqual(contract.minimalResult({ ok: true }), { ok: true });
+  assert.ok(compiled.MINIMAL({ ok: false }));
+  assert.throws(() => contract.minimalResult({ ok: false }), /schema_invalid/);
+  assert.throws(() => contract.minimalResult({ ok: true, extra: true }), /schema_invalid/);
+  assert.throws(() => validation.parseRawPostAnalysis(analysis({event_candidates: Array(9).fill(event())})), /schema_invalid/);
+  assert.throws(() => validation.parseRawPostAnalysis(analysis({assertions: Array(31).fill(analysis().assertions[0])})), /schema_invalid/);
+  const article = {title: "A", summary: "A", used_assertion_ids: ["x", "x"]};
+  assert.ok(compiled.ARTICLE(article));
+  assert.throws(() => validation.parseArticleProposal(article), /schema_invalid/);
+});
+
+const enumCases = {
+  decision: ["ANALYSIS", schemas.ANALYSIS.properties.decision],
+  modality: ["ASSERTIONS", schemas.ASSERTIONS.properties.assertions.items.properties.modality],
+};
+const eventFields = schemas.EVENTS.properties.event_candidates.items.properties;
+for (const key of ["category", "transfer_status", "bid_status", "transfer_outcome", "agreement_scope", "official_basis"]) {
+  enumCases[key] = ["EVENTS", eventFields[key]];
+}
+enumCases.precision = ["EVENTS", eventFields.transfer_fee.properties.precision];
+assert.deepEqual(Object.keys(NEWS_ENUMS).sort(), Object.keys(enumCases).sort());
+
+for (const [key, [stage, schema]] of Object.entries(enumCases)) {
+  test("RUNTIME-03 Ajv and parser agree on exact values and nullability for " + key, () => {
+    const nullable = !["category", "decision", "modality", "precision"].includes(key);
+    const choices = NEWS_ENUMS[key];
+    assert.deepEqual(nullable ? schema.anyOf[0].enum : schema.enum, choices);
+    assert.equal(new Set(choices).size, choices.length);
+    const check = (value, valid) => {
+      const row = analysis();
+      if (key === "decision") row.decision = value;
+      else if (key === "modality") row.assertions[0].modality = value;
+      else if (key === "precision") row.event_candidates[0].transfer_fee = {
+        precision: value, amount: null, currency: null, base_fee: null, add_ons: null, wording: "fee undisclosed",
+      };
+      else row.event_candidates[0][key] = value;
+      const wire = Object.fromEntries(schemas[stage].required.map(k => [k, row[k]]));
+      assert.equal(compiled[stage](wire), valid);
+      if (valid) assert.deepEqual(validation.parseRawPostAnalysis(row), row);
+      else assert.throws(() => validation.parseRawPostAnalysis(row), error =>
+        error.field === (key === "precision" ? "transfer_fee.precision" : key) && error.message === "schema_invalid");
+    };
+    for (const choice of choices) check(choice, true);
+    for (const invalid of ["bad-canary", "null", "", " " + choices[0], choices[0].toUpperCase(), 1, false]) check(invalid, false);
+    check(null, nullable);
+  });
+}

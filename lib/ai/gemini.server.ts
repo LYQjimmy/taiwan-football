@@ -57,6 +57,7 @@ export class AIProviderError extends Error {
       httpStatus: metadata.httpStatus ?? null,
       googleCode: metadata.googleCode ?? null,
       googleStatus: metadata.googleStatus ?? null,
+      ...(metadata.outputField ? { outputField: metadata.outputField } : {}),
       ...(metadata.outputFailure ? { outputFailure: metadata.outputFailure } : {}),
     };
   }
@@ -128,7 +129,7 @@ async function generate<T>(systemInstruction: string, input: unknown, schema: un
       return await readGeminiOutput(response, parse);
     } catch (error) {
       if (!(error instanceof GeminiOutputError)) throw error;
-      throw new AIProviderError("schema_invalid", false, { httpStatus: response.status, outputFailure: error.reason });
+      throw new AIProviderError("schema_invalid", false, { httpStatus: response.status, outputFailure: error.reason, outputField: error.field });
     }
   } catch (error) {
     if (error instanceof GeminiConfigurationError || error instanceof AIProviderError) throw error;

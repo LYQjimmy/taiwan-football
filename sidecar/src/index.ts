@@ -15,7 +15,7 @@ import { classifyGeminiHttpError, safeGoogleCode, safeGoogleStatus, type GeminiE
 import { supportedClaim } from "../../lib/news/article-evidence";
 import { buildEventKey, enforceAnalysisInvariants, publicClub, unsafeNewsData } from "../../lib/news/rules";
 import type { AIUsage, DraftEvidence, RawPostAnalysis, RawPostAIInput } from "../../lib/news/types";
-import { parseArticleProposal } from "../../lib/news/validation";
+import { parseArticleProposal, type NewsField } from "../../lib/news/validation";
 
 const META_ORIGIN = "https://graph.facebook.com";
 const GEMINI_ORIGIN = "https://generativelanguage.googleapis.com";
@@ -67,6 +67,7 @@ type CycleSourceStatus = {
 };
 type CycleProcessingStatus = {
   output_failure?: OutputFailure;
+  output_field?: NewsField;
   status: "completed" | "retryable" | "needs_review";
   stage: "probe" | "analysis" | "assertions" | "events" | "article" | null;
   error_class: GeminiErrorClass | null;
@@ -85,7 +86,7 @@ type CycleResult = {
   processing: CycleProcessingStatus[];
 };
 class UpstreamFailure extends Error {
-  constructor(readonly safe: SafeError, readonly outputFailure?: OutputFailure) { super(safe.error_class); }
+  constructor(readonly safe: SafeError, readonly output?: GeminiOutputError) { super(safe.error_class); }
 }
 class RequestTimeout extends Error {}
 
@@ -282,7 +283,7 @@ async function gemini<T>(systemInstruction: string, input: unknown, schema: unkn
   } catch (error) {
     throw new UpstreamFailure({ error_class: "schema_invalid", retryable: false,
       http_status: response.status, google_code: null, google_status: null },
-      error instanceof GeminiOutputError ? error.reason : "response_read");
+      error instanceof GeminiOutputError ? error : new GeminiOutputError("response_read"));
   }
 }
 
@@ -343,17 +344,18 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
   } catch (error) {
     const safe = error instanceof UpstreamFailure ? error.safe : { error_class: "schema_invalid" as const, retryable: false, http_status: null, google_code: null, google_status: null };
     return { run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: verifiedAnalysis, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage,
-      output_failure: error instanceof UpstreamFailure ? error.outputFailure :
-        error instanceof GeminiOutputError ? error.reason : undefined };
+      output: error instanceof UpstreamFailure ? error.output :
+        error instanceof GeminiOutputError ? error : undefined };
   }
 }
 
-function processingStatus(error: SafeError | null, stage: CycleProcessingStatus["stage"], outputFailure?: OutputFailure): CycleProcessingStatus {
+function processingStatus(error: SafeError | null, stage: CycleProcessingStatus["stage"], output?: GeminiOutputError): CycleProcessingStatus {
   return error
     ? {
         status: error.retryable ? "retryable" : "needs_review",
         stage,
-        ...(outputFailure ? { output_failure: outputFailure } : {}),
+        ...(output ? { output_failure: output.reason } : {}),
+        ...(output?.field ? { output_field: output.field } : {}),
         error_class: error.error_class,
         retryable: error.retryable,
         http_status: error.http_status,
@@ -396,20 +398,20 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
       prepared.tasks.some(task => typeof task.generation !== "string" || !task.generation || task.generation.length > 100))
     throw new Error("sites_prepare_schema");
   // Diagnostics belong to the local cycle only. Keep the strict ingest payload unchanged.
-  let probeFailure: OutputFailure | undefined;
+  let probeFailure: GeminiOutputError | undefined;
   let probe: { ok: boolean; error: SafeError | null } | null = null;
   if (state.ai_probe_required) {
     try {
       await gemini(GEMINI_MINIMAL_SYSTEM, { test: "ok" }, GEMINI_MINIMAL_SCHEMA, minimalResult, env, fetcher);
       probe = { ok: true, error: null };
     } catch (error) {
-      if (error instanceof UpstreamFailure) probeFailure = error.outputFailure;
+      if (error instanceof UpstreamFailure) probeFailure = error.output;
       probe = { ok: false, error: error instanceof UpstreamFailure ? error.safe : { error_class: "schema_invalid", retryable: false, http_status: null, google_code: null, google_status: null } };
     }
   }
   const results = [];
   for (const task of prepared.tasks) {
-    if (probe && !probe.ok) results.push({ run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: probe.error, diagnostic_stage: "probe" as const, output_failure: probeFailure });
+    if (probe && !probe.ok) results.push({ run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: probe.error, diagnostic_stage: "probe" as const, output: probeFailure });
     else results.push(await processTask(task, state.lease_token, env, fetcher));
   }
   const finished = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
@@ -430,7 +432,7 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
     succeeded: Number(summary?.succeeded ?? 0),
     sources: sourceResults.map((source) => ({ source: source.source, success: source.success, error_class: source.error_class, http_status: source.http_status, provider_code: source.provider_code })),
     ai_probe: probe ? processingStatus(probe.error, probe.ok ? null : "probe", probeFailure) : null,
-    processing: results.map((result) => processingStatus(result.error, result.diagnostic_stage, result.output_failure)),
+    processing: results.map((result) => processingStatus(result.error, result.diagnostic_stage, result.output)),
   };
 }
 

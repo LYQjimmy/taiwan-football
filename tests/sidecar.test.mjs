@@ -1,3 +1,4 @@
+import Ajv from "ajv";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -2065,50 +2066,92 @@ test("runtime Miniflare D1 keeps invalid signed assertions in review without sto
   assert.deepEqual((await db.prepare("PRAGMA foreign_key_check").all()).results, []);
 });
 
-test("RUNTIME-04 site Miniflare D1 binds published evidence to the real staged analysis", async t => {
-  const database = await runtimeDatabase(t);
-  const raw = await siteModule("lib/raw-posts.server.ts");
-  const { processPendingNews } = await sitePipeline();
-  const caption = "Player A could join Club B.";
-  globalThis.__SITES_D1_TEST_DATABASE__ = database;
-  try {
-    await raw.upsertRawPosts([{ source: "fabriziorom", id: "synthetic", caption, media_type: "IMAGE",
-      permalink: "https://www.instagram.com/p/synthetic/", timestamp: "2026-08-09T13:00:00Z" }]);
-  } finally { delete globalThis.__SITES_D1_TEST_DATABASE__; }
-
-  const calls = [];
-  t.mock.method(globalThis, "fetch", async (url, init) => {
-    assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent");
-    const body = JSON.parse(init.body);
-    const fields = body.generationConfig.responseJsonSchema.properties;
-    calls.push(Object.keys(fields)[0]);
-    let value;
-    if (fields.decision) value = { decision: "keep", reason_codes: ["transfer_report"] };
-    else if (fields.assertions) value = { assertions: [{ assertion_type: "transfer", subject_text: "Player A",
-      predicate: "could_join", object_text: "Club B", modality: "possible", evidence_excerpt: caption, confidence: 0.9 }] };
-    else if (fields.event_candidates) value = { event_candidates: [{ category: "transfer", subcategory: null,
-      players: ["Player A"], clubs: ["Club B"], competitions: [], from_club: null, to_club: "Club B",
-      transfer_status: "rumour", bid_status: "none", transfer_outcome: "pending", agreement_scope: null,
-      official_basis: null, transfer_fee: null, contract_length: null, event_proposition: caption, assertion_indexes: [0] }] };
-    else {
-      const [citation] = JSON.parse(body.contents[0].parts[0].text).assertions;
-      value = { title: citation.supported_claim, summary: citation.supported_claim, used_assertion_ids: [citation.assertion_id] };
+for (const route of ["site", "sidecar"]) for (const mode of ["no_fee", "uncited_fee", "cited_fee"]) {
+  test("RUNTIME-03/04 Miniflare D1 full " + route + " " + mode, async t => {
+    const database = await runtimeDatabase(t);
+    const sentence = "Player A could join Club B.";
+    const caption = mode === "cited_fee" ? sentence + " The fee is €20m." : sentence;
+    const post = { id: "synthetic", caption, media_type: "IMAGE",
+      permalink: "https://www.instagram.com/p/synthetic/", timestamp: "2026-08-09T13:00:00Z" };
+    const fee = mode === "no_fee" ? null :
+      { precision: "exact", amount: 20, currency: "EUR", base_fee: null, add_ons: null, wording: "€20m" };
+    const calls = [];
+    const fetcher = async (url, init) => {
+      const u = new URL(url);
+      const body = init.body && JSON.parse(init.body);
+      if (route === "sidecar" && u.origin === productionUrl) {
+        return call(null, u.pathname, { method: init.method, auth: init.headers.authorization.slice(7), body, binding: database });
+      }
+      if (route === "sidecar" && u.hostname === "graph.facebook.com") {
+        const data = u.searchParams.get("fields").includes("username(fabriziorom)") ? [post] : [];
+        return Response.json({ business_discovery: { media: { data } } });
+      }
+      assert.equal(u.href, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent");
+      const schema = body.generationConfig.responseJsonSchema;
+      const fields = schema.properties;
+      calls.push(Object.keys(fields)[0]);
+      let value;
+      if (fields.ok) value = { ok: true };
+      else if (fields.decision) value = { decision: "keep", reason_codes: ["transfer_report"] };
+      else if (fields.assertions) value = { assertions: [{ assertion_type: "transfer", subject_text: "Player A",
+        predicate: "could_join", object_text: "Club B", modality: "possible", evidence_excerpt: caption, confidence: 0.9 }] };
+      else if (fields.event_candidates) value = { event_candidates: [{ category: "transfer", subcategory: null,
+        players: ["Player A"], clubs: ["Club B"], competitions: [], from_club: null, to_club: "Club B",
+        transfer_status: "rumour", bid_status: "none", transfer_outcome: "pending", agreement_scope: null,
+        official_basis: null, transfer_fee: fee, contract_length: null, event_proposition: sentence, assertion_indexes: [0] }] };
+      else {
+        const [citation] = JSON.parse(body.contents[0].parts[0].text).assertions;
+        value = { title: citation.supported_claim, summary: citation.supported_claim, used_assertion_ids: [citation.assertion_id] };
+      }
+      assert.ok(ajv.validate(schema, value), ajv.errorsText());
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [
+        { thought: true, text: "thought-canary" }, { text: JSON.stringify(value), thoughtSignature: "synthetic-canary" },
+      ] } }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 } });
+    };
+    const ajv = new Ajv();
+    let summary;
+    if (route === "site") {
+      const raw = await siteModule("lib/raw-posts.server.ts");
+      const { processPendingNews } = await sitePipeline();
+      globalThis.__SITES_D1_TEST_DATABASE__ = database;
+      try { await raw.upsertRawPosts([{ source: "fabriziorom", ...post }]); }
+      finally { delete globalThis.__SITES_D1_TEST_DATABASE__; }
+      t.mock.method(globalThis, "fetch", fetcher);
+      summary = await processPendingNews({ database });
+    } else {
+      const { runScheduledCycle } = await import("../sidecar/.wrangler/sidecar-compiled/index.js");
+      summary = await runScheduledCycle({
+        SITES_INTERNAL_BASE_URL: productionUrl, NEWS_SIDECAR_TOKEN: token,
+        META_GRAPH_VERSION: "v23.0", META_PAGE_ACCESS_TOKEN: "synthetic",
+        META_IG_BUSINESS_ACCOUNT_ID: "123456", GEMINI_API_KEY: "synthetic",
+      }, fetcher);
     }
-    return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [
-      { thought: true, text: "thought-canary" }, { text: JSON.stringify(value), thoughtSignature: "synthetic-canary" },
-    ] } }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 } });
+    const publish = mode === "no_fee";
+    const expected = ["decision", "assertions", "event_candidates"];
+    if (route === "sidecar") expected.unshift("ok");
+    if (publish) expected.push("title");
+    assert.deepEqual(calls, expected);
+    assert.equal(summary.succeeded, Number(publish));
+    const run = await database.prepare("SELECT status,input_tokens,output_tokens,error_class FROM processing_runs").first();
+    assert.equal(run.status, publish ? "succeeded" : "needs_review");
+    if (route === "site" && publish) assert.deepEqual([run.input_tokens, run.output_tokens], [16, 20]);
+    if (mode === "uncited_fee") {
+      if (route === "site") assert.equal(run.error_class, "schema_invalid:http_200:evidence_mismatch:transfer_fee.wording");
+      else {
+        assert.equal(summary.processing[0].output_field, "transfer_fee.wording");
+        assert.equal(summary.processing[0].output_failure, "evidence_mismatch");
+        assert.doesNotMatch(run.error_class, /transfer_fee/);
+      }
+    }
+    if (mode === "cited_fee") assert.equal(run.error_class, null);
+    const evidence = await database.prepare(`SELECT s.evidence_excerpt,r.title,r.summary FROM article_evidence e
+      JOIN source_assertions s ON s.assertion_id=e.assertion_id
+      JOIN article_revisions r ON r.article_revision_id=e.article_revision_id
+      JOIN news_articles a ON a.article_id=r.article_id WHERE a.article_status='published'`).all();
+    assert.equal(evidence.results.length, Number(publish));
+    if (publish) assert.equal(evidence.results[0].evidence_excerpt, caption);
+    assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM news_articles").first("n"), Number(publish));
+    assert.doesNotMatch(JSON.stringify([run, summary, evidence.results]), /canary|€20m/);
+    assert.deepEqual((await database.prepare("PRAGMA foreign_key_check").all()).results, []);
   });
-  const summary = await processPendingNews({ database });
-  assert.deepEqual(calls, ["decision", "assertions", "event_candidates", "title"]);
-  assert.equal(summary.succeeded, 1);
-  const run = await database.prepare("SELECT status,input_tokens,output_tokens FROM processing_runs").first();
-  assert.deepEqual(run, { status: "succeeded", input_tokens: 16, output_tokens: 20 });
-  const evidence = await database.prepare(`SELECT s.evidence_excerpt,r.title,r.summary FROM article_evidence e
-    JOIN source_assertions s ON s.assertion_id=e.assertion_id
-    JOIN article_revisions r ON r.article_revision_id=e.article_revision_id
-    JOIN news_articles a ON a.article_id=r.article_id WHERE a.article_status='published'`).all();
-  assert.equal(evidence.results.length, 1);
-  assert.equal(evidence.results[0].evidence_excerpt, caption);
-  assert.doesNotMatch(JSON.stringify(evidence.results), /canary/);
-  assert.deepEqual((await database.prepare("PRAGMA foreign_key_check").all()).results, []);
-});
+}
