@@ -1817,12 +1817,19 @@ test("migration metadata and the settlement trigger stay in step", async () => {
   const journal = JSON.parse(
     await readFile(path.join(ROOT, "drizzle/meta/_journal.json"), "utf8"),
   );
-  const last = journal.entries.at(-1);
-  assert.equal(last.tag, "0005_match_quota_ledger");
+  assert.equal(journal.entries[5].idx, 5);
+  assert.equal(journal.entries[5].tag, "0005_match_quota_ledger");
 
   const snapshot = JSON.parse(
     await readFile(path.join(ROOT, "drizzle/meta/0005_snapshot.json"), "utf8"),
   );
+  for (const entry of journal.entries.slice(6)) {
+    const file = String(entry.idx).padStart(4, "0") + "_snapshot.json";
+    const next = JSON.parse(await readFile(path.join(ROOT, "drizzle/meta", file), "utf8"));
+    for (const table of ["quota_ledger", "quota_reservations", "quota_ledger_assertions"]) {
+      assert.deepEqual(next.tables[table], snapshot.tables[table], file + " changed " + table);
+    }
+  }
   // Drizzle metadata models tables, not triggers, so the trigger only lives in
   // the migration file. Both ledger tables and the assertion guard must be in
   // the snapshot, otherwise `drizzle-kit generate` would emit a later migration
