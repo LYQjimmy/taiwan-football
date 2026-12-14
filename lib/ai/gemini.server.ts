@@ -14,7 +14,9 @@ import {
   GEMINI_ANALYSIS_SYSTEM,
   GEMINI_ARTICLE_SCHEMA,
   articleInput,
-  modelData,
+  GeminiOutputError,
+  readGeminiOutput,
+  minimalResult,
   GEMINI_ARTICLE_SYSTEM,
   GEMINI_MINIMAL_SCHEMA,
   GEMINI_MINIMAL_SYSTEM,
@@ -56,6 +58,7 @@ export class AIProviderError extends Error {
       httpStatus: metadata.httpStatus ?? null,
       googleCode: metadata.googleCode ?? null,
       googleStatus: metadata.googleStatus ?? null,
+      ...(metadata.outputFailure ? { outputFailure: metadata.outputFailure } : {}),
     };
   }
 
@@ -77,23 +80,6 @@ async function apiKey(): Promise<string> {
   const value = (await runtimeEnvironment()).GEMINI_API_KEY;
   if (typeof value !== "string" || !value.trim()) throw new GeminiConfigurationError();
   return value.trim();
-}
-
-function minimalResult(value: unknown): { ok: true } {
-  if (!value || typeof value !== "object" || (value as Record<string, unknown>).ok !== true) {
-    throw new Error("schema_invalid");
-  }
-  return { ok: true };
-}
-
-function usage(payload: Record<string, unknown>): AIUsage {
-  const value = payload.usageMetadata;
-  if (!value || typeof value !== "object") return { inputTokens: null, outputTokens: null };
-  const row = value as Record<string, unknown>;
-  return {
-    inputTokens: typeof row.promptTokenCount === "number" ? row.promptTokenCount : null,
-    outputTokens: typeof row.candidatesTokenCount === "number" ? row.candidatesTokenCount : null,
-  };
 }
 
 async function generate<T>(systemInstruction: string, input: unknown, schema: unknown, parse: (value: unknown) => T): Promise<{ value: T; usage: AIUsage }> {
@@ -139,12 +125,11 @@ async function generate<T>(systemInstruction: string, input: unknown, schema: un
         httpStatus: response.status, googleCode, googleStatus,
       });
     }
-    const payload = (await response.json()) as Record<string, unknown>;
     try {
-      return { value: parse(modelData(payload)), usage: usage(payload) };
+      return await readGeminiOutput(response, parse);
     } catch (error) {
-      if (error instanceof AIProviderError) throw error;
-      throw new AIProviderError("schema_invalid", false);
+      if (!(error instanceof GeminiOutputError)) throw error;
+      throw new AIProviderError("schema_invalid", false, { httpStatus: response.status, outputFailure: error.reason });
     }
   } catch (error) {
     if (error instanceof GeminiConfigurationError || error instanceof AIProviderError) throw error;

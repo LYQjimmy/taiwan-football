@@ -19,13 +19,18 @@ const FEE_PRECISIONS = new Set([
   "exact", "approximate", "reported", "package", "free_transfer", "loan_fee", "undisclosed",
 ]);
 
+export class NewsTypeError extends Error {
+  constructor() { super("schema_invalid"); }
+}
+
 function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("schema_invalid");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new NewsTypeError();
   return value as Record<string, unknown>;
 }
 
 function string(value: unknown, max = 2_000): string {
-  if (typeof value !== "string" || !value.trim() || value.length > max) throw new Error("schema_invalid");
+  if (typeof value !== "string") throw new NewsTypeError();
+  if (!value.trim() || value.length > max) throw new Error("schema_invalid");
   return value.trim();
 }
 
@@ -34,12 +39,14 @@ function nullableString(value: unknown, max = 300): string | null {
 }
 
 function stringArray(value: unknown, maxItems = 20): string[] {
-  if (!Array.isArray(value) || value.length > maxItems) throw new Error("schema_invalid");
+  if (!Array.isArray(value)) throw new NewsTypeError();
+  if (value.length > maxItems) throw new Error("schema_invalid");
   return value.map((item) => string(item, 200));
 }
 
 function enumValue<T extends string>(value: unknown, allowed: Set<string>): T {
-  if (typeof value !== "string" || !allowed.has(value)) throw new Error("schema_invalid");
+  if (typeof value !== "string") throw new NewsTypeError();
+  if (!allowed.has(value)) throw new Error("schema_invalid");
   return value as T;
 }
 
@@ -50,7 +57,8 @@ function nullableEnum<T extends string>(value: unknown, allowed: Set<string>): T
 function assertion(value: unknown): SourceAssertionProposal {
   const row = object(value);
   const confidence = row.confidence;
-  if (typeof confidence !== "number" || confidence < 0 || confidence > 1) throw new Error("schema_invalid");
+  if (typeof confidence !== "number") throw new NewsTypeError();
+  if (confidence < 0 || confidence > 1) throw new Error("schema_invalid");
   return {
     assertion_type: string(row.assertion_type, 100),
     subject_text: string(row.subject_text, 200),
@@ -65,14 +73,16 @@ function assertion(value: unknown): SourceAssertionProposal {
 function eventCandidate(value: unknown): EventCandidateProposal {
   const row = object(value);
   const assertionIndexes = row.assertion_indexes;
-  if (!Array.isArray(assertionIndexes) || new Set(assertionIndexes).size !== assertionIndexes.length || assertionIndexes.some((item) => !Number.isInteger(item) || Number(item) < 0)) {
+  if (!Array.isArray(assertionIndexes) || assertionIndexes.some(item => typeof item !== "number")) throw new NewsTypeError();
+  if (new Set(assertionIndexes).size !== assertionIndexes.length || assertionIndexes.some((item) => !Number.isInteger(item) || Number(item) < 0)) {
     throw new Error("schema_invalid");
   }
   let transferFee: EventCandidateProposal["transfer_fee"] = null;
   if (row.transfer_fee !== null) {
     const fee = object(row.transfer_fee);
     for (const key of ["amount", "base_fee", "add_ons"] as const) {
-      if (fee[key] !== null && (typeof fee[key] !== "number" || Number(fee[key]) < 0)) throw new Error("schema_invalid");
+      if (fee[key] !== null && typeof fee[key] !== "number") throw new NewsTypeError();
+      if (fee[key] !== null && Number(fee[key]) < 0) throw new Error("schema_invalid");
     }
     transferFee = {
       precision: enumValue(fee.precision, FEE_PRECISIONS),
@@ -105,7 +115,8 @@ function eventCandidate(value: unknown): EventCandidateProposal {
 
 export function parseRawPostAnalysis(value: unknown): RawPostAnalysis {
   const row = object(value);
-  if (!Array.isArray(row.assertions) || row.assertions.length > 30 || !Array.isArray(row.event_candidates) || row.event_candidates.length > 8) {
+  if (!Array.isArray(row.assertions) || !Array.isArray(row.event_candidates)) throw new NewsTypeError();
+  if (row.assertions.length > 30 || row.event_candidates.length > 8) {
     throw new Error("schema_invalid");
   }
   const result: RawPostAnalysis = {

@@ -9,7 +9,7 @@ function geminiResponse(value) {
   return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(value) }] } }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 } });
 }
 
-for (const writerFailure of [false, true]) test("scheduled sidecar sends verified analysis, writerFailure=" + writerFailure, async () => {
+for (const writerFailure of [false, "upstream", "evidence"]) test("scheduled sidecar sends verified analysis, writerFailure=" + writerFailure, async () => {
   const calls = [];
   let finalPayload = null;
   const analysis = {
@@ -44,7 +44,8 @@ for (const writerFailure of [false, true]) test("scheduled sidecar sends verifie
       if (system.includes("event proposal engine")) return geminiResponse({ event_candidates: analysis.event_candidates });
       if (system.includes("extraction engine")) return geminiResponse(analysis);
       assert.deepEqual(JSON.parse(body.contents[0].parts[0].text), {assertions:[{assertion_id:"stable-fixture-id",supported_claim:"Player A 可能加盟 Club B。"}]});
-      if (writerFailure) return Response.json({ error: { code: 503, status: "UNAVAILABLE" } }, { status: 503 });
+      if (writerFailure === "evidence") return geminiResponse({ title: "unverified", summary: "unverified", used_assertion_ids: ["stable-fixture-id"] });
+      if (writerFailure === "upstream") return Response.json({ error: { code: 503, status: "UNAVAILABLE" } }, { status: 503 });
       return geminiResponse({ title: "Player A 可能加盟 Club B。", summary: "Player A 可能加盟 Club B。", used_assertion_ids: ["stable-fixture-id"] });
     }
     throw new Error("unexpected fetch");
@@ -56,7 +57,9 @@ for (const writerFailure of [false, true]) test("scheduled sidecar sends verifie
   }, fetcher);
   if (writerFailure) {
     assert.equal(result.processing[0].stage, "article");
-    assert.equal(finalPayload.results[0].error.retryable, true);
+    assert.equal(finalPayload.results[0].error.retryable, writerFailure === "upstream");
+    assert.equal(result.processing[0].http_status, writerFailure === "upstream" ? 503 : 200);
+    assert.equal(result.processing[0].output_failure, writerFailure === "upstream" ? undefined : "evidence_mismatch");
     assert.deepEqual(finalPayload.results[0].analysis.event_candidates, analysis.event_candidates);
     assert.deepEqual(finalPayload.results[0].articles, []);
     return;

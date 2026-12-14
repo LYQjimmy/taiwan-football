@@ -1,20 +1,74 @@
-import type { DraftEvidence } from "../news/types";
+import { NewsTypeError } from "../news/validation";
+import type { AIUsage, DraftEvidence } from "../news/types";
 import { unsafeNewsData } from "../news/rules";
 
-// Never interpret a response part as a command. Check the decoded object
-// before parsers discard fields or a later stage can relay it.
+// Fixed labels only. Never propagate response values or JSON parser messages.
+export type OutputFailure =
+  | "response_read" | "response_json" | "candidate_count" | "finish_reason" | "part_structure" | "missing_answer"
+  | "json_parse" | "unsafe_output" | "data_type" | "business_rule" | "evidence_mismatch";
+
+export class GeminiOutputError extends Error {
+  constructor(readonly reason: OutputFailure) { super("schema_invalid"); }
+}
+
+// Check every part before excluding thought text. A tool call remains forbidden
+// even in a thought. Only answer text can reach the JSON and safety checks.
 export function modelData(payload: Record<string, unknown>): unknown {
-  const candidates = payload.candidates;
-  if (!Array.isArray(candidates) || candidates.length !== 1) throw new Error("schema_invalid");
+  const candidates = payload?.candidates;
+  if (!Array.isArray(candidates) || candidates.length !== 1) throw new GeminiOutputError("candidate_count");
   const candidate = candidates[0];
-  const parts = candidate?.content?.parts;
-  if ((candidate?.finishReason && candidate.finishReason !== "STOP") || !Array.isArray(parts) ||
-      parts.some(p => typeof p?.text !== "string" || Object.keys(p).some(k => k !== "text"))) {
-    throw new Error("schema_invalid");
+  if (candidate?.finishReason !== undefined && candidate.finishReason !== "STOP") {
+    throw new GeminiOutputError("finish_reason");
   }
-  const value: unknown = JSON.parse(parts.map(p => p.text).join(""));
-  if (unsafeNewsData(value)) throw new Error("schema_invalid");
+  const parts = candidate?.content?.parts;
+  if (!Array.isArray(parts)) throw new GeminiOutputError("part_structure");
+  const answer: string[] = [];
+  for (const part of parts) {
+    if (!part || typeof part.text !== "string" ||
+        Object.keys(part).some(key => !["text", "thought", "thoughtSignature"].includes(key)) ||
+        ("thought" in part && typeof part.thought !== "boolean") ||
+        ("thoughtSignature" in part && (typeof part.thoughtSignature !== "string" || !part.thoughtSignature.trim()))) {
+      throw new GeminiOutputError("part_structure");
+    }
+    if (part.thought !== true) answer.push(part.text);
+  }
+  const text = answer.join("");
+  if (!text.trim()) throw new GeminiOutputError("missing_answer");
+  let value: unknown;
+  try { value = JSON.parse(text); }
+  catch { throw new GeminiOutputError("json_parse"); }
+  if (unsafeNewsData(value)) throw new GeminiOutputError("unsafe_output");
   return value;
+}
+
+export async function readGeminiOutput<T>(response: Response, parse: (value: unknown) => T): Promise<{ value: T; usage: AIUsage }> {
+  let payload: Record<string, unknown>;
+  try { payload = await response.json() as Record<string, unknown>; }
+  catch (error) {
+    if (error instanceof SyntaxError) throw new GeminiOutputError("response_json");
+    throw error;
+  }
+  const data = modelData(payload);
+  const metadata = payload.usageMetadata;
+  const row = metadata && typeof metadata === "object" ? metadata as Record<string, unknown> : {};
+  const usage = {
+    inputTokens: typeof row.promptTokenCount === "number" ? row.promptTokenCount : null,
+    outputTokens: typeof row.candidatesTokenCount === "number" ? row.candidatesTokenCount : null,
+  };
+  try {
+    return { value: parse(data), usage };
+  } catch (error) {
+    if (error instanceof GeminiOutputError) throw error;
+    throw new GeminiOutputError(error instanceof NewsTypeError ? "data_type" : "business_rule");
+  }
+}
+
+export function minimalResult(value: unknown): { ok: true } {
+  if (!value || typeof value !== "object" || !("ok" in value) || typeof value.ok !== "boolean") {
+    throw new GeminiOutputError("data_type");
+  }
+  if (!value.ok) throw new GeminiOutputError("business_rule");
+  return { ok: true };
 }
 
 // Both writers see only checked claim text and its stable citation identity.
@@ -48,7 +102,7 @@ export const GEMINI_ASSERTIONS_SCHEMA = {
   type: "object", additionalProperties: false,
   required: ["assertions"],
   properties: {
-    assertions: { type: "array", maxItems: 30, items: {
+    assertions: { type: "array", items: {
       type: "object", additionalProperties: false,
       required: ["assertion_type", "subject_text", "predicate", "object_text", "modality", "evidence_excerpt", "confidence"],
       properties: {

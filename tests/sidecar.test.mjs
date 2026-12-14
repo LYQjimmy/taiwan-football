@@ -2009,3 +2009,55 @@ for (const route of ["site", "sidecar"]) for (const revised of [false, true]) {
     });
   }
 }
+
+test("runtime Miniflare D1 keeps invalid signed assertions in review without storing diagnostics", async t => {
+  const { Miniflare } = await import("miniflare");
+  const { runScheduledCycle } = await import("../sidecar/.wrangler/sidecar-compiled/index.js");
+  const mf = new Miniflare({
+    modules: true, script: "export default { fetch() { return new Response(null) } }",
+    d1Databases: ["DB"], d1Persist: false,
+    outboundService() { throw new Error("unexpected network"); },
+  });
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB");
+  const { entries } = JSON.parse(await readFile(path.join(root, "drizzle/meta/_journal.json"), "utf8"));
+  for (const { tag } of entries) {
+    const sql = await readFile(path.join(root, "drizzle", tag + ".sql"), "utf8");
+    await db.batch(sql.split("--> statement-breakpoint").map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
+  }
+  const post = { id: "synthetic", media_type: "IMAGE", caption: "Player A could join Club B.",
+    permalink: "https://www.instagram.com/p/synthetic/", timestamp: "2026-08-09T13:00:00Z" };
+  const result = await runScheduledCycle({
+    SITES_INTERNAL_BASE_URL: productionUrl, NEWS_SIDECAR_TOKEN: token,
+    META_GRAPH_VERSION: "v23.0", META_PAGE_ACCESS_TOKEN: "synthetic",
+    META_IG_BUSINESS_ACCOUNT_ID: "123456", GEMINI_API_KEY: "synthetic",
+  }, async (url, init) => {
+    const u = new URL(url);
+    const body = init.body && JSON.parse(init.body);
+    if (u.origin === productionUrl) {
+      return call(null, u.pathname, { method: init.method, auth: init.headers.authorization.slice(7), body, binding: db });
+    }
+    if (u.hostname === "graph.facebook.com") {
+      const data = u.searchParams.get("fields").includes("username(fabriziorom)") ? [post] : [];
+      return Response.json({ business_discovery: { media: { data } } });
+    }
+    assert.equal(u.hostname, "generativelanguage.googleapis.com");
+    const fields = body.generationConfig.responseJsonSchema.properties;
+    const value = fields.ok ? { ok: true } : fields.decision ? { decision: "keep", reason_codes: [] }
+      : { assertions: "invalid-data-canary" };
+    return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [
+      { text: JSON.stringify(value), thoughtSignature: "synthetic-canary" },
+    ] } }] });
+  });
+  assert.equal(result.succeeded, 0);
+  assert.equal(result.processing[0].stage, "assertions");
+  assert.equal(result.processing[0].output_failure, "data_type");
+  const run = await db.prepare("SELECT * FROM processing_runs").first();
+  assert.equal(run.status, "needs_review");
+  assert.equal(run.retry_count, 0);
+  assert.doesNotMatch(JSON.stringify({ run, result }), /canary/);
+  assert.doesNotMatch(JSON.stringify(run), /data_type/);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM news_articles").first("n"), 0);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM source_assertions").first("n"), 0);
+  assert.deepEqual((await db.prepare("PRAGMA foreign_key_check").all()).results, []);
+});
