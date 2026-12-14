@@ -14,15 +14,15 @@ process.env.NODE_ENV = "test";
 process.env.NEWS_SIDECAR_TOKEN = token;
 const { default: worker } = await import(workerUrl.href);
 
-async function migrations() {
+async function migrations(limit = Infinity) {
   const database = new DatabaseSync(":memory:");
   database.exec("PRAGMA foreign_keys = ON");
   const { entries } = JSON.parse(await readFile(path.join(root, "drizzle/meta/_journal.json"), "utf8"));
-  for (const { tag } of entries) {
+  for (const { tag } of entries.slice(0,limit)) {
     const name = tag + ".sql";
     database.exec((await readFile(path.join(root, "drizzle", name), "utf8")).replaceAll("--> statement-breakpoint", ""));
   }
-  for (const source of ["433","fabriziorom"]) database.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?, 'mock', '2099-01-01', 'mock')").run("news-grant:"+source);
+  for (const source of ["433","fabriziorom"]) for(const purpose of ["grant","access","model"]) database.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?, 'mock', '2099-01-01', 'mock')").run("news-"+purpose+":"+source);
   return database;
 }
 
@@ -165,8 +165,8 @@ test("sidecar source is Free-plan compatible, has no public fetch handler, and u
 });
 
 // Synthetic reports through the built Worker, including both authenticated ingestion phases.
-async function report(db, day, outcome, { status = "agreement", bid = "none", decision = "keep", wording, excerpt, subject = "Player A", extra = [], route = "sidecar", transform, retryOrder, siteWriter, selectEvidence, beforeResults, writerFailure = false, feed = "fabriziorom" } = {}) {
-  const id = "fixture_" + db.prepare("SELECT count(*) n FROM raw_posts").get().n;
+async function report(db, day, outcome, { postId, status = "agreement", bid = "none", decision = "keep", wording, excerpt, subject = "Player A", extra = [], route = "sidecar", transform, retryOrder, siteWriter, selectEvidence, beforeResults, writerFailure = false, feed = "fabriziorom" } = {}) {
+  const id = postId ?? ("fixture_" + db.prepare("SELECT count(*) n FROM raw_posts").get().n);
   const caption = wording ?? ({
     completed: "Player A has completed the transfer to Club B.",
     collapsed: "Player A's move to Club B has collapsed.",
@@ -1190,7 +1190,7 @@ for (const route of ["site", "sidecar"]) {
   }
 }
 
-test("snapshot: damaged v1 editions never fall back to legacy or expose the stored JSON", async t => {
+test("snapshot: damaged v2 editions never fall back to legacy or expose the stored JSON", async t => {
   const db = await migrations();
   t.after(() => db.close());
   await report(db, 1, "pending");
@@ -1204,6 +1204,7 @@ test("snapshot: damaged v1 editions never fall back to legacy or expose the stor
   for (const broken of [null, "{", "{}", changed(s => s.format_version++), changed(s => s.article.title = "Injected"),
     changed(s => s.event_id = "foreign"), changed(s => s.article.transfer.status = "official"),
     changed(s => s.article.sources = []), changed(s => s.evidence[0].content_hash = "different"),
+    changed(s => s.evidence[0].observation_seq++),changed(s=>s.evidence[0].observation_id="other"),
     changed(s => s.evidence[0].fields = []), changed(s => s.evidence[0].revision_id = "foreign")]) {
     replace.run(broken);
     await visibility(db, false);
@@ -1649,7 +1650,7 @@ async function race(t, count = 1) {
   db.function("strftime", { varargs: true }, (format, value, modifier) => {
     assert.equal(format, "%Y-%m-%dT%H:%M:%fZ");
     assert.equal(value, "now");
-    return new Date(Date.now() - (modifier === "-10 minutes" ? 600_000 : 0)).toISOString();
+    return new Date(Date.now() + (modifier === "+270 seconds" ? 270_000 : modifier === "-10 minutes" ? -600_000 : 0)).toISOString();
   });
   const caption = "Player A could join Club B.";
   const usage = { inputTokens: 1, outputTokens: 1 };
@@ -1696,7 +1697,7 @@ async function race(t, count = 1) {
     "news_events", "event_sources", "news_articles", "article_revisions", "article_evidence"].map(name =>
       db.prepare("SELECT * FROM " + name + " ORDER BY rowid").all());
   const advance = () => t.mock.timers.tick(660_000);
-  return { db, owner, prepare, post, draft, local, state, advance, ingest };
+  return { db, owner, prepare, post, draft, local, state, advance, ingest, analysis };
 }
 
 async function siteObservation(db,binding,input) {
@@ -2047,3 +2048,611 @@ for (const route of ["site", "sidecar"]) for (const revised of [false, true]) {
     });
   }
 }
+
+const statePath="/api/internal/news-sidecar/state", ingestPath="/api/internal/news-sidecar/ingest";
+const send=(db,body,binding)=>call(db,ingestPath,{method:"POST",body,binding});
+const articles=async(db,suffix="")=>(await (await call(db,"/api/news"+suffix)).json()).articles;
+const one=(db,sql)=>db.prepare(sql).get();
+const count=(db,name)=>one(db,"SELECT count(*) n FROM "+name).n;
+const observationModule=()=>siteModule("lib/news/observations.server.ts");
+async function fixture(t) {
+  const db=await migrations();
+  t.after(()=>db.close());
+  return db;
+}
+function admin(db) {
+  const owner=crypto.randomUUID();
+  db.prepare("INSERT OR REPLACE INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('news-admin',?,'now','2099')").run(owner);
+  return {name:"news-admin",owner};
+}
+async function head(db,post="fixture_0") {
+  return db.prepare((await observationModule()).headSQL+" WHERE p.source_post_id=?").get(post);
+}
+async function control(db,authority,kind="withdrawn",post="fixture_0",operation=crypto.randomUUID()) {
+  return (await observationModule()).changeAvailability(d1(db),await head(db,post),kind,operation,new Date().toISOString(),authority);
+}
+async function requestFor(db,posts=[]) {
+  const state=await (await call(db,statePath)).json();
+  assert.equal(state.protocol,2);
+  return envelope({action:"prepare",lease_token:state.lease_token,sources:state.sources.map(({source})=>({
+    source,posts:source==="433"?[]:posts,success:true,error_class:null,next_cursor:null,possible_gap:false,
+  }))});
+}
+const synthetic=(i,caption="Player A could join Club B.")=>({id:String(i),caption,media_type:"IMAGE",
+  timestamp:"2026-08-01T00:00:00.000Z",permalink:"https://www.instagram.com/p/"+i+"/"});
+async function finishEmpty(db,req) {
+  assert.equal((await send(db,{protocol:2,action:"results",lease_token:req.lease_token,results:[],ai_probe:null})).status,200);
+}
+
+test("P5-G01 positive, same-operation replay and unchanged next scan",async t=>{
+  const {db,owner,draft,prepare,post}=await race(t);
+  const edition=await draft(owner);
+  assert.equal((await owner.finish(edition)).status,200);
+  const before=await head(db,"0");
+  assert.equal((await owner.finish(edition)).status,409);
+  assert.equal((await prepare([post(0)])).task,undefined);
+  assert.notEqual((await head(db,"0")).last_fetch_id,before.last_fetch_id);
+  for (const table of ["raw_post_revisions","raw_post_observations","news_events","article_revisions"]) assert.equal(count(db,table),1);
+  await visibility(db,true);
+});
+
+for (const route of ["site","sidecar"]) for (const b of ["reject","zero","keep"]) {
+  test("P5-G02 "+route+" A-B-A rebinds the run after "+b,async t=>{
+    const db=await fixture(t);
+    const opts={postId:"fixture_0",route,status:"rumour"};
+    await report(db,1,"pending",opts);
+    const a=await head(db),old=one(db,"SELECT * FROM processing_runs");
+    await report(db,1,"pending",{...opts,wording:"Player A could join Club B. Talks are ongoing.",
+      excerpt:"Player A could join Club B.",decision:b==="reject"?"reject":"keep",
+      transform(value){if(b!=="keep"){value.assertions=[];value.event_candidates=[];}}});
+    assert.equal((await head(db)).seq,2);
+    assert.equal((await articles(db)).length,b==="keep"?1:0);
+    const req=await requestFor(db,[synthetic("fixture_0")]);
+    const {result:{tasks:[task]}}=await (await send(db,req)).json();
+    assert.equal(task.run_id,old.run_id);
+    assert.equal(task.observation_seq,3);
+    assert.equal(task.revision_id,a.current_revision_id);
+    assert.notEqual(task.observation_id,a.current_observation_id);
+    assert.equal(count(db,"raw_post_revisions"),2);
+    assert.equal(count(db,"raw_post_observations"),3);
+    assert.equal(one(db,"SELECT processed FROM raw_posts").processed,0);
+    await visibility(db,false);
+    await finishEmpty(db,req);
+    // Hand off the pending task to a real site claim.
+    db.exec("UPDATE processing_runs SET started_at='2000' WHERE status='processing'");
+    const usage={inputTokens:0,outputTokens:0};
+    const {succeeded}=await (await sitePipeline()).processPendingNews({database:d1(db),provider:{
+      provider:"mock",model:"local",analyzeRawPost:async()=>({usage,value:baseAnalysis()}),
+      writeArticle:async({assertions:[a]})=>({usage,value:{title:a.supported_claim,summary:a.supported_claim,used_assertion_ids:[a.assertion_id]}}),
+    }});
+    assert.equal(succeeded,1);
+    assert.equal(versions(db),b==="keep"?3:2);
+    const current=one(db,"SELECT * FROM source_assertions WHERE assertion_status='active'");
+    assert.equal(current.observation_id,task.observation_id);
+    assert.equal(count(db,"source_assertions WHERE assertion_status='active'"),1);
+    assert.equal(JSON.parse(one(db,"SELECT public_snapshot_json s FROM article_revisions ORDER BY revision_number DESC").s).evidence[0].observation_seq,3);
+    await visibility(db,true);
+  });
+}
+
+for(const mode of ["observation","generation","both"]) test("P5-G03 stale "+mode+" on evidence, keep, reject and error",async t=>{
+  const {db,owner,analysis,state}=await race(t);
+  const {run_id,revision_id,generation}=owner.task;
+  if(mode!=="generation") db.exec(`INSERT INTO raw_post_observations SELECT 'later',raw_post_id,revision_id,2,'later','content','now'
+    FROM raw_post_observations;UPDATE raw_posts SET current_observation_id='later'`);
+  const ref={run_id,revision_id,...issued.get(generation),generation:mode==="observation"?generation:"foreign"};
+  const before=state();
+  assert.equal((await send(db,{protocol:2,action:"evidence",lease_token:owner.lease_token,...ref,analysis})).status,409);
+  for (const override of [{},{analysis:{decision:"reject",reason_codes:[],event_candidates:[],assertions:[]}},
+    {error:{error_class:"network",retryable:true,http_status:null,google_status:null,google_code:null}}]) {
+    assert.equal((await owner.finish([],{...ref,...override})).status,409);
+    assert.deepEqual(state(),before);
+  }
+  assert.equal(count(db,"source_assertions"),0);
+});
+
+test("P5-G04 source mutex, lease handoff, parallel first write and stale fetch",async t=>{
+  const {db,advance}=await race(t,0);
+  const fetch=await siteModule("lib/news/fetch.server.ts");
+  db.exec("INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('site','site','now','2099')");
+  await assert.rejects(fetch.beginFetch(d1(db),{name:"site",owner:"site"},2));
+  advance();
+  const left=await requestFor(db,[synthetic(1)]);
+  const right=structuredClone(left);
+  right.sources[1].pages[0].posts[0].caption="Player A could join Club C.";
+  const responses=await Promise.all([left,right].map(x=>send(db,x)));
+  assert.deepEqual(responses.map(x=>x.status).sort(),[200,409]);
+  const before=await head(db,"1");
+  advance();
+  await requestFor(db);
+  assert.equal((await send(db,left)).status,409);
+  assert.deepEqual(await head(db,"1"),before);
+  assert.equal(count(db,"raw_post_observations"),1);
+});
+
+test("P5-G05 failed cutover rolls back invalidation and head together",async t=>{
+  const db=await fixture(t);
+  await report(db,1,"pending");
+  const before=await head(db);
+  const req=await requestFor(db,[synthetic("fixture_0")]);
+  db.exec("CREATE TRIGGER stop BEFORE UPDATE OF current_observation_id ON raw_posts BEGIN SELECT RAISE(ABORT,'stop'); END");
+  assert.notEqual((await send(db,req)).status,200);
+  assert.deepEqual(await head(db),before);
+  await visibility(db,true);
+  db.exec("DROP TRIGGER stop");
+  assert.equal((await send(db,req)).status,200);
+  await visibility(db,false);
+});
+
+test("P5-G06 0005 upgrade, orphan quarantine, restart, v1 rejection and FK checks",async t=>{
+  const db=await migrations(6);t.after(()=>db.close());
+  const raw=await siteModule("lib/raw-posts.server.ts");
+  const a=synthetic("a"),hash=await raw.buildRawPostContentHash(a);
+  db.prepare(`INSERT INTO raw_posts(raw_post_id,source,source_post_id,caption_raw,media_type,source_permalink,source_published_at,
+    first_seen_at,last_seen_at,content_hash,current_revision_id,processed) VALUES ('p','433','a',?,'IMAGE',?,?,'now','now',?,'r',1)`)
+    .run(a.caption,a.permalink,a.timestamp,hash);
+  db.prepare(`INSERT INTO raw_post_revisions(revision_id,raw_post_id,revision_number,caption_raw,media_type,source_permalink,
+    source_published_at,observed_at,content_hash) VALUES ('r','p',1,?,'IMAGE',?,?,'now',?)`).run(a.caption,a.permalink,a.timestamp,hash);
+  db.exec(`INSERT INTO raw_posts(raw_post_id,source,source_post_id,media_type,source_permalink,source_published_at,first_seen_at,last_seen_at)
+    VALUES ('orphan','433','b','IMAGE','none','now','now','now')`);
+  for(const [id,pipeline,status] of [["completed","news-v1.5","succeeded"],["old","legacy","processing"]])
+    db.prepare(`INSERT INTO processing_runs(run_id,raw_post_id,revision_id,input_content_hash,pipeline_version,
+      provider,model,prompt_version,schema_version,status,retry_count) VALUES (?,'p','r',?,?,'mock','model','p','s',?,7)`).run(id,hash,pipeline,status);
+  db.exec(await readFile(path.join(root,"drizzle/0006_news_observations.sql"),"utf8"));
+  db.exec("CREATE TRIGGER interrupt_init BEFORE UPDATE OF current_observation_id ON raw_posts BEGIN SELECT RAISE(ABORT,'fault'); END");
+  await assert.rejects(raw.initializeObservations(d1(db)));
+  assert.equal(count(db,"raw_post_observations"),0);
+  db.exec("DROP TRIGGER interrupt_init");
+  assert.equal(await raw.initializeObservations(d1(db)),1);
+  assert.equal(await raw.initializeObservations(d1(db)),0);
+  assert.equal((await head(db,"a")).kind,"baseline");
+  assert.equal((await head(db,"b")).seq,null);
+  assert.equal(count(db,"raw_posts WHERE processed=1"),0);
+  assert.equal((await call(db,statePath,{protocol:"1"})).status,400);
+  assert.equal((await send(db,{protocol:1,action:"prepare",sources:[]})).status,400);
+  assert.equal(count(db,"pipeline_leases"),6);
+  assert.equal(count(db,"processing_runs WHERE status='failed' AND input_observation_id IS NULL"),1);
+  const req=await requestFor(db);
+  const [task]=(await (await send(db,req)).json()).result.tasks;
+  assert.equal(task.run_id,"completed");
+  assert.equal(task.observation_seq,1);
+  assert.equal(one(db,"SELECT retry_count FROM processing_runs WHERE run_id='completed'").retry_count,0);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
+});
+
+function baseAnalysis() {
+  const caption="Player A could join Club B.";
+  const analysis = { decision: "keep", reason_codes: [], assertions: [{ assertion_type: "transfer",
+    subject_text: "Player A", predicate: "could_join", object_text: "Club B", modality: "possible",
+    evidence_excerpt: caption, confidence: 0.9 }], event_candidates: [{ category: "transfer", subcategory: null,
+    players: ["Player A"], clubs: ["Club B"], competitions: [], from_club: null, to_club: "Club B",
+    transfer_status: "rumour", bid_status: "none", transfer_outcome: "pending", agreement_scope: null,
+    official_basis: null, transfer_fee: null, contract_length: null, event_proposition: caption, assertion_indexes: [0] }] };
+  return analysis;
+}
+
+test("P5-G07 digest precedes first write and binds both sources, empty pages, order and outcome",async t=>{
+  const db=await fixture(t);
+  const req=await requestFor(db,[synthetic(1),synthetic(2)]);
+  const binding=interleave(db,/INSERT INTO raw_posts/,()=>{throw Error("interrupt");});
+  assert.notEqual((await send(db,req,binding)).status,200);
+  assert.equal(count(db,"raw_posts"),0);
+  const health=one(db,"SELECT * FROM source_health WHERE source='433'");
+  for (const change of [
+    s=>s.pages[0].posts.pop(),s=>s.pages[0].posts.push(synthetic(3)),s=>s.pages[0].posts.reverse(),
+    s=>s.pages[0].posts[0].caption+="!",s=>s.watermark_post_id="other",s=>s.possible_gap=true,
+    s=>s.pages[0].next="cursor",s=>s.next_cursor="cursor",s=>s.success=false,
+    (s,y)=>y.pages[0].posts.push(synthetic(8)),(s,y)=>y.fetch_id=s.fetch_id,
+  ]) {
+    const alt=structuredClone(req);
+    change(alt.sources[1],alt.sources[0]);
+    assert.equal((await send(db,alt)).status,409);
+    assert.deepEqual(one(db,"SELECT * FROM source_health WHERE source='433'"),health);
+    assert.equal(count(db,"raw_posts"),0);
+  }
+  assert.equal((await send(db,req)).status,200);
+  assert.equal(count(db,"raw_posts"),2);
+});
+
+for(const after of [false,true]) test("P5-G08 resume with other source settled, lose "+(after?"third reply":"second write"),async t=>{
+  const db=await fixture(t);
+  const req=await requestFor(db,[1,2,3].map(i=>synthetic(i)));
+  const db1=d1(db),batch=db1.batch;
+  let n=0;
+  db1.batch=async statements=>{
+    if(statements.some(s=>s.query.includes("INSERT INTO raw_posts")) && ++n===(after?3:2)) {
+      if(after) await batch(statements);
+      throw Error("network");
+    }
+    return batch(statements);
+  };
+  assert.notEqual((await send(db,req,db1)).status,200);
+  const y=one(db,"SELECT * FROM source_health");
+  assert.equal(y.source,"433");
+  assert.equal(count(db,"source_health"),1);
+  const first=one(db,"SELECT * FROM raw_posts");
+  assert.equal(count(db,"raw_posts"),after?3:1);
+  assert.equal((await send(db,req)).status,200);
+  assert.deepEqual(one(db,"SELECT * FROM source_health WHERE source='433'"),y);
+  assert.deepEqual(one(db,"SELECT * FROM raw_posts WHERE source_post_id='1'"),first);
+  assert.equal(count(db,"raw_post_observations"),3);
+  assert.equal(count(db,"source_health"),2);
+});
+
+test("P5-G09 verified prefix, page failure, invalid row, loop, empty tail and C0 race",async t=>{
+  const db=await fixture(t);
+  let req=await requestFor(db);
+  const start=req.sources[0];
+  start.next_cursor=start.pages[0].next="continuation";
+  start.pages[0].end=false;start.possible_gap=true;
+  assert.equal((await send(db,req)).status,200);
+  await finishEmpty(db,req);
+  const c=()=>one(db,"SELECT * FROM source_health WHERE source='433'");
+  assert.equal(c().next_cursor,"continuation");
+  assert.equal(c().watermark_post_id,null);
+  req=await requestFor(db);
+  const s=req.sources[0];
+  s.pages[0].next="continuation";s.pages[0].end=false;s.possible_gap=true;s.next_cursor="continuation";
+  assert.equal((await send(db,req)).status,400);
+  s.pages[0].posts=[{}];
+  assert.equal((await send(db,req)).status,400);
+  s.pages[0].posts=[];s.pages[0].next="second";
+  s.pages.push({cursor:"second",next:null,error:"meta_timeout",posts:[],end:false});
+  Object.assign(s,{success:false,next_cursor:null,error_class:"meta_timeout"});
+  assert.equal((await send(db,req)).status,200);
+  await finishEmpty(db,req);
+  assert.equal(c().next_cursor,"continuation");
+  assert.equal(c().consecutive_failures,1);
+  assert.equal(c().possible_gap,1);
+  req=await requestFor(db);
+  assert.equal((await send(db,req)).status,200);
+  await finishEmpty(db,req);
+  assert.equal(c().next_cursor,null);assert.equal(c().possible_gap,0);assert.equal(c().watermark_post_id,null);
+  req=await requestFor(db);
+  const binding=interleave(db,/INSERT INTO source_health/,()=>db.exec("UPDATE source_health SET next_cursor='new' WHERE source='433'"));
+  assert.equal((await send(db,req,binding)).status,409);
+  assert.equal(c().next_cursor,"new");
+});
+
+for(const fault of ["rollback","settled","claimed","empty"]) test("P5-G10 health and task receipt "+fault,async t=>{
+  const db=await fixture(t);
+  const req=await requestFor(db,fault==="empty"?[]:[synthetic(1),synthetic(2)]);
+  const lost=()=>{throw Error("lost");};
+  if(fault==="rollback")db.exec("CREATE TRIGGER abort_health AFTER INSERT ON source_health BEGIN SELECT RAISE(ABORT,'abort'); END");
+  const binding=interleave(db,fault==="claimed"?/INSERT INTO processing_runs/:/INSERT INTO source_health/,null,
+    fault==="empty"?undefined:lost);
+  assert.equal((await send(db,req,binding)).status,fault==="empty"?200:400);
+  if(fault==="rollback"){assert.equal(count(db,"source_health"),0);db.exec("DROP TRIGGER abort_health");}
+  const first=one(db,"SELECT * FROM source_health WHERE source='433'");
+  assert.equal((await send(db,req)).status,["claimed","empty"].includes(fault)?409:200);
+  if(first)assert.deepEqual(one(db,"SELECT * FROM source_health WHERE source='433'"),first);
+  assert.equal(count(db,"processing_runs"),fault==="empty"?0:1);
+});
+
+test("P5-G11 disable readers before rollback, interrupted restoration does not resurrect",async t=>{
+  const db=await fixture(t);
+  const auth=admin(db);
+  await report(db,1,"pending");
+  await control(db,auth,"unavailable");
+  await visibility(db,false);
+  assert.equal(count(db,"news_articles WHERE article_status='published'"),0);
+  db.exec("CREATE TRIGGER stop_restore AFTER INSERT ON raw_post_observations BEGIN SELECT RAISE(ABORT,'fault'); END");
+  await assert.rejects(control(db,auth,"restored"));
+  await visibility(db,false);
+  db.exec("DROP TRIGGER stop_restore");
+  await control(db,auth,"restored");
+  await visibility(db,false);
+  assert.equal((await head(db)).seq,3);
+  assert.equal((await call(db,statePath,{protocol:"1"})).status,400);
+});
+
+async function decide(db,authority,action="approve",title) {
+  const site=await sitePipeline(),id=current(db).event_id;
+  const {version}=await site.reviewTarget(d1(db),id);
+  return {action,authority,title,version,operation:crypto.randomUUID()};
+}
+const recheck=async(db,decision,binding=d1(db))=>(await sitePipeline()).recheckEdition(binding,current(db).event_id,decision);
+async function dual(db,route) {
+  const first="Player A and Club B reached an agreement.",second="Player A agreed personal terms with Club B.";
+  await report(db,2,"pending",{route,wording:first+" "+second,excerpt:first,transform(a){
+    a.assertions.push({...a.assertions[0],predicate:"personal_terms",evidence_excerpt:second});
+    a.event_candidates[0].assertion_indexes=[0,1];
+  },selectEvidence:a=>a});
+}
+for(const route of ["site","sidecar"]) {
+  test("P5-D01 "+route+" audited headline, unsupported text, replay and immutable snapshot",async t=>{
+    const db=await fixture(t),auth=admin(db);
+    await dual(db,route);
+    const old=one(db,"SELECT * FROM article_revisions");
+    const title=JSON.parse(old.public_snapshot_json).evidence[1].supported_claim;
+    await assert.rejects(recheck(db,await decide(db,auth,"approve","invention")),/unsupported_correction/);
+    const decision=await decide(db,auth,"approve",title);
+    assert.equal(await recheck(db,decision),true);
+    await assert.rejects(recheck(db,decision));
+    assert.equal(versions(db),2);
+    const [a]=await articles(db);
+    assert.equal(a.title,title);assert.equal(a.summary,old.summary);assert.equal(a.published_at,old.published_at);
+    assert.deepEqual(one(db,"SELECT * FROM article_revisions WHERE revision_number=1"),old);
+  });
+
+  test("P5-D02 "+route+" uncited post leaves U unchanged, single-source withdrawal hides all surfaces",async t=>{
+    const db=await fixture(t),auth=admin(db);
+    await report(db,1,"pending",{route});
+    await report(db,2,"pending",{route,feed:"433",selectEvidence:a=>a.filter(x=>x.source==="fabriziorom")});
+    const before=await articles(db);
+    await control(db,auth,"withdrawn","fixture_1");
+    assert.deepEqual(await articles(db),before);
+    await control(db,auth);
+    await visibility(db,false);
+    assert.equal(await recheck(db),false);
+  });
+
+  for(const coverage of ["all","partial","uncited"]) test("P5-D03 "+route+" remaining support "+coverage,async t=>{
+    const db=await fixture(t),auth=admin(db);
+    await report(db,1,"pending",{route,feed:"433"});
+    if(coverage==="partial")await dual(db,route);
+    else await report(db,2,"pending",{route,selectEvidence:a=>coverage==="all"?a:a.filter(x=>x.current_input)});
+    const old=versions(db);
+    await control(db,auth,"withdrawn","fixture_1");
+    await visibility(db,false);
+    assert.equal(await recheck(db),coverage!=="partial");
+    if(coverage==="partial")return visibility(db,false);
+    const [a]=await articles(db);
+    assert.equal(a.source,"433");
+    assert.equal(a.sources.length,1);
+    assert.equal((await articles(db,"?source=fabriziorom")).length,0);
+    assert.equal((await articles(db,"?source=433")).length,1);
+    assert.equal(versions(db),old+1);
+    assert.equal(await recheck(db),false);
+  });
+}
+
+test("P5-D04 timeout preserves visibility, explicit unavailability and lost grants block reads and tasks",async t=>{
+  const db=await fixture(t),auth=admin(db);
+  await report(db,1,"pending");
+  const req=await requestFor(db);
+  Object.assign(req.sources[1],{success:false,error_class:"meta_timeout",possible_gap:true});
+  Object.assign(req.sources[1].pages[0],{error:"meta_timeout",end:false});
+  assert.equal((await send(db,req)).status,200);
+  await finishEmpty(db,req);
+  await visibility(db,true);
+  await control(db,auth,"unavailable");
+  await visibility(db,false);
+  db.exec("DELETE FROM pipeline_leases WHERE lease_name LIKE 'news-grant:%'");
+  await assert.rejects(control(db,auth,"restored"));
+  assert.equal((await call(db,statePath)).status,409);
+  assert.equal((await head(db)).kind,"unavailable");
+});
+
+test("P5-D05 synthetic revocation, fault and retry scoped local purge without FK or content residue",async t=>{
+  const db=await fixture(t),auth=admin(db);
+  await report(db,1,"pending",{wording:"Player A and Club B reached an agreement. SyntheticCanary.",excerpt:"Player A and Club B reached an agreement."});
+  const {revokeSource}=await observationModule(),raw=await siteModule("lib/raw-posts.server.ts");
+  const source="fabriziorom",operation=crypto.randomUUID();
+  await revokeSource(d1(db),source,"mock",operation,auth);
+  await visibility(db,false);
+  const request={database:d1(db),authority:auth,operation,observationId:(await head(db)).current_observation_id,eventIds:[current(db).event_id]};
+  const purge=()=>raw.purgeMetaPlatformPost(source,"fixture_0",request);
+  db.exec("CREATE TRIGGER interrupt BEFORE DELETE ON raw_posts BEGIN SELECT RAISE(ABORT,'interrupt'); END");
+  await assert.rejects(purge());
+  assert.equal(versions(db),1);
+  await visibility(db,false);
+  db.exec("DROP TRIGGER interrupt");
+  assert.equal(await purge(),true);assert.equal(await purge(),false);
+  for(const table of ["article_revisions","article_evidence","news_articles","news_events","event_sources","event_merge_history",
+    "source_assertions","assertion_status_history","processing_runs","raw_posts","raw_post_revisions","raw_post_observations"])
+    assert.equal(count(db,table),0,table);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
+  assert.equal((await call(db,statePath)).status,409);
+});
+
+test("P5-D06 revoke remaining source during replacement commit, no cached body",async t=>{
+  const db=await fixture(t),auth=admin(db);
+  await report(db,1,"pending");
+  await report(db,2,"pending",{feed:"433",selectEvidence:a=>a});
+  await visibility(db,true);
+  await control(db,auth);
+  const binding=interleave(db,/INSERT INTO article_revisions/,()=>control(db,auth,"withdrawn","fixture_1"));
+  await assert.rejects(recheck(db,undefined,binding));
+  assert.equal(versions(db),2);
+  await visibility(db,false);
+});
+
+for (const route of ["site","sidecar"]) test("P5-D07 "+route+" pending material A-B-A retires exact hold only",async t=>{
+  const db=await fixture(t);
+  await report(db,1,"pending",{route,status:"rumour"});
+  await report(db,2,"pending",{route,writerFailure:true});
+  assert.equal(count(db,"event_sources WHERE source_role='pending_revision'"),1);
+  await visibility(db,false);
+  await siteObservation(db,d1(db),{source:"fabriziorom",...synthetic("fixture_1","Advertisement.")});
+  assert.equal(count(db,"event_sources WHERE source_role='retired_revision'"),1);
+  await visibility(db,false);
+  await report(db,2,"pending",{postId:"fixture_1",route});
+  assert.equal(versions(db),2);
+  await visibility(db,true);
+});
+
+test("P5-D08 two pending holds and one unknown link cannot unlock individually",async t=>{
+  const db=await fixture(t),auth=admin(db);
+  await report(db,1,"pending",{status:"rumour"});
+  for(const day of [2,3])await report(db,day,"pending",{writerFailure:true});
+  assert.equal(count(db,"event_sources WHERE source_role='pending_revision'"),2);
+  await control(db,auth,"withdrawn","fixture_1");
+  await visibility(db,false);
+  await assert.rejects(recheck(db),/review_required/);
+  db.exec("UPDATE source_assertions SET observation_id=NULL WHERE assertion_id IN (SELECT assertion_id FROM event_sources WHERE source_role='pending_revision')");
+  await control(db,auth,"withdrawn","fixture_2");
+  await visibility(db,false);
+  await assert.rejects(recheck(db),/review_required/);
+});
+
+test("P5-D09 dispute and denial survive withdrawal, keep and unaudited approval",async t=>{
+  const db=await fixture(t),auth=admin(db);
+  await report(db,1,"completed");await report(db,2,"collapsed");
+  await control(db,auth,"withdrawn","fixture_1");
+  await report(db,3,"completed");
+  await visibility(db,false);
+  await assert.rejects(recheck(db,await decide(db,{name:"news-admin",owner:"wrong"},"deny")));
+  assert.equal(await recheck(db,await decide(db,auth,"deny")),true);
+  assert.match(current(db).review_state,/^denied:/);
+  db.exec("UPDATE news_events SET review_state='reviewed:fake'");
+  await visibility(db,false);
+});
+
+for(const race of [false,true]) test("P5-D10 audited narrow approval, competing decision="+race,async t=>{
+  const db=await fixture(t),auth=admin(db);
+  await report(db,1,"completed");await report(db,2,"collapsed");
+  await control(db,auth,"withdrawn","fixture_1");
+  const decision=await decide(db,auth);
+  const target=await (await sitePipeline()).reviewTarget(d1(db),current(db).event_id);
+  assert.match(target.row.vector,/needs_review/);
+  if(race) {
+    const binding=interleave(db,/INSERT INTO article_revisions/,()=>db.exec("UPDATE news_events SET review_state='denied:new'"));
+    await assert.rejects(recheck(db,decision,binding));
+    assert.equal(versions(db),1);
+    return visibility(db,false);
+  }
+  assert.equal(await recheck(db,decision),true);
+  assert.match(current(db).review_state,/^reviewed:/);
+  assert.equal(versions(db),2);
+  await visibility(db,true);
+  db.exec("DELETE FROM assertion_status_history WHERE history_id LIKE 'decision-%'");
+  await visibility(db,false);
+});
+
+function mockSync(db) {
+  const calls=[];
+  const usage={inputTokens:0,outputTokens:0};
+  return {database:d1(db),calls,fetchPages:async({cursors})=>{
+    calls.push("fetch");
+    return {failures:[],pages:["433","fabriziorom"].map(source=>({source,nextCursor:null,
+      posts:source==="433"?[]:[{source,...synthetic("fixture_0")}]}))};
+  },provider:{provider:"test",model:"local",analyzeRawPost:async()=>{
+    calls.push("analysis");return {usage,value:baseAnalysis()};
+  },writeArticle:async({assertions:[a]})=>{
+    calls.push("writer");return {usage,value:{title:a.supported_claim,summary:a.supported_claim,used_assertion_ids:[a.assertion_id]}};
+  }}};
+}
+
+test("P5-G01 P5-D04 site mock sync enforces separate access, processing and publication capabilities",async t=>{
+  const db=await fixture(t),sync=await siteModule("lib/news/sync.server.ts");
+  const options=mockSync(db);
+  const toggle=(key,expire)=>db.prepare("UPDATE pipeline_leases SET expires_at=? WHERE lease_name=?").run(expire?"2000":"2099","news-"+key+":fabriziorom");
+  toggle("access",true);
+  await assert.rejects(sync.runNewsSync(options));
+  assert.deepEqual(options.calls,[]);
+  toggle("access",false);toggle("model",true);
+  await sync.runNewsSync(options);
+  assert.deepEqual(options.calls,["fetch"]);
+  assert.deepEqual(await articles(db),[]);
+  toggle("model",false);
+  await sync.runNewsSync(options);
+  assert.deepEqual(options.calls,["fetch","fetch","analysis","writer"]);
+  assert.equal(count(db,"raw_post_observations"),1);
+  await visibility(db,true);
+  toggle("access",true);
+  assert.equal((await call(db,statePath)).status,409);
+  await visibility(db,true);
+  toggle("grant",true);
+  await visibility(db,false);
+});
+
+test("P5-G11 offline downgrade keeps 0006 and denies both old readers and writers",async t=>{
+  const db=await fixture(t),auth=admin(db);
+  await report(db,1,"pending");
+  const historical=one(db,"SELECT * FROM article_revisions");
+  const req=await requestFor(db);
+  await (await observationModule()).suspendNews(d1(db),auth);
+  assert.equal((await send(db,req)).status,409);
+  assert.equal((await call(db,statePath)).status,409);
+  assert.equal(count(db,"news_articles a JOIN news_events e USING(event_id) WHERE article_status='published' AND review_state='auto_approved'"),0);
+  assert.deepEqual(one(db,"SELECT * FROM article_revisions"),historical);
+  await visibility(db,false);
+});
+
+for(const route of ["site","sidecar"]) test("P5-D02 "+route+" edit to advertising invalidates two independent current editions",async t=>{
+  const db=await fixture(t);
+  const first="Player A could join Club B.",second="Player C could join Club D.";
+  await report(db,1,"pending",{route,status:"rumour",wording:first+" "+second,excerpt:first,
+    transform(a,articles){
+      a.assertions.push({...a.assertions[0],subject_text:"Player C",object_text:"Club D",evidence_excerpt:second});
+      a.event_candidates.push({...a.event_candidates[0],players:["Player C"],clubs:["Club D"],to_club:"Club D",event_proposition:second,assertion_indexes:[1]});
+      articles.push({...articles[0],event_index:1,used_assertion_indexes:[1]});
+    }});
+  assert.equal((await articles(db)).length,2);
+  const req=await requestFor(db,[synthetic("fixture_0","Sponsored. Shop now!")]);
+  const response=await send(db,req);
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).result.tasks.length,0);
+  assert.equal((await articles(db)).length,0);
+  assert.equal(count(db,"source_assertions WHERE assertion_status='superseded'"),2);
+  assert.equal(count(db,"news_articles WHERE article_status='superseded'"),2);
+});
+
+for(const route of ["site","sidecar"]) test("P5-D03 "+route+" rediscovers withdrawn editions without fresh input",async t=>{
+  const db=await fixture(t),auth=admin(db);
+  await report(db,1,"pending",{route});
+  await report(db,2,"pending",{route,feed:"433",selectEvidence:a=>a});
+  await control(db,auth,"withdrawn","fixture_1");
+  await visibility(db,false);
+  if(route==="site") await (await sitePipeline()).processPendingNews(mockSync(db));
+  else assert.equal((await send(db,await requestFor(db))).status,200);
+  await visibility(db,true);
+  assert.equal(versions(db),3);
+  assert.equal((await articles(db,"?source=433")).length,0);
+});
+
+test("P5-D08 both material holds must retire and late batch failure stays closed",async t=>{
+  const db=await fixture(t),auth=admin(db);
+  await report(db,1,"pending",{status:"rumour"});
+  for(const day of [2,3])await report(db,day,"pending",{writerFailure:true});
+  for(const post of ["fixture_1","fixture_2"])await control(db,auth,"withdrawn",post);
+  assert.equal(count(db,"event_sources WHERE source_role='retired_revision'"),2);
+  db.exec("CREATE TRIGGER fail BEFORE INSERT ON article_evidence BEGIN SELECT RAISE(ABORT,'interrupt'); END");
+  await assert.rejects(recheck(db));
+  await visibility(db,false);
+  db.exec("DROP TRIGGER fail");
+  assert.equal(await recheck(db),true);
+  assert.equal(versions(db),2);
+  await visibility(db,true);
+});
+
+test("P5-D05 mixed-source purge denied and other evidence retained",async t=>{
+  const db=await fixture(t),authority=admin(db),source="fabriziorom",operation=crypto.randomUUID();
+  await report(db,1,"pending");
+  await report(db,2,"pending",{feed:"433",selectEvidence:a=>a});
+  const {revokeSource}=await observationModule();
+  await revokeSource(d1(db),source,"mock",operation,authority);
+  const raw=await siteModule("lib/raw-posts.server.ts");
+  await assert.rejects(raw.purgeMetaPlatformPost(source,"fixture_0",{database:d1(db),authority,operation,
+    observationId:(await head(db)).current_observation_id,eventIds:[current(db).event_id]}));
+  assert.equal(versions(db),2);
+  assert.equal(count(db,"source_assertions WHERE assertion_status='active' AND source='433'"),1);
+  await visibility(db,false);
+});
+
+test("P5-D06 no stale list, detail or metadata during storage failure after warm reads",async t=>{
+  const db=await fixture(t);
+  await report(db,1,"pending");
+  await visibility(db,true);
+  const [prior]=await articles(db);
+  const binding={prepare(){throw Error("synthetic storage interruption");}};
+  for(const url of ["/api/news","/api/news/"+prior.id,"/transfer-news","/transfer-news/"+prior.id]){
+    const response=await call(db,url,{auth:null,binding});
+    assert.notEqual(response.status,304);
+    if(url.startsWith("/api/"))assert.equal(response.status,503);
+    assert.match(response.headers.get("cache-control")??"",/no-store/);
+    const body=await response.text();
+    assert.ok(!body.includes(prior.title)&&!body.includes(prior.sources[0].permalink));
+  }
+});
+
+test("P5-D09 unresolved current counterevidence cannot be approved or become support",async t=>{
+  const db=await fixture(t),auth=admin(db);
+  await report(db,1,"completed");await report(db,2,"collapsed");
+  const old=current(db);
+  await assert.rejects(recheck(db,await decide(db,auth)));
+  assert.deepEqual(current(db),old);
+  assert.equal(count(db,"assertion_status_history WHERE history_id LIKE 'decision-%'"),0);
+  await visibility(db,false);
+});

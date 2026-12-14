@@ -3,7 +3,7 @@ import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, 
 
 import type { AssertionForArticle, TransferStatus } from "./types";
 import { citedFacts, claimBinding, supportedClaim, eligibleEvidence, evidenceRelations } from "./article-evidence";
-import { PUBLIC_EVENT, PENDING_ARTICLE } from "./publication";
+import { READABLE_EVENT, PENDING_ARTICLE } from "./publication";
 import { getD1 } from "../../db";
 
 export type PublicNewsSource = {
@@ -94,7 +94,7 @@ const BASE_SELECT = `SELECT
 FROM news_articles a
 JOIN article_revisions r ON r.article_id = a.article_id AND r.revision_number = a.current_revision_number
 JOIN news_events e ON e.event_id = a.event_id
-WHERE r.body IS NULL AND a.article_status = 'published' AND r.article_status = 'published' AND a.published_at IS NOT NULL AND r.published_at IS NOT NULL AND ${exactEvidence} AND ${PUBLIC_EVENT} AND NOT EXISTS (${PENDING_ARTICLE})`;
+WHERE r.body IS NULL AND a.article_status = 'published' AND r.article_status = 'published' AND a.published_at IS NOT NULL AND r.published_at IS NOT NULL AND ${exactEvidence} AND ${READABLE_EVENT} AND NOT EXISTS (${PENDING_ARTICLE})`;
 
 type Citation = AssertionForArticle & { origin: EditionClaim["origin"]; caption: string; binding: string };
 

@@ -29,8 +29,8 @@ function checkpoint(db: D1Database, source: string, c: Checkpoint | null) {
     AND next_cursor IS ? AND possible_gap=?)`,source,c.watermark_post_id,c.watermark_published_at,c.next_cursor,c.possible_gap)
     : requireSQL(db,`NOT EXISTS (${pointSQL})`,source);
 }
-function grant(source: string, receipt: Receipt) {
-  return { name:"news-grant:"+source, owner:receipt.grant };
+function permissions(db:D1Database, source:string, receipt:Receipt) {
+  return ["grant","access"].map(purpose=>leaseGuard(db,{name:"news-"+purpose+":"+source,owner:receipt.grant}));
 }
 
 // Acquire both locks in the same order before any provider call. Only
@@ -47,7 +47,7 @@ export async function beginFetch(db: D1Database, parent: Lease, limit: number) {
     const r: Receipt = { id:crypto.randomUUID(),route:parent.name,parent:parent.owner,
       grant:auth.owner_token,limit,start:await hash(c) };
     const owner = JSON.stringify(r);
-    writes.push(leaseGuard(db,grant(source,r)),checkpoint(db,source,c),
+    writes.push(...permissions(db,source,r),checkpoint(db,source,c),
       db.prepare(`INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at)
         SELECT ?,?,expires_at,${sqlNow} FROM pipeline_leases WHERE lease_name=? AND owner_token=?
         ON CONFLICT(lease_name) DO UPDATE SET owner_token=excluded.owner_token,expires_at=excluded.expires_at,
@@ -100,7 +100,7 @@ function validate({s,c,r,posts}:Unit) {
   let cursor = c?.next_cursor ?? null;
   if (!s.pages.length || s.pages.length>r.limit) throw new Error("schema_invalid");
   for (const [i,p] of s.pages.entries()) {
-    if (cursor!==p.cursor || (i && !cursor) || (cursor && cursors.has(cursor)) ||
+    if ((p.next && !/^[A-Za-z0-9_-]{1,2000}$/.test(p.next)) || cursor!==p.cursor || (i && !cursor) || (cursor && cursors.has(cursor)) ||
         p.end!==(p.next===null && !p.error) || (p.error && (p.posts.length || p.next || i!==s.pages.length-1)))
       throw new Error("schema_invalid");
     if (cursor) cursors.add(cursor);
@@ -114,7 +114,7 @@ function validate({s,c,r,posts}:Unit) {
 }
 
 function guards(db:D1Database,parent:Lease,u:Unit) {
-  return [leaseGuard(db,parent),leaseGuard(db,u),leaseGuard(db,grant(u.s.source,u.r)),checkpoint(db,u.s.source,u.c)];
+  return [leaseGuard(db,parent),leaseGuard(db,u),...permissions(db,u.s.source,u.r),checkpoint(db,u.s.source,u.c)];
 }
 function advance(db:D1Database,u:Unit,patch:Partial<Receipt>) {
   const old=u.owner;
@@ -149,7 +149,7 @@ async function settle(db:D1Database,parent:Lease,u:Unit) {
           AND x.operation_id=p.last_fetch_id AND x.observation_id<>o.observation_id))=?`,JSON.stringify(u.items),s.source,s.fetch_id,posts.length),
     sourceHealth(db,{source:s.source,success:s.success,attemptedAt:now,errorClass:s.error_class,
       newestPostId:next.watermark_post_id,newestPublishedAt:next.watermark_published_at,nextCursor:next.next_cursor,possibleGap:s.possible_gap}),
-    checkpoint(db,s.source,next),...advance(db,u,{end:await hash(next)}),leaseGuard(db,parent),leaseGuard(db,grant(s.source,u.r))]);
+    checkpoint(db,s.source,next),...advance(db,u,{end:await hash(next)}),leaseGuard(db,parent),...permissions(db,s.source,u.r)]);
   u.c=next;
 }
 

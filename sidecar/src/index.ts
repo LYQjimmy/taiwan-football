@@ -193,6 +193,10 @@ function parseMetaPage(payload: unknown): MetaPage {
   const paging = media && typeof media === "object" ? (media as Record<string, unknown>).paging : null;
   const cursors = paging && typeof paging === "object" ? (paging as Record<string, unknown>).cursors : null;
   const after = cursors && typeof cursors === "object" ? (cursors as Record<string, unknown>).after : null;
+  if (posts.length!==data.length || data.some(row=>row.caption!=null && typeof row.caption!=="string") ||
+      (after!=null && (typeof after!=="string" || !/^[A-Za-z0-9_-]{1,2000}$/.test(after))) ||
+      (paging && typeof paging==="object" && "next" in paging && paging.next && !after))
+    throw new UpstreamFailure({ error_class:"schema_invalid",retryable:true,http_status:null,google_code:null,google_status:null });
   return { posts, nextCursor: typeof after === "string" && after ? after : null };
 }
 
@@ -411,6 +415,8 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
   if (stateResponse.status !== 200) throw new Error(`sites_state_http_${stateResponse.status}`);
   const state = stateResponse.body as StateResponse;
   if (!state || state.protocol !== 2 || state.status !== "ok" || typeof state.lease_token !== "string" || !Array.isArray(state.sources) || state.sources.length !== 2) throw new Error("sites_state_schema");
+  if (SOURCES.some(source=>!state.sources.find(item=>item.source===source)?.fetch_id))
+    throw new Error("sites_state_schema");
   const sourceResults = [];
   for (const source of SOURCES) {
     const sourceState = state.sources.find((item) => item.source === source);
@@ -430,7 +436,7 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
       prepared.tasks.some(task => !task.observation_id || !Number.isSafeInteger(task.observation_seq) || !task.content_hash || typeof task.generation !== "string" || !task.generation || task.generation.length > 100))
     throw new Error("sites_prepare_schema");
   let probe: { ok: boolean; error: SafeError | null } | null = null;
-  if (state.ai_probe_required) {
+  if (state.ai_probe_required && prepared.tasks.length) {
     try {
       await gemini(GEMINI_MINIMAL_SYSTEM, { test: "ok" }, GEMINI_MINIMAL_SCHEMA, minimal, env, fetcher);
       probe = { ok: true, error: null };

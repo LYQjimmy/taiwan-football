@@ -87,7 +87,12 @@ export async function upsertRawPosts(posts: readonly PublicInstagramPost[], cont
         last_fetch_id=? WHERE raw_post_id=?`).bind(post.caption ?? null,post.media_type,post.permalink,published,
           now,hash,rev,id,fetchId,raw),installedHead(db,raw,id,seq));
     }
-    await commit(db,[...writes,...guards()]);
+    await commit(db,[...writes,
+      requireSQL(db,`EXISTS (SELECT 1 FROM raw_posts p JOIN raw_post_observations o ON p.current_observation_id=o.observation_id
+        AND o.raw_post_id=p.raw_post_id AND o.revision_id=p.current_revision_id WHERE p.raw_post_id=? AND p.content_hash=?
+        AND p.unavailable_at IS NULL AND p.last_fetch_id=? AND p.current_revision_id=?
+        AND (o.operation_id=? OR o.observation_id IS ?))`,raw,hash,fetchId,rev,fetchId,same?h.current_observation_id:null),
+      ...guards()]);
     results.push({rawPostId:raw,revisionId:rev,created:!h,revised:Boolean(h && !same)});
   }
   return results;
@@ -98,6 +103,7 @@ export async function upsertRawPosts(posts: readonly PublicInstagramPost[], cont
 export async function initializeObservations(db: D1Database) {
   const rows = await db.prepare(`${headSQL} JOIN raw_post_revisions v ON p.current_revision_id=v.revision_id
     AND p.raw_post_id=v.raw_post_id AND p.content_hash=v.content_hash WHERE p.current_observation_id IS NULL
+    AND (v.unavailable_at IS NULL OR p.unavailable_at IS NOT NULL)
     AND p.caption_raw IS v.caption_raw AND p.media_type=v.media_type AND p.source_permalink=v.source_permalink
     AND p.source_published_at=v.source_published_at`).all<Head>();
   let initialized = 0;
@@ -125,36 +131,47 @@ export async function markRawPostsUnavailable(source: string, sourcePostIds: rea
   return count;
 }
 
-export async function purgeMetaPlatformPost(source: string, sourcePostId: string): Promise<boolean> {
-  if (!['fabriziorom', '433'].includes(source) || !sourcePostId) throw new Error("invalid_platform_post");
-  const database = await getD1();
-  const row = await database.prepare("SELECT raw_post_id FROM raw_posts WHERE source = ? AND source_post_id = ? LIMIT 1")
-    .bind(source, sourcePostId).first<{ raw_post_id: string }>();
-  if (!row) return false;
-  const id = row.raw_post_id;
-  const statements = [
-    database.prepare(`DELETE FROM article_evidence WHERE assertion_id IN (
-      SELECT assertion_id FROM source_assertions WHERE raw_post_id = ?
-    )`).bind(id),
-    database.prepare(`UPDATE news_articles SET article_status = 'superseded', updated_at = ? WHERE event_id IN (
-      SELECT event_id FROM event_sources WHERE raw_post_id = ?
-    )`).bind(new Date().toISOString(), id),
-    database.prepare("DELETE FROM event_sources WHERE raw_post_id = ?").bind(id),
-    database.prepare(`DELETE FROM assertion_status_history WHERE assertion_id IN (
-      SELECT assertion_id FROM source_assertions WHERE raw_post_id = ?
-    )`).bind(id),
-    database.prepare("DELETE FROM source_assertions WHERE raw_post_id = ?").bind(id),
-    database.prepare(`UPDATE event_merge_history SET processing_run_id = NULL WHERE processing_run_id IN (
-      SELECT run_id FROM processing_runs WHERE raw_post_id = ?
-    )`).bind(id),
-    database.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN (
-      SELECT 'news-task:' || run_id FROM processing_runs WHERE raw_post_id = ?
-    )`).bind(id),
-    database.prepare("DELETE FROM processing_runs WHERE raw_post_id = ?").bind(id),
-    database.prepare("DELETE FROM raw_post_revisions WHERE raw_post_id = ?").bind(id),
-    database.prepare("DELETE FROM raw_posts WHERE raw_post_id = ?").bind(id),
-  ];
-  const results = await database.batch(statements);
-  if (results.some((result) => !result.success)) throw new Error("platform_post_purge_failed");
+// Only a separately approved, isolated dependency closure can be erased.
+// Never erase a cross-source event or an unresolved dispute by association.
+export async function purgeMetaPlatformPost(source:string,sourcePostId:string,
+  request:{database:D1Database; authority:Lease; operation:string; observationId:string; eventIds:string[]}) {
+  if (!request || request.authority.name!=="news-admin" || !request.operation || !sourcePostId)
+    throw new Error("control_denied");
+  const {database:db,authority}=request;
+  const h=await db.prepare(headSQL+" WHERE p.source=? AND p.source_post_id=?").bind(source,sourcePostId).first<Head>();
+  if (!h) return false;
+  const id=h.raw_post_id;
+  if (h.kind!=="revoked" || h.current_observation_id!==request.observationId) throw new Error("control_denied");
+  const events="SELECT value FROM json_each(?)";
+  const scope=JSON.stringify([...new Set(request.eventIds)].sort());
+  const chain=`SELECT article_id FROM news_articles WHERE event_id IN (${events})`;
+  const closed=()=>requireSQL(db,"NOT EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name IN ('news-grant:'||?,'news-fetch:'||?))",source,source);
+  await commit(db,[leaseGuard(db,authority),closed(),headGuard(db,h),
+    requireSQL(db,`EXISTS (SELECT 1 FROM raw_post_observations WHERE observation_id=? AND operation_id=? AND kind='revoked')
+      AND (SELECT json_group_array(DISTINCT event_id ORDER BY event_id) FROM event_sources WHERE raw_post_id=?)=?
+      AND NOT EXISTS (SELECT 1 FROM event_sources WHERE event_id IN (${events}) AND raw_post_id<>?)
+      AND NOT EXISTS (SELECT 1 FROM news_events WHERE event_id IN (${events}) AND
+        (review_state<>'auto_approved' OR merged_into_event_id IS NOT NULL))
+      AND NOT EXISTS (SELECT 1 FROM event_merge_history WHERE source_event_id IN (${events}) OR target_event_id IN (${events}))
+      AND NOT EXISTS (SELECT 1 FROM article_revisions r JOIN article_evidence ae USING(article_revision_id)
+        JOIN source_assertions s USING(assertion_id) WHERE r.article_id IN (${chain}) AND s.raw_post_id<>?)`,
+      request.observationId,request.operation,id,scope,scope,id,scope,scope,scope,scope,id),
+    db.prepare(`DELETE FROM article_evidence WHERE article_revision_id IN
+      (SELECT article_revision_id FROM article_revisions WHERE article_id IN (${chain}))`).bind(scope),
+    db.prepare(`DELETE FROM article_revisions WHERE article_id IN (${chain})`).bind(scope),
+    db.prepare(`DELETE FROM news_articles WHERE event_id IN (${events})`).bind(scope),
+    db.prepare("DELETE FROM event_sources WHERE raw_post_id=?").bind(id),
+    db.prepare(`DELETE FROM news_events WHERE event_id IN (${events})`).bind(scope),
+    db.prepare(`DELETE FROM assertion_status_history WHERE assertion_id IN
+      (SELECT assertion_id FROM source_assertions WHERE raw_post_id=?)`).bind(id),
+    db.prepare("DELETE FROM source_assertions WHERE raw_post_id=?").bind(id),
+    db.prepare("DELETE FROM processing_runs WHERE raw_post_id=?").bind(id),
+    db.prepare("UPDATE raw_posts SET current_observation_id=NULL,current_revision_id=NULL WHERE raw_post_id=?").bind(id),
+    db.prepare("DELETE FROM raw_post_observations WHERE raw_post_id=?").bind(id),
+    db.prepare("DELETE FROM raw_post_revisions WHERE raw_post_id=?").bind(id),
+    db.prepare("DELETE FROM raw_posts WHERE raw_post_id=?").bind(id),
+    db.prepare(`UPDATE source_health SET watermark_post_id=NULL,watermark_published_at=NULL,next_cursor=NULL,possible_gap=1
+      WHERE source=? AND watermark_post_id=?`).bind(source,sourcePostId),
+    requireSQL(db,"NOT EXISTS (SELECT 1 FROM raw_posts WHERE raw_post_id=?)",id),closed(),leaseGuard(db,authority)]);
   return true;
 }

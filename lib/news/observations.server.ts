@@ -1,7 +1,7 @@
 import "server-only";
 import { commit, requireSQL, type Lease, leaseGuard } from "./write-fence.server";
 
-import { granted } from "./observation-sql";
+import { granted, sqlNow } from "./observation-sql";
 export { currentObservation } from "./observation-sql";
 
 export function grantGuard(db: D1Database, source: string) {
@@ -56,9 +56,11 @@ export function invalidate(db: D1Database, h: Head, cause: string, kind: string,
       WHERE raw_post_id=? AND observation_id IS ? AND assertion_status IN ('active','needs_review')`)
       .bind(next, kind, cause, at, post, old),
     db.prepare(`UPDATE event_sources SET source_role='retired_revision'
-      WHERE source_role='pending_revision' AND assertion_id IN (${affected} AND assertion_status='active')
+      WHERE source_role='pending_revision' AND ? IS NOT NULL AND assertion_id IN (${affected} AND assertion_status='active')
+      AND raw_post_id=? AND EXISTS (SELECT 1 FROM raw_post_observations old JOIN raw_post_observations successor
+        ON successor.raw_post_id=old.raw_post_id AND successor.seq=old.seq+1 WHERE old.observation_id=? AND successor.observation_id=?)
       AND EXISTS (SELECT 1 FROM assertion_status_history h WHERE h.assertion_id=event_sources.assertion_id
-        AND h.cause_observation_id=? AND h.next_status=?)`).bind(post, old, cause, next),
+        AND h.cause_observation_id=? AND h.next_status=?)`).bind(old,post,old,post,old,cause,cause,next),
     db.prepare(`UPDATE source_assertions SET assertion_status=?,updated_at=? WHERE raw_post_id=?
       AND observation_id IS ? AND assertion_status IN ('active','needs_review')`).bind(next, at, post, old),
     db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN (SELECT 'news-task:'||run_id FROM processing_runs
@@ -79,16 +81,17 @@ export function installedHead(db: D1Database, post: string, id: string, seq: num
 export type Action = "withdrawn" | "unavailable" | "revoked" | "restored";
 export async function changeAvailability(db: D1Database, h: Head, kind: Action, operation: string,
   at: string, authority?: Lease) {
-  const prior = await db.prepare("SELECT kind FROM raw_post_observations WHERE raw_post_id=? AND operation_id=?")
-    .bind(h.raw_post_id,operation).first<{kind:string}>();
-  if (prior?.kind === kind) return false;
+  const prior = await db.prepare("SELECT kind,seq FROM raw_post_observations WHERE raw_post_id=? AND operation_id=?")
+    .bind(h.raw_post_id,operation).first<{kind:string;seq:number}>();
+  if (prior?.kind === kind && h.seq && (prior.seq===h.seq+1 || prior.seq===h.seq)) return false;
   if (prior || !h.seq || !operation || (kind !== "unavailable" && authority?.name !== "news-admin"))
     throw new Error("control_denied");
-  if (kind === "restored" && !h.unavailable_at) throw new Error("control_denied");
+  if (kind === "restored" && (!h.unavailable_at || !["unavailable","withdrawn","revoked"].includes(h.kind ?? ""))) throw new Error("control_denied");
   const id = crypto.randomUUID();
   const controls = () => [
     ...(authority ? [leaseGuard(db, authority)] : []),
     ...(kind === "restored" ? [grantGuard(db,h.source)] : []),
+    ...(kind === "revoked" ? [requireSQL(db,"NOT EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name='news-grant:'||?)",h.source)] : []),
   ];
   await commit(db, [
     ...controls(), headGuard(db,h),
@@ -97,7 +100,44 @@ export async function changeAvailability(db: D1Database, h: Head, kind: Action, 
     ...invalidate(db,h,id,kind,at),
     db.prepare("UPDATE raw_posts SET current_observation_id=?,unavailable_at=?,processed=0 WHERE raw_post_id=?")
       .bind(id,kind === "restored" ? null : at,h.raw_post_id),
-    installedHead(db,h.raw_post_id,id,h.seq+1), ...controls(),
+    installedHead(db,h.raw_post_id,id,h.seq+1),
+    requireSQL(db,"EXISTS (SELECT 1 FROM raw_posts WHERE raw_post_id=? AND unavailable_at IS ?)",
+      h.raw_post_id,kind==="restored"?null:at), ...controls(),
   ]);
   return true;
+}
+
+// Revocation is deliberately two-phase. A failure enumerating, invalidating,
+// or purging individual posts cannot roll back the source-wide stop.
+export async function revokeSource(db:D1Database, source:string, grantId:string, operation:string, admin:Lease) {
+  if (admin.name!=="news-admin" || !operation || !grantId) throw new Error("control_denied");
+  const key="news-grant:"+source;
+  const closed=()=>requireSQL(db,"NOT EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name=?)",key);
+  await commit(db,[leaseGuard(db,admin),
+    db.prepare("DELETE FROM pipeline_leases WHERE lease_name=? AND owner_token=?").bind(key,grantId),closed(),
+    db.prepare("DELETE FROM pipeline_leases WHERE lease_name IN ('news-access:'||?,'news-model:'||?) AND owner_token=?")
+      .bind(source,source,grantId),
+    db.prepare("DELETE FROM pipeline_leases WHERE lease_name='news-fetch:'||?").bind(source),
+    db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN (SELECT 'news-task:'||pr.run_id FROM processing_runs pr
+      JOIN raw_posts p USING(raw_post_id) WHERE p.source=?)`).bind(source),
+    db.prepare(`UPDATE news_articles SET article_status='superseded' WHERE article_status='published' AND article_id IN
+      (SELECT r.article_id FROM article_revisions r JOIN article_evidence ae USING(article_revision_id)
+       JOIN source_assertions s USING(assertion_id) WHERE s.source=? AND r.revision_number=news_articles.current_revision_number)`).bind(source),
+    leaseGuard(db,admin)]);
+  const rows=await db.prepare(headSQL+" WHERE p.source=?").bind(source).all<Head>();
+  for (const h of rows.results ?? []) await changeAvailability(db,h,"revoked",operation,new Date().toISOString(),admin);
+}
+
+// Offline rollback drill. External traffic must also stay stopped. Keep
+// additive columns and immutable revisions for a forward-only recovery.
+export async function suspendNews(db:D1Database,admin:Lease) {
+  if (admin.name!=="news-admin") throw new Error("control_denied");
+  await commit(db,[leaseGuard(db,admin),
+    db.prepare(`DELETE FROM pipeline_leases WHERE lease_name LIKE 'news-%' AND lease_name<>'news-admin'`),
+    db.prepare(`UPDATE processing_runs SET status='failed',error_class='offline_hold',completed_at=${sqlNow},
+      updated_at=${sqlNow} WHERE status='processing'`),
+    db.prepare("UPDATE news_articles SET article_status='superseded' WHERE article_status='published'"),
+    db.prepare("UPDATE news_events SET review_state='needs_review' WHERE review_state='auto_approved' OR review_state LIKE 'reviewed:%'"),
+    requireSQL(db,"NOT EXISTS (SELECT 1 FROM news_articles WHERE article_status='published')"),
+    leaseGuard(db,admin)]);
 }

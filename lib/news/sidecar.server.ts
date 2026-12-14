@@ -265,7 +265,8 @@ async function processingTask(database: D1Database, result: Record<string, unkno
     JOIN raw_posts p ON p.raw_post_id=pr.raw_post_id AND p.current_revision_id=pr.revision_id
     JOIN raw_post_revisions r ON r.revision_id=pr.revision_id AND r.raw_post_id=p.raw_post_id
     ${currentObservation}
-    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow}
+    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow} AND EXISTS (SELECT 1 FROM pipeline_leases m
+      WHERE m.lease_name='news-model:'||p.source AND m.owner_token=g.owner_token AND m.expires_at>${sqlNow})
     JOIN pipeline_leases task ON task.lease_name='news-task:'||pr.run_id
     WHERE pr.run_id=? AND pr.revision_id=? AND pr.pipeline_version=? AND pr.status='processing'
     AND pr.input_content_hash=r.content_hash AND p.content_hash=r.content_hash

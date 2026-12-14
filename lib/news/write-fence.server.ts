@@ -59,7 +59,8 @@ export function inputGuard(db: D1Database, row: PendingRevision) {
     ON r.raw_post_id=p.raw_post_id AND r.revision_id=p.current_revision_id AND p.content_hash=r.content_hash
     JOIN raw_post_observations o ON o.observation_id=p.current_observation_id AND o.raw_post_id=p.raw_post_id
       AND o.revision_id=r.revision_id AND o.kind IN ('baseline','content','restored')
-    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow}
+    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow} AND EXISTS (SELECT 1 FROM pipeline_leases m
+      WHERE m.lease_name='news-model:'||p.source AND m.owner_token=g.owner_token AND m.expires_at>${sqlNow})
       AND g.owner_token=? AND o.observation_id=? AND o.seq=?
     WHERE p.raw_post_id=? AND r.revision_id=? AND r.content_hash=? AND p.source=?
     AND r.caption_raw IS ? AND r.source_published_at=? AND p.unavailable_at IS NULL AND r.unavailable_at IS NULL)`,
@@ -90,12 +91,13 @@ export function taskGuards(db: D1Database, row: PendingRevision, claim: Claim) {
 // Deterministic version vector, including missing events, nullable windows,
 // links and live evidence. Do not rely on timestamps alone or choose between
 // ambiguous active events. Immutable article revision IDs pin U and snapshot.
-function versions(keys: string) {
+export function versions(keys: string) {
   return `(SELECT json_group_array(json_array(k.value,e.event_id,e.updated_at,e.review_state,
     e.event_state,e.last_source_published_at,e.transfer_status,e.transfer_outcome,e.agreement_scope,e.bid_status,
     a.article_id,a.current_revision_number,a.article_status,a.updated_at,r.article_revision_id,
     (SELECT json_group_array(json_array(es.assertion_id,es.source_role,
-      p.current_revision_id,p.content_hash,p.unavailable_at,v.unavailable_at,p.current_observation_id,s.observation_id,
+      p.current_revision_id,p.content_hash,p.unavailable_at,v.unavailable_at,p.current_observation_id,s.observation_id,es.raw_post_id,s.revision_id,s.source,
+      (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-model:'||p.source AND expires_at>${sqlNow}),
       (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-grant:'||p.source AND expires_at>${sqlNow})) ORDER BY es.assertion_id)
       FROM event_sources es JOIN source_assertions s USING(assertion_id)
       JOIN raw_posts p ON p.raw_post_id=s.raw_post_id JOIN raw_post_revisions v ON v.revision_id=s.revision_id
@@ -106,7 +108,7 @@ function versions(keys: string) {
     LEFT JOIN article_revisions r ON r.article_id=a.article_id AND r.revision_number=a.current_revision_number)`;
 }
 
-function evidenceState(keys: string) {
+export function evidenceState(keys: string) {
   return `(SELECT json_group_array(json_array(es.event_id,s.assertion_id,s.assertion_status)
     ORDER BY es.event_id,s.assertion_id) FROM json_each(${keys}) k
     JOIN news_events e ON e.event_key=json_extract(k.value,'$[0]')

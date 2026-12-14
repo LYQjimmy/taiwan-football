@@ -6,8 +6,9 @@ import { beginFetch, acceptFetch, releaseFetch, type Segment } from "./fetch.ser
 import { processPendingNews } from "./pipeline.server";
 import { commit, sqlNow } from "./write-fence.server";
 
-export async function runNewsSync(options: { maxPages?: number; processLimit?: number } = {}) {
-  const database = await getD1();
+export async function runNewsSync(options: { maxPages?: number; processLimit?: number; database?:D1Database;
+  fetchPages?:typeof getInstagramSourcePages; provider?:import("./types").AIProvider } = {}) {
+  const database = options.database ?? await getD1();
   const parent = {name:"news-site-fetch",owner:crypto.randomUUID()};
   const limit=Math.max(1,Math.min(5,options.maxPages ?? 3));
   const totals: Record<InstagramSource, number> = { fabriziorom: 0, "433": 0 };
@@ -19,7 +20,7 @@ export async function runNewsSync(options: { maxPages?: number; processLimit?: n
   try {
     const states=await beginFetch(database,parent,limit);
     const cursors=Object.fromEntries(states.map(s=>[s.source,s.next_cursor]));
-    const result=await getInstagramSourcePages({maxPages:limit,cursors});
+    const result=await (options.fetchPages ?? getInstagramSourcePages)({maxPages:limit,cursors});
     failures.push(...result.failures);
     const segments:Segment[]=INSTAGRAM_SOURCES.map(source=>{
       const state=states.find(s=>s.source===source)!;
@@ -41,6 +42,6 @@ export async function runNewsSync(options: { maxPages?: number; processLimit?: n
     await commit(database,[releaseFetch(database,parent),
       database.prepare("DELETE FROM pipeline_leases WHERE lease_name=? AND owner_token=?").bind(parent.name,parent.owner)]);
   }
-  const processing = await processPendingNews({ limit: options.processLimit ?? 8, database });
+  const processing = await processPendingNews({ limit: options.processLimit ?? 8, database, provider:options.provider });
   return { sourceCounts: totals, failures, processing };
 }

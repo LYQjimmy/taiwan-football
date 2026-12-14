@@ -2,12 +2,12 @@ import "server-only";
 import {
   BatchInterrupted, commit, evidenceGuard, inputGuard, leaseGuard, leasedWrite, liveTask,
   requireEvidence, requireSQL, sqlNow, stageFence, staleWrite, taskGuards, versionGuard,
-  type Claim, type Lease,
+  versions, evidenceState, type Claim, type Lease,
 } from "./write-fence.server";
 import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, type CitationOrigin } from "./public-snapshot";
 import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, qualifiedExcerpt, supportedClaim } from "./article-evidence";
 
-import { PENDING_ARTICLE, PUBLIC_EVENT, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
+import { PENDING_ARTICLE, PUBLIC_EVENT, UNDISPUTED, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
 import { getD1 } from "../../db";
 import { AIProviderError, GeminiProvider } from "../ai/gemini.server";
 import {
@@ -30,6 +30,7 @@ import {
 } from "./rules";
 
 import { currentObservation } from "./observations.server";
+import { granted } from "./observation-sql";
 
 export type PendingRevision = {
   observation_id: string;
@@ -95,7 +96,8 @@ async function pendingRows(database: D1Database, limit: number) {
   const rows = await database.prepare(`SELECT p.raw_post_id, r.revision_id, r.content_hash, p.source,
     o.observation_id,o.seq observation_seq,g.owner_token grant_id,
     r.caption_raw, r.source_published_at FROM raw_posts p ${currentObservation}
-    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow} AND length(g.owner_token)>0
+    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow} AND EXISTS (SELECT 1 FROM pipeline_leases m
+      WHERE m.lease_name='news-model:'||p.source AND m.owner_token=g.owner_token AND m.expires_at>${sqlNow}) AND length(g.owner_token)>0
     JOIN raw_post_revisions r ON r.revision_id=p.current_revision_id AND r.raw_post_id=p.raw_post_id AND p.content_hash=r.content_hash
     LEFT JOIN processing_runs pr ON pr.revision_id=r.revision_id AND pr.pipeline_version=?
     WHERE p.unavailable_at IS NULL AND r.unavailable_at IS NULL AND (pr.run_id IS NULL OR (pr.input_observation_id IS NOT o.observation_id AND NOT ${liveTask}) OR ${ready})
@@ -393,7 +395,7 @@ async function eventEvidence(database: D1Database, eventId: string, event: Event
       event.clubs.some(club => club !== publicClub(event))) return [];
   const approvedIds = new Set(selected.map(a => a.assertion_id));
   const rows = await database.prepare(`SELECT s.assertion_id,s.subject_text,s.predicate,s.object_text,s.modality,s.evidence_excerpt,s.source,
-    ${citationOrigin} origin_json,v.caption_raw ${evidenceRelations} WHERE es.event_id=? AND ${eligibleEvidence}`)
+    ${citationOrigin} origin_json,v.caption_raw ${evidenceRelations} WHERE es.event_id=? AND ${eligibleEvidence} AND ${granted("p.source","model")}`)
     .bind(eventId).all<AssertionForArticle & { origin_json: string; caption_raw: string }>();
   const evidence = (rows.results ?? []).flatMap(({ caption_raw, origin_json, ...a }) => {
     const origin = JSON.parse(origin_json) as CitationOrigin;
@@ -409,8 +411,9 @@ async function eventEvidence(database: D1Database, eventId: string, event: Event
   return evidence.filter(a => currentClaims.has(a.draft.supported_claim));
 }
 
-async function planArticle(database: D1Database, writes: D1PreparedStatement[], row: PendingRevision, previous: ExistingEvent | null, material: boolean, eventId: string, event: EventCandidateProposal, selected: AssertionForArticle[], provider: AIProvider): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
-  const assertions = await eventEvidence(database, eventId, event, row.revision_id, selected);
+async function planArticle(database: D1Database, writes: D1PreparedStatement[], row: Pick<PendingRevision,"observation_id"|"revision_id"|"source_published_at"|"caption_raw">, previous: ExistingEvent | null, material: boolean, eventId: string, event: EventCandidateProposal, selected: AssertionForArticle[], provider: AIProvider,
+  correction?: { approval?:string; revision:string; evidence:Awaited<ReturnType<typeof eventEvidence>> }): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
+  const assertions = correction?.evidence ?? await eventEvidence(database, eventId, event, row.revision_id, selected);
   if (!assertions.length) throw new AIProviderError("schema_invalid", false);
   // Keep the validation snapshot independent of any mutations by a provider.
   const proposal = await provider.writeArticle({
@@ -433,7 +436,7 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
   }
   const verified = { ...event, ...facts };
   const currentUsed = selected.filter(a => ids.includes(a.assertion_id));
-  if (currentUsed.length && assessPublication(previous, verified, row.source_published_at, currentUsed, row.caption_raw ?? "").action !== "publish")
+  if (!correction && currentUsed.length && assessPublication(previous, verified, row.source_published_at, currentUsed, row.caption_raw ?? "").action !== "publish")
     throw new AIProviderError("schema_invalid", false);
   const progress = retainedProgress(previous, verified);
   const retained = {
@@ -450,7 +453,7 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
     FROM news_articles a WHERE a.event_id = ? LIMIT 1`).bind(eventId).first<ExistingArticle>();
   const evidenceKey = JSON.stringify([...proposal.value.used_assertion_ids].sort());
   if (existing?.article_status === "superseded" && !used.some(a => a?.current_input)) throw new AIProviderError("schema_invalid", false);
-  if (existing?.article_status === "published" && existing.current_used_assertion_ids_json) {
+  if (existing?.article_status === "published" && existing.current_used_assertion_ids_json && !correction?.approval) {
     try {
       const currentKey = JSON.stringify((JSON.parse(existing.current_used_assertion_ids_json) as string[]).sort());
       if (currentKey === evidenceKey && !material) {
@@ -467,7 +470,7 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
   }
   const articleId = existing?.article_id ?? crypto.randomUUID();
   const revisionNumber = (existing?.current_revision_number ?? 0) + 1;
-  const revisionId = crypto.randomUUID();
+  const revisionId = correction?.revision ?? crypto.randomUUID();
   const now = new Date().toISOString();
   const citations = ids.map(id => byId.get(id)!);
   const edition = {
@@ -482,7 +485,7 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
   const snapshot = encodeSnapshot(edition, publicArticle(edition, facts, citations), citations);
   // Recheck after generation, inside the same D1 batch as the revision and public facts.
   // Every dependent write requires this fresh revision ID. A closed gate leaves no new version.
-  const gate = `EXISTS (SELECT 1 FROM news_events e WHERE e.event_id = ? AND ${PUBLIC_EVENT}
+  const gate = `EXISTS (SELECT 1 FROM news_events e WHERE e.event_id = ? AND ${correction?.approval ? UNDISPUTED : PUBLIC_EVENT}
     AND (SELECT COUNT(DISTINCT s.assertion_id) ${evidenceRelations} WHERE es.event_id=e.event_id AND ${eligibleEvidence}
       AND ${citationOrigin} IN (SELECT value FROM json_each(?))) = ?
     AND e.event_key = ? AND e.transfer_window IS ?
@@ -499,7 +502,11 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
   const statements = [
     existing
       ? database.prepare(`UPDATE news_articles SET article_status='published', current_revision_number = ?, published_at = COALESCE(published_at, ?), updated_at = ?
-          WHERE article_id = ? AND article_status IN ('published','superseded') AND current_revision_number = ? AND published_at IS ? AND ${gate}`)
+          WHERE article_id = ? AND (article_status='published' OR (article_status='superseded' AND
+            ${correction?.approval ? "1" : `EXISTS (SELECT 1 FROM event_sources old JOIN assertion_status_history h USING(assertion_id)
+              JOIN raw_post_observations cause ON cause.observation_id=h.cause_observation_id
+              WHERE old.event_id=news_articles.event_id AND h.next_status IN ('superseded','retracted')
+                AND cause.raw_post_id=old.raw_post_id)`})) AND current_revision_number = ? AND published_at IS ? AND ${gate}`)
         .bind(revisionNumber, now, now, articleId, existing.current_revision_number, existing.published_at, ...guard)
       : database.prepare(`INSERT INTO news_articles (article_id, event_id, language, current_revision_number, article_status, published_at, created_at, updated_at)
         SELECT ?, ?, 'zh-Hant-TW', 1, 'published', ?, ?, ? WHERE ${gate}`).bind(articleId, eventId, now, now, now, ...guard),
@@ -586,6 +593,7 @@ export async function processRevision(database: D1Database, row: PendingRevision
     return;
   }
   try {
+    await commit(database, taskGuards(database,row,claim));
     const analyzed = await provider.analyzeRawPost(input);
     const proposal = enforceAnalysisInvariants(input, analyzed.value);
     if (proposal.decision === "reject") {
@@ -634,6 +642,7 @@ export async function prepareSidecarTasks(options: {
   limit?: number;
 }): Promise<{ tasks: SidecarPreparedTask[]; rejected: number }> {
   const limit = Math.max(1, Math.min(options.limit ?? 1, 3));
+  await resumeCorrections(options.database);
   const tasks: SidecarPreparedTask[] = [];
   let rejected = 0;
   for (const row of await pendingRows(options.database, limit)) {
@@ -665,6 +674,7 @@ export async function processPendingNews(options: { limit?: number; provider?: A
   const startedAt = new Date().toISOString();
   try {
     const lease = { name: leaseName, owner };
+    await resumeCorrections(database);
     for (const row of await pendingRows(database, limit)) {
       const claim = await claimProcessingRun(database, row, provider, lease);
       if (!claim) continue;
@@ -721,4 +731,147 @@ export async function mergeNewsEvents(options: {
       options.confidence, NEWS_PIPELINE_VERSION, null, JSON.stringify(source), now,
     ),
   ]);
+}
+
+// Discover interrupted withdrawals from durable rows. Do not replay an
+// older edition while replacement content is still under analysis.
+async function resumeCorrections(db:D1Database) {
+  const rows=await db.prepare(`SELECT e.event_id FROM news_articles a JOIN news_events e USING(event_id)
+    WHERE a.article_status='superseded' AND ${PUBLIC_EVENT} AND NOT EXISTS (${PENDING_ARTICLE})
+      AND EXISTS (SELECT 1 ${evidenceRelations} WHERE es.event_id=e.event_id AND ${eligibleEvidence})
+      AND EXISTS (SELECT 1 FROM event_sources old JOIN assertion_status_history h USING(assertion_id)
+        JOIN raw_post_observations o ON o.observation_id=h.cause_observation_id
+        WHERE old.event_id=e.event_id AND o.kind IN ('withdrawn','unavailable','revoked'))
+      AND NOT EXISTS (SELECT 1 FROM event_sources linked JOIN raw_posts p USING(raw_post_id)
+        WHERE linked.event_id=e.event_id AND p.processed=0 AND p.unavailable_at IS NULL)
+    ORDER BY a.updated_at,e.event_id LIMIT 3`).all<{event_id:string}>();
+  for (const {event_id} of rows.results ?? []) {
+    try { await recheckEdition(db,event_id); }
+    catch (error) {
+      if (!staleWrite(error) && !(error instanceof SyntaxError) && !(error instanceof AIProviderError)
+          && !(error instanceof Error && ["evidence_changed","review_required"].includes(error.message))) throw error;
+    }
+  }
+}
+
+// A correction owns no raw-post run. Pin all event links and the installed
+// edition, including the reason and observation that invalidated prior U.
+const reviewSQL = `SELECT e.*,a.article_status,a.current_revision_number,r.article_revision_id,
+  r.title,r.summary,r.public_snapshot_json,r.used_assertion_ids_json,
+  (SELECT json_group_array(json_array(h.history_id,h.cause_observation_id,h.next_status) ORDER BY h.history_id)
+    FROM assertion_status_history h JOIN event_sources es USING(assertion_id) WHERE es.event_id=e.event_id) causes,
+  ${versions("json_array(json_array(subject.event_key,subject.transfer_window))")} vector,
+  ${evidenceState("json_array(json_array(subject.event_key,subject.transfer_window))")} statuses,
+  (${PUBLIC_EVENT}) publishable FROM news_events e JOIN news_events subject USING(event_id) JOIN news_articles a USING(event_id)
+  JOIN article_revisions r ON r.article_id=a.article_id AND r.revision_number=a.current_revision_number
+  WHERE e.event_id=? AND e.merged_into_event_id IS NULL AND NOT EXISTS (${PENDING_ARTICLE})`;
+
+type Review = ExistingEvent & {
+  event_key:string; transfer_window:string|null; category:EventCandidateProposal["category"];
+  article_status:string; review_state:string; person_text:string|null; competition_text:string|null;
+  to_club_text:string|null; title:string; summary:string; public_snapshot_json:string;
+  article_revision_id:string; used_assertion_ids_json:string; causes:string; vector:string; statuses:string;
+};
+
+export async function reviewTarget(db:D1Database,eventId:string) {
+  const row=await db.prepare(reviewSQL).bind(eventId).first<Review>();
+  if (!row || JSON.parse(row.vector).length!==1 || !JSON.parse(row.statuses).length) throw new Error("review_required");
+  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(row)));
+  return {row,version:Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,"0")).join("")};
+}
+
+type Decision = { authority:Lease; version:string; action:"approve"|"deny"; title?:string; operation:string };
+
+// Internal only. A trusted caller must supply the version actually reviewed.
+// Rechecks without an administrator may only reproduce all verified claims.
+export async function recheckEdition(db:D1Database,eventId:string,decision?:Decision) {
+  const name="news-recheck:"+eventId;
+  const owner=await acquireLease(db,name);
+  if (!owner) throw new Error("run_not_claimed");
+  try {
+    const {row:e,version}=await reviewTarget(db,eventId);
+    if (decision && (decision.authority.name!=="news-admin" || decision.version!==version ||
+      !/^[a-zA-Z0-9_-]{1,100}$/.test(decision.operation))) throw new Error("control_denied");
+    if (decision && !["approve","deny"].includes(decision.action)) throw new Error("control_denied");
+    if (!decision && (!e.publishable || e.article_status!=="superseded")) return false;
+    const guards=()=>[leaseGuard(db,{name,owner}),...(decision?[leaseGuard(db,decision.authority)]:[])];
+    const writes=[...guards(),requireSQL(db,`EXISTS (SELECT 1 FROM (${reviewSQL}) target WHERE
+      target.vector=? AND target.statuses=? AND target.causes=? AND target.public_snapshot_json IS ?
+      AND target.title=? AND target.summary=? AND target.used_assertion_ids_json=? AND target.article_revision_id=?)`,
+      eventId,e.vector,e.statuses,e.causes,e.public_snapshot_json,e.title,e.summary,e.used_assertion_ids_json,e.article_revision_id)];
+    const audit=decision?"decision-"+decision.operation:null;
+    // Store a one-way fingerprint of the simulated reviewer capability and
+    // the reviewed vector, never the credential or the raw-post text.
+    const actor=decision?Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
+      new TextEncoder().encode(decision.authority.owner))),n=>n.toString(16).padStart(2,"0")).join(""):null;
+    const auditReason=(revision:string)=>JSON.stringify({decision:decision?.action,eventId,revision,actor,version});
+    if (audit) writes.push(requireSQL(db,"NOT EXISTS (SELECT 1 FROM assertion_status_history WHERE history_id=?)",audit));
+    if (decision?.action==="deny") {
+      await commit(db,[...writes,db.prepare(`INSERT INTO assertion_status_history
+        (history_id,assertion_id,previous_status,next_status,reason,cause_observation_id,created_at)
+        SELECT ?,s.assertion_id,s.assertion_status,s.assertion_status,?,s.observation_id,${sqlNow}
+        FROM event_sources es JOIN source_assertions s USING(assertion_id) WHERE es.event_id=? ORDER BY s.assertion_id LIMIT 1`)
+        .bind(audit,auditReason(e.article_revision_id),eventId),
+        requireSQL(db,"EXISTS (SELECT 1 FROM assertion_status_history WHERE history_id=?)",audit),
+        db.prepare("UPDATE news_events SET review_state='denied:'||? WHERE event_id=?").bind(audit,eventId),
+        db.prepare("UPDATE news_articles SET article_status='superseded' WHERE event_id=?").bind(eventId),...guards()]);
+      return true;
+    }
+    const snapshot=JSON.parse(e.public_snapshot_json);
+    if (snapshot?.format_version!==2 || snapshot.event_id!==eventId || snapshot.article_revision_id!==e.article_revision_id ||
+        snapshot.article.title!==e.title || snapshot.article.summary!==e.summary || !snapshot.evidence?.length) return false;
+    const identity = {category:e.category,players:e.person_text?[e.person_text]:[],clubs:e.to_club_text?[e.to_club_text]:[],
+      competitions:e.competition_text?[e.competition_text]:[],to_club:e.to_club_text};
+    const needed=[...new Set<string>(snapshot.evidence.map((a:{supported_claim:string})=>a.supported_claim))];
+    if (needed.join("")!==e.summary || !needed.includes(e.title)) return false;
+    const rows=await db.prepare(`SELECT s.assertion_id,s.subject_text,s.predicate,s.object_text,s.modality,s.evidence_excerpt,s.source,
+      ${citationOrigin} origin_json,v.caption_raw ${evidenceRelations}
+      WHERE es.event_id=? AND ${eligibleEvidence} ORDER BY es.added_at,s.assertion_id`).bind(eventId)
+      .all<AssertionForArticle & {origin_json:string;caption_raw:string}>();
+    const available=(rows.results??[]).flatMap(({caption_raw,origin_json,...a})=>{
+      const claim=supportedClaim(identity,a,caption_raw);
+      if (!claim || !needed.includes(claim.text)) return [];
+      return [{origin:JSON.parse(origin_json) as CitationOrigin,facts:claim.facts,draft:{...a,
+        evidence_excerpt:claim.excerpt,supported_claim:claim.text,current_input:true}}];
+    });
+    const prior=new Set<string>(JSON.parse(e.used_assertion_ids_json));
+    const evidence=needed.flatMap(text=>{
+      const candidates=available.filter(a=>a.draft.supported_claim===text);
+      const retained=candidates.filter(a=>prior.has(a.draft.assertion_id));
+      return retained.length?retained:candidates.slice(0,1);
+    });
+    if (!evidence.length || needed.some(t=>!evidence.some(a=>a.draft.supported_claim===t))) return false;
+    const facts=citedFacts(e.category,evidence.map(a=>a.facts));
+    if (!facts || facts.transfer_outcome!==e.transfer_outcome) return false;
+    const event:EventCandidateProposal={...identity,...facts,from_club:null,subcategory:null,official_basis:null,
+      transfer_fee:null,contract_length:null,event_proposition:needed.join(""),assertion_indexes:[]};
+    const first=evidence[0];
+    const revision=crypto.randomUUID();
+    const title=decision?.title ?? e.title;
+    if (!needed.includes(title)) throw new Error("unsupported_correction");
+    const ids=evidence.map(a=>a.draft.assertion_id);
+    if (e.article_status==="published" && title===e.title && ids.length===prior.size && ids.every(id=>prior.has(id))
+      && (e.publishable || e.review_state.startsWith("reviewed:"))) return false;
+    const approval=audit ?? undefined;
+    if (approval) {
+      // Only an explicit decision on this exact vector can retire disputes.
+      // A live opposing claim must first be independently resolved.
+      writes.push(db.prepare(`UPDATE event_sources SET source_role='resolved_review' WHERE event_id=?
+        AND source_role IN ('contradicting','needs_review') AND assertion_id IN
+        (SELECT assertion_id FROM source_assertions WHERE assertion_status IN ('superseded','retracted','contradicted'))`).bind(eventId));
+    }
+    const row={revision_id:first.origin.revision_id,observation_id:first.origin.observation_id,
+      source_published_at:e.last_source_published_at,caption_raw:null};
+    await planArticle(db,writes,row,e,false,eventId,event,[],{
+      provider:"local",model:"controlled-recheck",analyzeRawPost:async()=>{throw new Error("invalid_operation");},
+      writeArticle:async()=>({value:{title,summary:needed.join(""),used_assertion_ids:ids},usage:{inputTokens:null,outputTokens:null}}),
+    },{revision,approval,evidence});
+    if (approval) writes.push(db.prepare(`INSERT INTO assertion_status_history
+      (history_id,assertion_id,previous_status,next_status,reason,cause_observation_id,created_at)
+      VALUES (?,?,'active','active',?,?,${sqlNow})`).bind(approval,ids[0],auditReason(revision),first.origin.observation_id),
+      db.prepare("UPDATE news_events SET review_state='reviewed:'||? WHERE event_id=?").bind(approval,eventId),
+      requireSQL(db,"EXISTS (SELECT 1 FROM assertion_status_history WHERE history_id=?)",approval));
+    await commit(db,[...writes,...guards()]);
+    return true;
+  } finally { await releaseLease(db,name,owner); }
 }
