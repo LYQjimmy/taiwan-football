@@ -1,0 +1,628 @@
+// Phase 1A-6b-2 — acceptance evidence on a real Miniflare D1 runtime.
+//
+// The behaviour suite (`tests/matches/behavior/*`) runs on a `node:sqlite` D1
+// shim. That proves the logic, not the engine. This suite runs the same real
+// product modules (sidecar bundle, Claim route, Ingest route, Ledger, public
+// read) against an actual Miniflare/workerd D1 binding, so the transaction,
+// batch-atomicity, trigger and constraint semantics are the production ones.
+//
+// Scenarios required for this round:
+//   A1  normal governed sync
+//   A2  UTC day crossing
+//   A3  duplicate submission (replay + conflict)
+//   A4  settlement failure (expired lease inside the guarded tail)
+//   A5  non-atomic fixture chunk partial write and its public presentation
+//   A6  recovery after a partial write
+//   A7  stale "last synced" presentation after a partial failure
+//
+// Nothing here enables governance in production, calls a provider, or changes a
+// migration. Governance is enabled only through the runtime env of the test.
+
+import assert from "node:assert/strict";
+import test, { after, before } from "node:test";
+
+import {
+  GOVERNANCE_ENV,
+  LEDGER_MIGRATIONS,
+  TEST_ENV,
+  apiFootballFixture,
+  apiFootballFixtures,
+  apiFootballLeagueEntry,
+  apiFootballLeagues,
+  apiFootballSeason,
+  apiFootballTeam,
+  fakeClock,
+  governedRouter,
+  runSidecar,
+  startHarness,
+  withEnv,
+} from "../support/harness.mjs";
+import {
+  INJECTED_FAILURE_SQL,
+  withMiniflareDatabase,
+} from "../support/miniflare-d1.mjs";
+
+let harness;
+let catalog;
+
+before(async () => {
+  harness = await startHarness([
+    "sidecar",
+    "normalize",
+    "ingest",
+    "ingestRoute",
+    "claimRoute",
+    "quota",
+    "quotaConfig",
+    "quotaContract",
+    "catalog",
+    "publicServer",
+  ]);
+  catalog = harness.modules.catalog;
+});
+
+after(async () => {
+  await harness?.close();
+});
+
+const ROUTE_ENV = { MATCHES_SIDECAR_TOKEN: TEST_ENV.MATCHES_SIDECAR_TOKEN };
+
+function leagueIds() {
+  const ids = new Set();
+  for (const competition of catalog.COMPETITIONS) {
+    for (const id of competition.apiFootballFixtureLeagueIds ?? [competition.apiFootballId]) {
+      ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
+function currentYear() {
+  return new Date().getUTCFullYear();
+}
+
+function apiFootballSeasonRange(year, { current = false } = {}) {
+  return apiFootballSeason({
+    year,
+    start: `${year}-07-01`,
+    end: `${year + 1}-06-30`,
+    current,
+  });
+}
+
+function disjointSeason(year = currentYear()) {
+  return apiFootballSeason({
+    year: year - 5,
+    start: `${year - 5}-07-01`,
+    end: `${year - 4}-06-30`,
+    current: false,
+  });
+}
+
+function catalogResponse({ overlapping = [] } = {}) {
+  const overlapSet = new Set(overlapping);
+  return apiFootballLeagues(
+    leagueIds().map((leagueId) => apiFootballLeagueEntry({
+      leagueId,
+      seasons: overlapSet.has(leagueId)
+        ? [apiFootballSeasonRange(currentYear(), { current: true })]
+        : [disjointSeason(currentYear())],
+    })),
+  );
+}
+
+async function runPipeline(database, options = {}) {
+  const {
+    governanceEnv = {},
+    sidecarEnv = {},
+    overrides = {},
+    clock = fakeClock(new Date()),
+    now,
+    limit,
+    requestIntervalMs,
+  } = options;
+  return withEnv({ ...ROUTE_ENV, ...GOVERNANCE_ENV, ...governanceEnv }, async () => {
+    const result = await runSidecar(harness, {
+      env: { MATCHES_QUOTA_GOVERNANCE: "enabled", ...sidecarEnv },
+      now: now ?? clock.clock(),
+      handler: governedRouter(harness, overrides),
+      clock: clock.clock,
+      sleep: clock.sleep,
+      ...(limit === undefined ? {} : { subrequestLimit: limit }),
+      ...(requestIntervalMs === undefined ? {} : { requestIntervalMs }),
+    });
+    return { ...result, clock };
+  });
+}
+
+function claimCalls(calls) {
+  return calls.filter((call) => call.pathname.endsWith("/quota/claim"));
+}
+
+function fixtureCalls(calls) {
+  return calls.filter(
+    (call) => call.hostname === "v3.football.api-sports.io" && call.pathname === "/fixtures",
+  );
+}
+
+async function ledgerRow(database, day) {
+  return database.get(
+    "SELECT * FROM quota_ledger WHERE provider = 'api_football' AND quota_day = ?",
+    day,
+  );
+}
+
+async function competitionState(database, competitionId) {
+  return database.get(
+    "SELECT * FROM competition_sync_state WHERE competition_id = ?",
+    competitionId,
+  );
+}
+
+async function runRow(database, runId) {
+  return database.get("SELECT * FROM fixture_sync_runs WHERE run_id = ?", runId);
+}
+
+/** One fixture with two brand-new teams, used by the single-fixture scenarios. */
+function oneFixture({ id = 8101, leagueId = 39, date = "2027-03-01T15:00:00.000Z" } = {}) {
+  return apiFootballFixture({
+    id,
+    leagueId,
+    date,
+    home: apiFootballTeam({ id: id * 10, name: `Home ${id}` }),
+    away: apiFootballTeam({ id: id * 10 + 1, name: `Away ${id}` }),
+  });
+}
+
+/**
+ * Many fixtures in one league. With 2 new teams per fixture the head easily
+ * exceeds one chunk, so the ingest must commit an earlier fixture chunk before
+ * the guarded tail — the documented non-atomic window.
+ */
+function manyFixtures(count, { leagueId = 39, startId = 9000, day = 1 } = {}) {
+  return apiFootballFixtures(
+    Array.from({ length: count }, (_unused, index) => {
+      const id = startId + index;
+      const dayOfMonth = String(day + (index % 3)).padStart(2, "0");
+      return apiFootballFixture({
+        id,
+        leagueId,
+        date: `2027-04-${dayOfMonth}T${String(12 + (index % 10)).padStart(2, "0")}:00:00.000Z`,
+        home: apiFootballTeam({ id: id * 10, name: `Home ${id}` }),
+        away: apiFootballTeam({ id: id * 10 + 1, name: `Away ${id}` }),
+      });
+    }),
+  );
+}
+
+function expiryHook(database) {
+  // Fire only on the batch that carries the guarded settlement transition.
+  return async (list) => {
+    const isSettlementBatch = list.some((statement) =>
+      /UPDATE quota_reservations\s+SET state = 'settled'/.test(statement.sql)
+    );
+    if (!isSettlementBatch) return false;
+    await database.run(
+      "UPDATE pipeline_leases SET expires_at = ? WHERE lease_name = ?",
+      "2000-01-01T00:00:00.000Z",
+      harness.modules.quota.QUOTA_LEASE_NAME,
+    );
+    return true;
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* A1 — normal governed sync on real D1                                      */
+/* -------------------------------------------------------------------------- */
+
+test("A1: a normal governed sync commits fixtures, run, state and both settlements on real D1", async () => {
+  await withMiniflareDatabase(async (database) => {
+    // Prove the engine identity: this is workerd's D1, not the node:sqlite shim.
+    const identity = await database.raw.prepare("SELECT 1 AS ok").run();
+    assert.equal(identity.meta?.served_by, "miniflare.db");
+    await assert.rejects(
+      database.raw.prepare("SELECT * FROM table_that_does_not_exist").all(),
+      /no such table/i,
+    );
+
+    const { result, payload, calls } = await runPipeline(database, {
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => ({ body: apiFootballFixtures([oneFixture()]) }),
+      },
+    });
+
+    assert.equal(result.ok, true, `unexpected sidecar reason: ${result.reason}`);
+    assert.equal(result.status, "succeeded");
+    assert.equal(claimCalls(calls).length, 2);
+
+    assert.equal(await database.count("fixtures"), 1);
+    assert.equal((await runRow(database, payload.runId)).status, "succeeded");
+    assert.equal(
+      (await competitionState(database, "cmp_premier_league")).last_attempt_status,
+      "succeeded",
+    );
+
+    const ledger = await ledgerRow(database, result.windowFrom);
+    assert.equal(ledger.used, 2);
+    assert.equal(ledger.used_schedule, 2);
+    assert.equal(ledger.reserved, 0);
+
+    const reservations = await database.all(
+      "SELECT state, consumed, run_id, settlement_digest, ledger_applied_at FROM quota_reservations",
+    );
+    assert.equal(reservations.length, 2);
+    assert.ok(reservations.every((row) => row.state === "settled"));
+    assert.ok(reservations.every((row) => row.run_id === payload.runId));
+    assert.ok(reservations.every((row) => row.ledger_applied_at !== null));
+    assert.equal(new Set(reservations.map((row) => row.settlement_digest)).size, 1);
+
+    // Public presentation: the fixture is visible and the page can say when it
+    // was last synced.
+    const page = await harness.modules.publicServer.listUpcomingFixtures("premier-league");
+    assert.equal(page.unavailable, false);
+    assert.equal(page.fixtures.length, 1);
+    assert.equal(page.fixtures[0].homeTeam.name, "Home 8101");
+    assert.equal(page.lastSyncedAt, payload.completedAt);
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* A2 — UTC day crossing                                                     */
+/* -------------------------------------------------------------------------- */
+
+test("A2: crossing 00:00 UTC stops before the next fixture and settles on the old day", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const base = new Date();
+    base.setUTCHours(23, 59, 50, 0);
+    const clock = fakeClock(base);
+    const oldDay = base.toISOString().slice(0, 10);
+
+    let fixtures = 0;
+    const { result, payload, calls } = await runPipeline(database, {
+      clock,
+      requestIntervalMs: 0,
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39, 140] }) }),
+        fixtures: () => {
+          fixtures += 1;
+          if (fixtures === 1) clock.advance(20_000);
+          return { body: apiFootballFixtures([]) };
+        },
+      },
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.reason, "quota_day_boundary");
+    assert.equal(fixtureCalls(calls).length, 1, "the second fixture must not be requested");
+    assert.ok(result.tags.includes("quota_day_boundary"));
+
+    const fixturesEnvelope = payload.quota.find((entry) => entry.planDigest);
+    assert.equal(fixturesEnvelope.quotaDay, oldDay);
+    assert.equal(fixturesEnvelope.consumed, 1);
+
+    // The whole run settles on the day it started, never on the new day.
+    const ledger = await ledgerRow(database, oldDay);
+    assert.equal(ledger.used, 2);
+    assert.equal(ledger.reserved, 0);
+
+    const days = await database.all(
+      "SELECT quota_day FROM quota_ledger ORDER BY quota_day",
+    );
+    assert.deepEqual(days.map((row) => row.quota_day), [oldDay]);
+
+    const reservations = await database.all(
+      "SELECT quota_day, state FROM quota_reservations",
+    );
+    assert.ok(reservations.every((row) => row.quota_day === oldDay));
+    assert.ok(reservations.every((row) => row.state === "settled"));
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* A3 — duplicate submission                                                 */
+/* -------------------------------------------------------------------------- */
+
+test("A3: replaying a run is idempotent and a changed payload under the same run id is a conflict", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const { result, payload } = await runPipeline(database, {
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => ({ body: apiFootballFixtures([oneFixture({ id: 8201 })]) }),
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(await database.count("fixtures"), 1);
+
+    const post = (body) =>
+      new Request("https://sites.test/api/internal/matches-sidecar/ingest", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${TEST_ENV.MATCHES_SIDECAR_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+
+    await withEnv({ ...ROUTE_ENV, ...GOVERNANCE_ENV }, async () => {
+      // Exact replay: accepted, no rewrite.
+      const replay = await harness.modules.ingestRoute.POST(post(payload));
+      assert.equal(replay.status, 200);
+      const replayBody = await replay.json();
+      assert.equal(replayBody.replayed, true);
+      assert.equal(await database.count("fixtures"), 1);
+      assert.equal(await database.count("fixture_sync_runs"), 1);
+      const ledger = await ledgerRow(database, result.windowFrom);
+      assert.equal(ledger.used, 2, "a replay must not debit twice");
+      assert.equal(ledger.reserved, 0);
+
+      // Same run id, different payload: refused, no partial write.
+      const changed = structuredClone(payload);
+      const envelope = changed.quota.find((entry) => entry.planDigest);
+      envelope.providerRemainingAfter = (envelope.providerRemainingAfter ?? 0) + 1;
+      const conflict = await harness.modules.ingestRoute.POST(post(changed));
+      assert.equal(conflict.status, 409);
+      assert.equal((await conflict.json()).error, "run_conflict");
+      assert.equal(await database.count("fixtures"), 1);
+      assert.equal(await database.count("fixture_sync_runs"), 1);
+    });
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* A4 — settlement failure                                                   */
+/* -------------------------------------------------------------------------- */
+
+test("A4: an expired lease inside the guarded tail rolls back run, state and settlement on real D1", async () => {
+  await withMiniflareDatabase(async (database) => {
+    database.d1.beforeBatch = expiryHook(database);
+
+    const { result, payload } = await runPipeline(database, {
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => ({ body: apiFootballFixtures([oneFixture({ id: 8301 })]) }),
+      },
+    });
+
+    assert.equal(result.ok, false);
+    database.d1.beforeBatch = null;
+
+    // The sidecar summary keeps `ok: false` but (as of this branch) does not
+    // propagate `posted.reason` on the main path, so read the precise refusal
+    // from the Claim/Ingest contract itself. This is a real, recorded finding.
+    await withEnv({ ...ROUTE_ENV, ...GOVERNANCE_ENV }, async () => {
+      const response = await harness.modules.ingestRoute.POST(
+        new Request("https://sites.test/api/internal/matches-sidecar/ingest", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${TEST_ENV.MATCHES_SIDECAR_TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        }),
+      );
+      assert.equal(response.status, 409);
+      assert.equal((await response.json()).error, "lease_lost");
+    });
+
+    // The guarded tail is one real D1 batch: nothing from it committed.
+    assert.equal(await database.count("fixture_sync_runs"), 0);
+    assert.equal(await database.count("competition_sync_state"), 0);
+    assert.equal(await database.count("fixtures"), 0);
+
+    const reservations = await database.all(
+      "SELECT state, consumed, ledger_applied_at, run_id FROM quota_reservations",
+    );
+    assert.equal(reservations.length, 2);
+    assert.ok(reservations.every((row) => row.state === "reserved"));
+    assert.ok(reservations.every((row) => row.consumed === null));
+    assert.ok(reservations.every((row) => row.ledger_applied_at === null));
+
+    const ledger = await ledgerRow(database, payload.windowFrom);
+    assert.equal(ledger.used, 0);
+    assert.equal(ledger.reserved, 2, "the reservations stay held, nothing was reclaimed");
+    assert.equal(ledger.used_schedule, 0);
+
+    // The expired lease row is left in place; nothing reclaims it. A retry
+    // cannot settle the abandoned holds because the lease is no longer live.
+    const leases = await database.all(
+      "SELECT lease_name, expires_at FROM pipeline_leases WHERE lease_name = ?",
+      harness.modules.quota.QUOTA_LEASE_NAME,
+    );
+    assert.equal(leases.length, 1);
+    assert.equal(leases[0].expires_at, "2000-01-01T00:00:00.000Z");
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* A5 — non-atomic fixture chunk partial write                               */
+/* -------------------------------------------------------------------------- */
+
+test("A5: a failed guarded tail leaves earlier fixture chunks committed and the public page unsynced", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const total = 40;
+    let sawFixtureOnlyChunk = false;
+
+    database.d1.beforeBatch = async (list) => {
+      const runInsert = list.find((statement) =>
+        statement.sql.includes("INSERT INTO fixture_sync_runs")
+      );
+      if (runInsert) {
+        // Real invalid SQL: D1 aborts and rolls back this batch only.
+        runInsert.poisonSql = INJECTED_FAILURE_SQL;
+        return true;
+      }
+      if (list.some((statement) => statement.sql.includes("INSERT INTO fixtures"))) {
+        sawFixtureOnlyChunk = true;
+      }
+      return false;
+    };
+
+    const { result } = await runPipeline(database, {
+      requestIntervalMs: 0,
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => ({ body: manyFixtures(total) }),
+      },
+    });
+
+    assert.equal(result.ok, false);
+    database.d1.beforeBatch = null;
+
+    // A fixture-only chunk committed before the guarded tail. This is the
+    // documented non-atomic window, observed on the real engine.
+    assert.equal(sawFixtureOnlyChunk, true, "expected an earlier fixture-only chunk");
+
+    const fixtures = await database.count("fixtures");
+    assert.ok(fixtures > 0, "the earlier fixture chunk committed");
+    assert.ok(fixtures < total, `the guarded tail did not commit the rest (${fixtures}/${total})`);
+    assert.equal(await database.count("fixture_sync_runs"), 0);
+    assert.equal(await database.count("competition_sync_state"), 0);
+
+    const ledger = await ledgerRow(database, new Date().toISOString().slice(0, 10));
+    assert.equal(ledger.used, 0);
+    assert.equal(ledger.reserved, 2);
+
+    // Public presentation impact: fixtures are visible, but the page cannot say
+    // when they were last synced because no sync state committed.
+    const page = await harness.modules.publicServer.listUpcomingFixtures("premier-league");
+    assert.equal(page.unavailable, false);
+    assert.equal(page.fixtures.length, fixtures);
+    assert.equal(page.lastSyncedAt, null);
+    assert.equal(page.lastDataReceivedAt, null);
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* A6 — recovery after a partial write                                       */
+/* -------------------------------------------------------------------------- */
+
+test("A6: a healthy rerun after a partial write heals the competition without duplicating fixtures", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const total = 40;
+    const fixturesBody = manyFixtures(total);
+    const overrides = () => ({
+      leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+      fixtures: () => ({ body: fixturesBody }),
+    });
+
+    // Phase 1: break the guarded tail after an earlier fixture chunk committed.
+    database.d1.beforeBatch = async (list) => {
+      const runInsert = list.find((statement) =>
+        statement.sql.includes("INSERT INTO fixture_sync_runs")
+      );
+      if (!runInsert) return false;
+      runInsert.poisonSql = INJECTED_FAILURE_SQL;
+      return true;
+    };
+    // Fixed instants keep the quota day and sync window deterministic. The
+    // second run is 25 minutes later, past the 20-minute lease TTL but on the
+    // same UTC day, which is how the next 6-hourly cron would recover.
+    const phase1 = fakeClock(new Date("2026-06-15T10:00:00.000Z"));
+    const failed = await runPipeline(database, {
+      clock: phase1,
+      requestIntervalMs: 0,
+      overrides: overrides(),
+    });
+    assert.equal(failed.result.ok, false);
+    database.d1.beforeBatch = null;
+
+    const partialFixtures = await database.count("fixtures");
+    assert.ok(partialFixtures > 0 && partialFixtures < total);
+    assert.equal(await database.count("fixture_sync_runs"), 0);
+
+    // Phase 2: the next scheduled sync starts from a clean claim and succeeds.
+    const phase2 = fakeClock(new Date("2026-06-15T10:25:00.000Z"));
+    const recovered = await runPipeline(database, {
+      clock: phase2,
+      requestIntervalMs: 0,
+      overrides: overrides(),
+    });
+    assert.equal(recovered.result.ok, true, `recovery failed: ${recovered.result.reason}`);
+    assert.equal(recovered.result.status, "succeeded");
+
+    assert.equal(await database.count("fixtures"), total, "no duplicate fixture rows");
+    assert.equal(await database.count("fixture_sync_runs"), 1);
+    const state = await competitionState(database, "cmp_premier_league");
+    assert.equal(state.last_attempt_status, "succeeded");
+    assert.ok(state.last_succeeded_at);
+
+    const page = await harness.modules.publicServer.listUpcomingFixtures("premier-league");
+    assert.equal(page.fixtures.length, total);
+    assert.equal(page.lastSyncedAt, recovered.payload.completedAt);
+
+    // The abandoned holds from phase 1 are still reserved: recovery settles the
+    // new run but does not reclaim the failed one's reservations.
+    const ledger = await ledgerRow(database, recovered.result.windowFrom);
+    assert.equal(ledger.used, 2, "only the recovered run was debited");
+    assert.equal(ledger.reserved, 2, "the failed run's reservations remain held");
+    const reservations = await database.all(
+      "SELECT state, COUNT(*) AS count FROM quota_reservations GROUP BY state ORDER BY state",
+    );
+    assert.deepEqual(
+      reservations.map((row) => [row.state, row.count]).sort(),
+      [["reserved", 2], ["settled", 2]].sort(),
+    );
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* A7 — stale public "last synced" after a partial failure                   */
+/* -------------------------------------------------------------------------- */
+
+test("A7: after a partial failure the page keeps the old lastSyncedAt while some fixtures are newer", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const baseFixtures = manyFixtures(20);
+    const expandedFixtures = manyFixtures(40);
+
+    const first = fakeClock(new Date("2026-06-15T10:00:00.000Z"));
+    const success = await runPipeline(database, {
+      clock: first,
+      requestIntervalMs: 0,
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => ({ body: baseFixtures }),
+      },
+    });
+    assert.equal(success.result.ok, true);
+    assert.equal(await database.count("fixtures"), 20);
+
+    const firstPage = await harness.modules.publicServer.listUpcomingFixtures("premier-league");
+    assert.equal(firstPage.fixtures.length, 20);
+    assert.equal(firstPage.lastSyncedAt, success.payload.completedAt);
+
+    // A later run expands the set to 40 but fails in the guarded tail.
+    database.d1.beforeBatch = async (list) => {
+      const runInsert = list.find((statement) =>
+        statement.sql.includes("INSERT INTO fixture_sync_runs")
+      );
+      if (!runInsert) return false;
+      runInsert.poisonSql = INJECTED_FAILURE_SQL;
+      return true;
+    };
+    const second = fakeClock(new Date("2026-06-15T10:25:00.000Z"));
+    const failed = await runPipeline(database, {
+      clock: second,
+      requestIntervalMs: 0,
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => ({ body: expandedFixtures }),
+      },
+    });
+    assert.equal(failed.result.ok, false);
+    database.d1.beforeBatch = null;
+
+    // Some existing rows were refreshed and some new rows committed, but the
+    // page still reports the older successful sync because no new sync state
+    // was committed. This is the visible consequence of non-atomic chunks.
+    const page = await harness.modules.publicServer.listUpcomingFixtures("premier-league");
+    assert.equal(page.lastSyncedAt, firstPage.lastSyncedAt);
+    assert.ok(page.fixtures.length >= 20 && page.fixtures.length < 40);
+    const newest = await database.get("SELECT MAX(last_synced_at) AS value FROM fixtures");
+    assert.ok(
+      Date.parse(newest.value) > Date.parse(page.lastSyncedAt),
+      "fixture rows are newer than the page's lastSyncedAt",
+    );
+    assert.equal(await database.count("fixture_sync_runs"), 1, "only the first run is recorded");
+  }, LEDGER_MIGRATIONS);
+});

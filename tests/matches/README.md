@@ -18,8 +18,10 @@ Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audi
 | Path | Purpose |
 | --- | --- |
 | `support/harness.mjs` | Vite module loader, D1 shim, migrations, `fetch` mock, payload builders. |
+| `support/miniflare-d1.mjs` | Real Miniflare/workerd D1 runtime + migrations for the acceptance suite. |
 | `support/server-only-stub.mjs` | Alias for Next.js' `server-only` marker so worker modules load in plain Node. |
 | `behavior/*.test.mjs` | Green tests. These describe behaviour the product already has and run in CI. |
+| `acceptance/*.test.mjs` | Green tests on a real Miniflare D1 runtime. Also part of `scripts/check-local.mjs`. |
 | `defects/*.test.mjs` | Known defects that are still open. Each file asserts the **correct** behaviour, so it is expected to be **red**. |
 | `tools/*.test.mjs` | Tests for the reproduction tooling itself (green, runs in CI). |
 
@@ -170,6 +172,7 @@ No migration is implemented here.
 
 ```sh
 npm run test:matches:behavior   # green expectations, also part of scripts/check-local.mjs
+npm run test:matches:acceptance # real Miniflare D1 acceptance, also part of check-local
 npm run test:matches:tooling    # classifier unit tests, also part of scripts/check-local.mjs
 npm run test:matches:defects    # red expectations; currently an explicit empty list
 ```
@@ -180,6 +183,40 @@ When a new defect is found, add its case to
 `scripts/lib/matches-defect-cases.mjs` and its file to `tests/matches/defects/`;
 a single case can then be run with `node --test <file>` or
 `node scripts/check-matches-defects.mjs D-XX`.
+
+## Real Miniflare D1 acceptance
+
+`behavior/*` runs on the `node:sqlite` shim. That proves the logic, not the
+engine. `acceptance/miniflare-d1-acceptance.test.mjs` starts a real Miniflare
+instance, binds a real D1 database, applies the real `drizzle/0000`–`0005`
+files, and runs the real sidecar bundle, Claim route, Ingest route and public
+read against it. It covers:
+
+| Case | What it proves on workerd D1 |
+| --- | --- |
+| A1 | Normal governed sync commits fixtures, run, sync state and both settlements. |
+| A2 | A 00:00 UTC crossing stops before the next fixture and settles on the old day. |
+| A3 | Exact replay is idempotent; a changed payload under the same run id is `run_conflict`. |
+| A4 | An expired lease aborts the guarded tail; run/state/settlement roll back together. |
+| A5 | Fixtures committed in an earlier chunk survive a failed tail; the page shows them with no `lastSyncedAt`. |
+| A6 | A later successful run heals the competition without duplicating fixtures. |
+| A7 | After a prior success, a partial failure leaves newer fixture rows under the old `lastSyncedAt`. |
+
+The failure injection replaces one statement inside a real D1 batch with invalid
+SQL, so the rollback is workerd's own, not the harness's. Tests assert
+`meta.served_by === "miniflare.db"` to prove the engine identity.
+
+Two caveats:
+
+* The bundled workerd supports compatibility date `2026-05-22`, while the
+  deployment config uses a newer date. D1 prepare/batch/exec, constraint and
+  trigger semantics are the same, but this is not the deployed engine version.
+* The acceptance suite is offline evidence only. It does not call a provider,
+  settle production quota, or prove production deployment readiness.
+
+The Q-01–Q-74 matrix assertion in `quota-ledger.test.mjs` now requires every
+case to have a titled test: ledger cases in that file, the declared integration
+cases in `quota-pipeline.test.mjs`. A silently missing case fails the matrix.
 
 ## How a defect counts as reproduced
 

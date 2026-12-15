@@ -1946,12 +1946,28 @@ test("acceptance matrix: every Q case is Pass or Deferred", async () => {
     path.join(ROOT, "tests/matches/behavior/quota-pipeline.test.mjs"),
     "utf8",
   );
+  const ledger = await readFile(
+    path.join(ROOT, "tests/matches/behavior/quota-ledger.test.mjs"),
+    "utf8",
+  );
+  const integration = new Set(INTEGRATION_CASES);
+  for (const id of all) {
+    const title = new RegExp(`^test\\(["\`][^\\n]*\\b${id}\\b`, "m");
+    if (integration.has(id)) {
+      assert.match(
+        pipeline,
+        title,
+        `${id} needs an integration test in quota-pipeline.test.mjs`,
+      );
+    } else {
+      assert.match(
+        ledger,
+        title,
+        `${id} is neither Deferred nor covered by a test in quota-ledger.test.mjs`,
+      );
+    }
+  }
   for (const id of INTEGRATION_CASES) {
     assert.ok(all.includes(id), `${id} is not a real case`);
-    assert.match(
-      pipeline,
-      new RegExp(`^test\\(["\`][^\\n]*\\b${id}\\b`, "m"),
-      `${id} needs an integration test in quota-pipeline.test.mjs`,
-    );
   }
 });
