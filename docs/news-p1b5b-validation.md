@@ -10,6 +10,27 @@
 4. Sidecar state 使用 `x-news-protocol: 2`，prepare、evidence、results 都帶 protocol 2。從 C0 的續頁或首頁連續取得頁面。state 發出的 fetch_id 只能在該輪使用。來源租約保存 C0、清單及 C1 的摘要。原請求可在有效租約內補齊部分提交，領取權用掉後即使回應遺失也要等新一輪。若在消耗領取權和領取之間中斷，原文維持未處理，下輪再領。續頁完成時沿用先前安全水位，由之後完整首頁掃描推進。
 5. 已切版後回滾須先在外部停流量，再用 [suspendNews](../lib/news/observations.server.ts) 封閉新聞讀寫、撤銷租約、停止執行中的任務。保留 0006、歷史證據和新閘門，只能向前復原。測試以既有讀取條件模擬降版，沒有啟動舊服務或還原正式備份。
 
+## 全域停機、重新啟用與部署切換
+
+1. 依上述順序隔離外部流量、排空請求。使用有效的 `news-admin` 租約執行 `suspendNews`。撤銷新聞租約、停止任務、下架文章與重設兩個來源進度在同一 D1 批次提交。任一步失敗都須維持外部隔離，查明原因後再執行完整停機。
+2. 逐一核對 `433` 和 `fabriziorom` 的 `source_health`。三欄 `next_cursor`、`watermark_post_id`、`watermark_published_at` 均須為 NULL，`possible_gap=1`。缺列時停機會建立該列。若先前用舊版停機，切換後須在重新授權前用新版重做並核對。不得從備份帶回舊進度。
+3. 保留 0006，先切換主站接收端，再配套切換 Sidecar v2，保持 Cron 關閉。未重新授權時 state 應回 409。完成撤權核對並取得逐用途核准後，才可為各來源發放新世代的 grant、access、model。舊觀察仍須依恢復與重審程序處理。
+4. 在隔離驗收中，確認新版 Worker 取得新的租約與 fetch_id，兩來源首次 Meta 請求均從首頁開始，不帶 `.after(...)`。只可使用新一輪取得的續頁資訊。缺口須經核對，禁止手動清掉標記來通過驗收。重新開放流量及排程另需核准。
+
+## Sidecar v2 外送前授權失敗
+
+只有 HTTP 200 且內容完全符合 `{"status":"ok","result":{"authorized":true}}` 才可外送。任一 `authorize` 失敗立即停止當輪，禁止自動重送。`retryable=true` 僅表示以後可在新一輪重新取狀態及授權。以下分類不適用於取得 state 時的忙碌回應。
+
+| 預檢結果 | error_class | http_status | retryable |
+|---|---|---|---|
+| 明確拒絕或租約衝突 | sites_authorization_denied | 401、403、409 或明示 false 的 200 | false |
+| 暫時性 HTTP 錯誤 | sites_authorization_http | 408、429、5xx | true |
+| 其他非 200 回應，含重新導向 | sites_authorization_http | 實際狀態 | false |
+| 連線失敗、45 秒逾時或讀取中斷 | sites_authorization_network | 未收標頭為 null，否則保留已知狀態 | true |
+| JSON 或回應結構無效 | sites_authorization_invalid | 200 | false |
+
+失敗診斷只記錄表中三個固定欄位，不記錄回應本文、例外訊息、租約、游標或憑證。已送出的請求無法撤回。
+
 ## 合成授權及限制
 
 - 本機測試才給予短效能力。來源的 `news-grant:` 管保存及發布，`news-access:` 管抓取，`news-model:` 管模型處理。同一授權世代使用相同的不透明 ID。無自動授權或公開發放端點。任一來源缺少抓取授權會封閉整輪雙來源抓取。API 權限失效不等於貼文已撤回。
@@ -39,6 +60,7 @@
 
 | 案例 | TCS v1.2 | 可重跑的驗證 |
 |---|---|---|
+| P2-01、P2-02 | 整合回歸 | 建置後執行 `node --test --test-name-pattern=P2-0 tests/sidecar.test.mjs tests/sidecar-cycle.test.mjs`，檢查停機回滾、重新授權後首頁請求與預檢失敗日誌 |
 | G01–G03 | 001.a、011、011.a | 原操作重送、相同內容、A→B→A 三種 B、重綁及觀察和任務分別過期 |
 | G04–G06 | 011、011.a | 交接、平行首寫、批次回滾、舊 run、孤兒、初始化中斷、協定拒絕。另保留 F-R01 和 TCS-011 舊測試 |
 | G07–G10 | 011、011.a | 變更清單、跨來源部分提交、續頁、游標競態、健康及領取回應遺失 |

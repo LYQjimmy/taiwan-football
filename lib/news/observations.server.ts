@@ -1,4 +1,5 @@
 import "server-only";
+import { INSTAGRAM_SOURCES } from "../meta-instagram.server";
 import { commit, requireSQL, type Lease, leaseGuard } from "./write-fence.server";
 
 import { liveExpiry, granted, observationGrant, sqlNow } from "./observation-sql";
@@ -154,6 +155,14 @@ export async function suspendNews(db:D1Database,admin:Lease) {
     db.prepare(`DELETE FROM pipeline_leases WHERE lease_name LIKE 'news-%' AND lease_name<>'news-admin'`),
     db.prepare(`UPDATE processing_runs SET status='failed',error_class='offline_hold',completed_at=${sqlNow},
       updated_at=${sqlNow} WHERE status='processing'`),
+    // A new grant must start at the first page, even after an offline cutover.
+    ...INSTAGRAM_SOURCES.flatMap(source => [
+      db.prepare(`INSERT INTO source_health (source,possible_gap) VALUES (?,1)
+        ON CONFLICT(source) DO UPDATE SET next_cursor=NULL,watermark_post_id=NULL,
+          watermark_published_at=NULL,possible_gap=1,updated_at=${sqlNow}`).bind(source),
+      requireSQL(db,`EXISTS (SELECT 1 FROM source_health WHERE source=? AND next_cursor IS NULL
+        AND watermark_post_id IS NULL AND watermark_published_at IS NULL AND possible_gap=1)`,source),
+    ]),
     db.prepare("UPDATE news_articles SET article_status='superseded' WHERE article_status='published'"),
     db.prepare("UPDATE news_events SET review_state='needs_review' WHERE review_state='auto_approved' OR review_state LIKE 'reviewed:%'"),
     requireSQL(db,"NOT EXISTS (SELECT 1 FROM news_articles WHERE article_status='published')"),

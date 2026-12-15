@@ -3237,3 +3237,53 @@ test("Independent new Meta fetch under B cannot dispatch A cursor",async t=>{
  await sync.runNewsSync({database:d1(db),provider:mockSync(db).provider});
  assert.equal(seen.length,2);assert.equal(seen.includes(true),false);
 });
+
+test("P2-01 Miniflare D1 suspend, regrant and first Worker pages discard both old checkpoints", async t => {
+  const db = await runtimeDatabase(t);
+  const { suspendNews } = await observationModule();
+  const { runScheduledCycle } = await import("../sidecar/.wrangler/sidecar-compiled/index.js");
+  const admin = { name: "news-admin", owner: "mock-admin" };
+  const sources = ["433", "fabriziorom"];
+  const lease = (name, owner) => db.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,acquired_at,expires_at) VALUES (?,?,'now','2099-01-01T00:00:00.000Z')").bind(name, owner);
+  await db.batch([lease(admin.name, admin.owner), ...sources.map(source =>
+    db.prepare("INSERT INTO source_health (source,next_cursor,watermark_post_id,watermark_published_at,possible_gap) VALUES (?,?,?,'2026-08-01T00:00:00.000Z',0)")
+      .bind(source, "cursorA_" + source, "postA_" + source))]);
+  const checkpoints = async () => (await db.prepare("SELECT source,next_cursor,watermark_post_id,watermark_published_at,possible_gap FROM source_health ORDER BY source").all()).results;
+  const original = await checkpoints();
+  // Fail the final statement of the actual shutdown batch. No partial reset is allowed.
+  const failing = {
+    prepare: sql => db.prepare(sql),
+    batch: statements => db.batch([...statements, db.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,acquired_at,expires_at) VALUES (NULL,'','','')")]),
+  };
+  await assert.rejects(suspendNews(failing, admin), /run_not_claimed/);
+  assert.deepEqual(await checkpoints(), original);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM pipeline_leases WHERE owner_token='mock'").first("n"), 6);
+  await suspendNews(db, admin);
+  const stopped = await checkpoints();
+  const state = await call(null, "/api/internal/news-sidecar/state", { binding: db });
+  assert.equal(state.status, 409);
+  await db.batch(sources.flatMap(source => ["grant", "access", "model"].map(purpose =>
+    lease("news-" + purpose + ":" + source, "generation-B"))));
+  const requests = [];
+  const result = await runScheduledCycle({
+    SITES_INTERNAL_BASE_URL: productionUrl, NEWS_SIDECAR_TOKEN: token,
+    META_GRAPH_VERSION: "v23.0", META_PAGE_ACCESS_TOKEN: "synthetic",
+    META_IG_BUSINESS_ACCOUNT_ID: "123456", GEMINI_API_KEY: "synthetic",
+  }, async (url, init) => {
+    const u = new URL(url);
+    if (u.origin === productionUrl) return call(null, u.pathname, {
+      method: init.method, auth: init.headers.authorization.slice(7), protocol: init.headers["x-news-protocol"],
+      body: init.body && JSON.parse(init.body), binding: db,
+    });
+    if (u.hostname !== "graph.facebook.com") throw new Error("unexpected mock destination");
+    const fields = u.searchParams.get("fields");
+    requests.push({ source: sources.find(s => fields.includes("username(" + s + ")")), after: fields.includes(".after(") });
+    return Response.json({ business_discovery: { media: { data: [] } } });
+  });
+  assert.equal(result.tasks, 0);
+  assert.deepEqual(requests.sort((a,b) => a.source.localeCompare(b.source)), sources.map(source => ({ source, after: false })));
+  assert.deepEqual(stopped, sources.map(source => ({
+    source, next_cursor: null, watermark_post_id: null, watermark_published_at: null, possible_gap: 1,
+  })));
+  assert.deepEqual((await db.prepare("PRAGMA foreign_key_check").all()).results, []);
+});

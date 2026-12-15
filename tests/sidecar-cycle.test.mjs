@@ -3,7 +3,7 @@ import test from "node:test";
 
 const compiled = new URL("../sidecar/.wrangler/sidecar-compiled/index.js", import.meta.url);
 compiled.searchParams.set("test", `${process.pid}-${Date.now()}`);
-const { runScheduledCycle } = await import(compiled.href);
+const { default: worker, runScheduledCycle } = await import(compiled.href);
 
 function geminiResponse(value) {
   return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(value) }] } }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 } });
@@ -130,4 +130,47 @@ test("Meta 4xx never retries with a query credential", async () => {
   assert.deepEqual(metaApiCalls.map((call) => [call.authorization, call.queryAuth]), [
     [true, false], [true, false],
   ]);
+});
+
+for (const [name, reply, error_class, http_status, retryable] of [
+  ["lease conflict", () => Response.json({ error: "private-canary" }, { status: 409 }), "sites_authorization_denied", 409, false],
+  ["unavailable", () => new Response("private-canary", { status: 503 }), "sites_authorization_http", 503, true],
+  ["rate limit", () => new Response(null, { status: 429 }), "sites_authorization_http", 429, true],
+  ["network", () => { throw new TypeError("private-canary"); }, "sites_authorization_network", null, true],
+  ["broken body", () => new Response(new ReadableStream({ start(c) { c.error(new TypeError("private-canary")); } })), "sites_authorization_network", 200, true],
+  ["invalid JSON", () => new Response("private-canary"), "sites_authorization_invalid", 200, false],
+  ["invalid schema", () => Response.json({ status: "ok", result: { authorized: "true" } }), "sites_authorization_invalid", 200, false],
+  ["explicit refusal", () => Response.json({ status: "ok", result: { authorized: false } }), "sites_authorization_denied", 200, false],
+  ["redirect", () => new Response(null, { status: 302 }), "sites_authorization_http", 302, false],
+]) test("P2-02 scheduled authorization stops and logs only safe fields on " + name, async t => {
+  const calls = [], logs = [];
+  t.mock.method(console, "log", value => logs.push(value));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const target = new URL(url);
+    if (target.hostname === "test.chatgpt.site" && target.pathname.endsWith("/state")) {
+      calls.push("state");
+      return Response.json({ status: "ok", protocol: 2, lease_token: "private-canary", ai_probe_required: false,
+        sources: ["433", "fabriziorom"].map(source => ({ source, fetch_id: source, next_cursor: null })) });
+    }
+    if (target.hostname === "test.chatgpt.site" && target.pathname.endsWith("/ingest")) {
+      const { action, stage } = JSON.parse(init.body);
+      calls.push(action + ":" + stage);
+      return reply();
+    }
+    calls.push("unexpected provider dispatch");
+    throw new Error("blocked");
+  });
+  let completion;
+  await worker.scheduled({}, {
+    SITES_INTERNAL_BASE_URL: "https://test.chatgpt.site", NEWS_SIDECAR_TOKEN: "private-canary",
+    META_GRAPH_VERSION: "v23.0", META_PAGE_ACCESS_TOKEN: "private-canary",
+    META_IG_BUSINESS_ACCOUNT_ID: "123456", GEMINI_API_KEY: "private-canary",
+  }, { waitUntil(promise) { completion = promise; } });
+  await completion;
+  assert.deepEqual(calls, ["state", "authorize:meta"]);
+  assert.equal(logs.length, 1);
+  assert.doesNotMatch(logs[0], /private-canary/);
+  assert.deepEqual(JSON.parse(logs[0]), {
+    event: "news_sidecar_cycle", status: "failed", failure: { error_class, retryable, http_status },
+  });
 });

@@ -94,6 +94,7 @@ class UpstreamFailure extends Error {
 class RequestTimeout extends Error {}
 
 function safeCycleError(error: unknown): { error_class: string; retryable: boolean; http_status: number | null } {
+  if (error instanceof DispatchDenied) return error.safe;
   if (error instanceof UpstreamFailure) {
     return { error_class: error.safe.error_class, retryable: error.safe.retryable, http_status: error.safe.http_status };
   }
@@ -138,19 +139,23 @@ async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit, tim
   finally { clearTimeout(timeout); }
 }
 
+function sitesOptions(env: Env, init: RequestInit): RequestInit {
+  return {
+    ...init,
+    headers: {
+      "x-news-protocol": "2",
+      accept: "application/json",
+      authorization: `Bearer ${required(env.NEWS_SIDECAR_TOKEN, "sidecar_token")}`,
+      ...(init.body ? { "content-type": "application/json" } : {}),
+    },
+    redirect: "manual",
+  };
+}
+
 async function sitesJson(path: string, env: Env, fetcher: typeof fetch, init: RequestInit = {}): Promise<{ status: number; body: unknown }> {
   let response: Response;
   try {
-    response = await fetchWithTimeout(new URL(path, baseUrl(env)), {
-      ...init,
-      headers: {
-        "x-news-protocol": "2",
-        accept: "application/json",
-        authorization: `Bearer ${required(env.NEWS_SIDECAR_TOKEN, "sidecar_token")}`,
-        ...(init.body ? { "content-type": "application/json" } : {}),
-      },
-      redirect: "manual",
-    }, SITES_TIMEOUT_MS, fetcher);
+    response = await fetchWithTimeout(new URL(path, baseUrl(env)), sitesOptions(env, init), SITES_TIMEOUT_MS, fetcher);
   } catch {
     throw new Error("sites_network");
   }
@@ -226,19 +231,54 @@ function metaClass(error: unknown): string {
   return (error.safe.http_status ?? 0) >= 500 ? "meta_http_5xx" : "meta_http_4xx";
 }
 
-class DispatchDenied extends Error {}
+type AuthorizationFailure = {
+  error_class: "sites_authorization_denied" | "sites_authorization_http" |
+    "sites_authorization_invalid" | "sites_authorization_network";
+  http_status: number | null;
+  retryable: boolean;
+};
 
-// This narrows the check-to-send interval. Authority can still change while
-// the response or the external request is in flight.
+class DispatchDenied extends Error {
+  constructor(readonly safe: AuthorizationFailure) { super("sites_authorization_failed"); }
+}
+
+// Never retry this dispatch. A transient failure only permits a later cycle
+// to obtain fresh authorization. Never retain response data or exception text.
 async function authorize(env: Env, fetcher: typeof fetch, lease: string, stage: string, scope: object) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SITES_TIMEOUT_MS);
+  let status: number | null = null;
   try {
-    const response = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
-      method: "POST", body: JSON.stringify({ protocol: 2, action: "authorize", lease_token: lease, stage, ...scope }),
+    const response = await fetcher(new URL("/api/internal/news-sidecar/ingest", baseUrl(env)), sitesOptions(env, {
+      method: "POST", signal: controller.signal,
+      body: JSON.stringify({ protocol: 2, action: "authorize", lease_token: lease, stage, ...scope }),
+    }));
+    status = response.status;
+    if (status !== 200) {
+      throw new DispatchDenied({
+        error_class: [401, 403, 409].includes(status) ? "sites_authorization_denied" : "sites_authorization_http",
+        http_status: status, retryable: status === 408 || status === 429 || status >= 500,
+      });
+    }
+    const body = await response.json() as { status?: unknown; result?: { authorized?: unknown } } | null;
+    if (controller.signal.aborted) throw new RequestTimeout();
+    if (body?.status !== "ok" || typeof body.result?.authorized !== "boolean" ||
+        Object.keys(body).length !== 2 || Object.keys(body.result).length !== 1) {
+      throw new DispatchDenied({ error_class: "sites_authorization_invalid", http_status: status, retryable: false });
+    }
+    if (!body.result.authorized) {
+      throw new DispatchDenied({ error_class: "sites_authorization_denied", http_status: status, retryable: false });
+    }
+  } catch (error) {
+    if (error instanceof DispatchDenied) throw error;
+    const invalid = !controller.signal.aborted && status === 200 && error instanceof SyntaxError;
+    throw new DispatchDenied({
+      error_class: invalid ? "sites_authorization_invalid" : "sites_authorization_network",
+      http_status: status, retryable: !invalid,
     });
-    const body = response.body as { status?: string; result?: { authorized?: boolean } } | null;
-    if (response.status === 200 && body?.status === "ok" && body.result?.authorized === true) return;
-  } catch { /* Network failure is not authorization. */ }
-  throw new DispatchDenied("sites_authorization_failed");
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function taskIdentity(task: PreparedTask) {
