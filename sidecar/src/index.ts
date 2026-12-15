@@ -12,7 +12,7 @@ import {
   GEMINI_NEWS_MODEL,
 } from "../../lib/ai/gemini-contract";
 import { classifyGeminiHttpError, safeGoogleCode, safeGoogleStatus, type GeminiErrorClass } from "../../lib/ai/gemini-error";
-import { supportedClaim } from "../../lib/news/article-evidence";
+import { PublicationHold, supportedClaim } from "../../lib/news/article-evidence";
 import { buildEventKey, enforceAnalysisInvariants, publicClub, unsafeNewsData } from "../../lib/news/rules";
 import type { AIUsage, DraftEvidence, RawPostAnalysis, RawPostAIInput } from "../../lib/news/types";
 import { parseArticleProposal, type NewsField } from "../../lib/news/validation";
@@ -66,7 +66,7 @@ type CycleSourceStatus = {
   provider_code: number | null;
 };
 type CycleProcessingStatus = {
-  output_failure?: OutputFailure;
+  output_failure?: OutputFailure | PublicationHold["reason"];
   output_field?: NewsField;
   status: "completed" | "retryable" | "needs_review";
   stage: "probe" | "analysis" | "assertions" | "events" | "article" | null;
@@ -317,8 +317,9 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
       const seen = new Set<string>();
       for (const draft of drafts) {
         const event = events.get(draft.event_key);
-        if (!event || seen.has(draft.event_key) || !Array.isArray(draft.assertions) ||
-            !draft.assertions.length || unsafeNewsData(draft)) throw new GeminiOutputError("evidence_mismatch");
+        if (!event || seen.has(draft.event_key)) throw new GeminiOutputError("evidence_mismatch", "event_candidates");
+        if (!Array.isArray(draft.assertions) || unsafeNewsData(draft)) throw new GeminiOutputError("evidence_mismatch", "assertions");
+        if (!draft.assertions.length) throw new PublicationHold(event);
         seen.add(draft.event_key);
         const identity = { ...event, to_club: publicClub(event) };
         const allowed = new Set(event.assertion_indexes.flatMap(index => {
@@ -328,13 +329,15 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
         if (draft.assertions.some(a => !allowed.has(a.supported_claim) ||
             typeof a.assertion_id !== "string" || !/^[a-z0-9_-]{1,200}$/iu.test(a.assertion_id) ||
             (a.source !== undefined && a.source !== "433" && a.source !== "fabriziorom") ||
-            (a.current_input !== undefined && typeof a.current_input !== "boolean"))) throw new GeminiOutputError("evidence_mismatch");
+            (a.current_input !== undefined && typeof a.current_input !== "boolean"))) throw new GeminiOutputError("evidence_mismatch", "assertions");
         const article = await gemini(GEMINI_ARTICLE_SYSTEM, articleInput(draft.assertions), GEMINI_ARTICLE_SCHEMA, (value) => {
           const proposal = parseArticleProposal(value);
           const byId = new Map(draft.assertions.map(a => [a.assertion_id, a.supported_claim]));
           const claims = [...new Set(proposal.used_assertion_ids.map(id => byId.get(id)))];
-          if (byId.size !== draft.assertions.length || claims.includes(undefined) ||
-              !claims.includes(proposal.title) || claims.join("") !== proposal.summary) throw new GeminiOutputError("evidence_mismatch");
+          if (byId.size !== draft.assertions.length || claims.includes(undefined))
+            throw new GeminiOutputError("evidence_mismatch", "used_assertion_ids");
+          if (!claims.includes(proposal.title)) throw new GeminiOutputError("evidence_mismatch", "title");
+          if (claims.join("") !== proposal.summary) throw new GeminiOutputError("evidence_mismatch", "summary");
           return proposal;
         }, env, fetcher);
         articles.push({ event_key: draft.event_key, ...article.value, usage: article.usage });
@@ -345,18 +348,18 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
     const safe = error instanceof UpstreamFailure ? error.safe : { error_class: "schema_invalid" as const, retryable: false, http_status: null, google_code: null, google_status: null };
     return { run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: verifiedAnalysis, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage,
       output: error instanceof UpstreamFailure ? error.output :
-        error instanceof GeminiOutputError ? error : undefined };
+        error instanceof GeminiOutputError || error instanceof PublicationHold ? error : undefined };
   }
 }
 
-function processingStatus(error: SafeError | null, stage: CycleProcessingStatus["stage"], output?: GeminiOutputError): CycleProcessingStatus {
+function processingStatus(error: SafeError | null, stage: CycleProcessingStatus["stage"], output?: GeminiOutputError | PublicationHold): CycleProcessingStatus {
   return error
     ? {
         status: error.retryable ? "retryable" : "needs_review",
         stage,
         ...(output ? { output_failure: output.reason } : {}),
         ...(output?.field ? { output_field: output.field } : {}),
-        error_class: error.error_class,
+        error_class: output instanceof PublicationHold ? null : error.error_class,
         retryable: error.retryable,
         http_status: error.http_status,
         google_code: error.google_code,

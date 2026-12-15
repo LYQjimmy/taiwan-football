@@ -200,3 +200,35 @@ for (const [key, [stage, schema]] of Object.entries(enumCases)) {
     check(null, nullable);
   });
 }
+
+test("RUNTIME-05 Events requires a literal null subcategory in both Schema and parser", () => {
+  assert.match(contract.GEMINI_EVENTS_SYSTEM, /subcategory must always be JSON null/i);
+  for (const value of [null, "rumour", "null", "", " ", false, 0, [], {}, undefined]) {
+    const row = analysis();
+    const item = row.event_candidates[0];
+    if (value === undefined) delete item.subcategory;
+    else item.subcategory = value;
+    assert.equal(compiled.EVENTS({ event_candidates: [item] }), value === null);
+    if (value === null) assert.deepEqual(validation.parseRawPostAnalysis(row), row);
+    else assert.throws(() => validation.parseRawPostAnalysis(row), error =>
+      error.field === "subcategory" && error.message === "schema_invalid");
+  }
+});
+
+test("RUNTIME-05 renderer identifies the blocking field without changing the event", async () => {
+  const { renderingBlocker } = await importStandalone("lib/news/article-evidence.ts");
+  const clean = event({ from_club: null, clubs: ["Club B"] });
+  assert.equal(renderingBlocker(clean), null);
+  for (const [field, value] of Object.entries({
+    transfer_fee: { precision: "undisclosed", wording: "fee undisclosed", amount: null,
+      currency: null, base_fee: null, add_ons: null },
+    contract_length: "two years", official_basis: "source_reports_official",
+    subcategory: "legacy", from_club: "Club A", players: ["Player A", "Player B"],
+    competitions: ["League A", "League B"], clubs: ["Club A", "Club B"],
+  })) {
+    const candidate = { ...clean, [field]: value };
+    const before = structuredClone(candidate);
+    assert.equal(renderingBlocker(candidate), field);
+    assert.deepEqual(candidate, before);
+  }
+});

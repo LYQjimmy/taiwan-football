@@ -283,3 +283,27 @@ test("RUNTIME-03 provider object_text requires a string and never treats null as
   assert.equal(status.output_field, "object_text");
   assert.equal(status.output_failure, "data_type");
 });
+
+for (const [value, reason] of [["private-canary", "business_rule"], ["null", "business_rule"],
+  ["", "business_rule"], [false, "data_type"], [undefined, "data_type"]]) {
+  test("RUNTIME-05 both adapters reject an invalid second event subcategory " + JSON.stringify(value), async t => {
+    const response = { event_candidates: [event, { ...event, subcategory: value }] };
+    const replies = [decision, { assertions: [claim] }, response];
+    t.mock.method(globalThis, "fetch", async () => Response.json(signed(replies.shift())));
+    await assert.rejects(new GeminiProvider().analyzeRawPost(input), error => {
+      assert.equal(error.persistedClass(), "schema_invalid:http_200:" + reason + ":subcategory");
+      assert.equal(error.retryable, false);
+      assert.doesNotMatch(JSON.stringify(error), /canary/);
+      return true;
+    });
+    const { status, final } = await cycle(() => Response.json(signed({ assertions: [claim] })), response);
+    assert.equal(status.stage, "events");
+    assert.equal(status.output_failure, reason);
+    assert.equal(status.output_field, "subcategory");
+    assert.equal(status.http_status, 200);
+    assert.equal(status.retryable, false);
+    assert.equal(final.results[0].analysis, null);
+    assert.deepEqual(final.results[0].articles, []);
+    assert.doesNotMatch(JSON.stringify(final), /canary|subcategory|output_field/);
+  });
+}

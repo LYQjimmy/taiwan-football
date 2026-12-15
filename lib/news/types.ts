@@ -33,7 +33,7 @@ export type SourceAssertionProposal = {
 
 export type EventCandidateProposal = {
   category: NewsCategory;
-  subcategory: string | null;
+  subcategory: null;
   players: string[];
   clubs: string[];
   competitions: string[];

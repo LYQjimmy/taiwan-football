@@ -1671,8 +1671,20 @@ async function race(t, count = 1) {
     "news_events", "event_sources", "news_articles", "article_revisions", "article_evidence"].map(name =>
       db.prepare("SELECT * FROM " + name + " ORDER BY rowid").all());
   const advance = () => t.mock.timers.tick(660_000);
-  return { db, owner, prepare, post, draft, local, state, advance, ingest };
+  return { db, owner, prepare, post, draft, local, state, advance, ingest, analysis };
 }
+
+test("RUNTIME-05 Sites rejects a legacy Sidecar subcategory before staging evidence or results", async t => {
+  const { owner, state, analysis } = await race(t);
+  const before = state();
+  analysis.event_candidates[0].subcategory = "private-canary";
+  for (const send of [owner.evidence, () => owner.finish([])]) {
+    const response = await send();
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "schema_invalid" });
+    assert.deepEqual(state(), before);
+  }
+});
 
 function interleave(db, pattern, before, after) {
   const binding = d1(db);
@@ -2066,14 +2078,20 @@ test("runtime Miniflare D1 keeps invalid signed assertions in review without sto
   assert.deepEqual((await db.prepare("PRAGMA foreign_key_check").all()).results, []);
 });
 
-for (const route of ["site", "sidecar"]) for (const mode of ["no_fee", "uncited_fee", "cited_fee"]) {
-  test("RUNTIME-03/04 Miniflare D1 full " + route + " " + mode, async t => {
+for (const route of ["site", "sidecar"]) for (const mode of [
+  "no_fee", "uncited_fee", "cited_fee", "subcategory", "contract_length", "from_club",
+  "unsupported_frame", "bad_title", "bad_summary", "foreign_id",
+]) {
+  test("RUNTIME-03/04/05 Miniflare D1 full " + route + " " + mode, async t => {
     const database = await runtimeDatabase(t);
     const sentence = "Player A could join Club B.";
-    const caption = mode === "cited_fee" ? sentence + " The fee is €20m." : sentence;
+    const caption = sentence + ({
+      cited_fee: " The fee is €20m.", contract_length: " The contract is for two years.",
+      from_club: " Player A is currently at Club C.",
+    }[mode] ?? "");
     const post = { id: "synthetic", caption, media_type: "IMAGE",
       permalink: "https://www.instagram.com/p/synthetic/", timestamp: "2026-08-09T13:00:00Z" };
-    const fee = mode === "no_fee" ? null :
+    const fee = !["uncited_fee", "cited_fee"].includes(mode) ? null :
       { precision: "exact", amount: 20, currency: "EUR", base_fee: null, add_ons: null, wording: "€20m" };
     const calls = [];
     const fetcher = async (url, init) => {
@@ -2094,21 +2112,32 @@ for (const route of ["site", "sidecar"]) for (const mode of ["no_fee", "uncited_
       if (fields.ok) value = { ok: true };
       else if (fields.decision) value = { decision: "keep", reason_codes: ["transfer_report"] };
       else if (fields.assertions) value = { assertions: [{ assertion_type: "transfer", subject_text: "Player A",
-        predicate: "could_join", object_text: "Club B", modality: "possible", evidence_excerpt: caption, confidence: 0.9 }] };
-      else if (fields.event_candidates) value = { event_candidates: [{ category: "transfer", subcategory: null,
-        players: ["Player A"], clubs: ["Club B"], competitions: [], from_club: null, to_club: "Club B",
+        predicate: mode === "unsupported_frame" ? "completed_transfer" : "could_join",
+        object_text: "Club B", modality: "possible", evidence_excerpt: caption, confidence: 0.9 }] };
+      else if (fields.event_candidates) value = { event_candidates: [{ category: "transfer",
+        subcategory: mode === "subcategory" ? "private-canary" : null,
+        players: ["Player A"], clubs: ["Club B"], competitions: [],
+        from_club: mode === "from_club" ? "Club C" : null, to_club: "Club B",
         transfer_status: "rumour", bid_status: "none", transfer_outcome: "pending", agreement_scope: null,
-        official_basis: null, transfer_fee: fee, contract_length: null, event_proposition: sentence, assertion_indexes: [0] }] };
+        official_basis: null, transfer_fee: fee, contract_length: mode === "contract_length" ? "two years" : null,
+        event_proposition: sentence, assertion_indexes: [0] }] };
       else {
         const [citation] = JSON.parse(body.contents[0].parts[0].text).assertions;
-        value = { title: citation.supported_claim, summary: citation.supported_claim, used_assertion_ids: [citation.assertion_id] };
+        value = {
+          title: mode === "bad_title" ? "private-canary" : citation.supported_claim,
+          summary: mode === "bad_summary" ? "private-canary" : citation.supported_claim,
+          used_assertion_ids: [mode === "foreign_id" ? "foreign-canary" : citation.assertion_id],
+        };
       }
-      assert.ok(ajv.validate(schema, value), ajv.errorsText());
+      // Deliberately deliver the out-of-schema reply too. A mock assertion thrown
+      // inside fetch would be caught as a network failure by the adapter.
+      schemaResults.push(ajv.validate(schema, value));
       return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [
         { thought: true, text: "thought-canary" }, { text: JSON.stringify(value), thoughtSignature: "synthetic-canary" },
       ] } }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 } });
     };
     const ajv = new Ajv();
+    const schemaResults = [];
     let summary;
     if (route === "site") {
       const raw = await siteModule("lib/raw-posts.server.ts");
@@ -2129,10 +2158,42 @@ for (const route of ["site", "sidecar"]) for (const mode of ["no_fee", "uncited_
     const publish = mode === "no_fee";
     const expected = ["decision", "assertions", "event_candidates"];
     if (route === "sidecar") expected.unshift("ok");
-    if (publish) expected.push("title");
+    const articleField = { bad_title: "title", bad_summary: "summary", foreign_id: "used_assertion_ids" }[mode];
+    if (publish || articleField) expected.push("title");
     assert.deepEqual(calls, expected);
+    assert.deepEqual(schemaResults, expected.map(k => !(k === "event_candidates" && mode === "subcategory")));
     assert.equal(summary.succeeded, Number(publish));
-    const run = await database.prepare("SELECT status,input_tokens,output_tokens,error_class FROM processing_runs").first();
+    const run = await database.prepare("SELECT status,input_tokens,output_tokens,error_class,retry_count FROM processing_runs").first();
+    assert.equal(run.retry_count, 0);
+    if (mode === "subcategory" || articleField) {
+      const reason = articleField ? "evidence_mismatch" : "business_rule";
+      const field = articleField ?? "subcategory";
+      if (route === "site") {
+        assert.equal(run.error_class, "schema_invalid:" + (articleField ? "" : "http_200:") + reason + ":" + field);
+      } else {
+        const status = summary.processing[0];
+        assert.equal(status.stage, articleField ? "article" : "events");
+        assert.equal(status.output_field, field);
+        assert.equal(status.output_failure, reason);
+        assert.equal(status.http_status, 200);
+        assert.equal(status.retryable, false);
+      }
+      if (!articleField) for (const table of ["news_events", "source_assertions"]) {
+        assert.equal(await database.prepare("SELECT count(*) AS n FROM " + table).first("n"), 0);
+      }
+    }
+    if (mode === "from_club" || mode === "unsupported_frame") {
+      const field = mode === "from_club" ? "from_club" : "assertions";
+      assert.equal(run.error_class, "publication_hold:" + field);
+      if (mode === "from_club") assert.equal(await database.prepare("SELECT from_club_text FROM news_events").first("from_club_text"), "Club C");
+      if (route === "sidecar") {
+        const status = summary.processing[0];
+        assert.equal(status.output_failure, "publication_hold");
+        assert.equal(status.error_class, null);
+        assert.equal(status.output_field, field);
+        assert.equal(status.http_status, null);
+      }
+    }
     assert.equal(run.status, publish ? "succeeded" : "needs_review");
     if (route === "site" && publish) assert.deepEqual([run.input_tokens, run.output_tokens], [16, 20]);
     if (mode === "uncited_fee") {
@@ -2143,13 +2204,19 @@ for (const route of ["site", "sidecar"]) for (const mode of ["no_fee", "uncited_
         assert.doesNotMatch(run.error_class, /transfer_fee/);
       }
     }
-    if (mode === "cited_fee") assert.equal(run.error_class, null);
+    if (mode === "cited_fee" || mode === "contract_length") {
+      assert.equal(run.error_class, null);
+      assert.equal(await database.prepare("SELECT review_state FROM news_events").first("review_state"), "needs_review");
+    }
     const evidence = await database.prepare(`SELECT s.evidence_excerpt,r.title,r.summary FROM article_evidence e
       JOIN source_assertions s ON s.assertion_id=e.assertion_id
       JOIN article_revisions r ON r.article_revision_id=e.article_revision_id
       JOIN news_articles a ON a.article_id=r.article_id WHERE a.article_status='published'`).all();
     assert.equal(evidence.results.length, Number(publish));
-    if (publish) assert.equal(evidence.results[0].evidence_excerpt, caption);
+    if (publish) {
+      assert.deepEqual(evidence.results[0], { evidence_excerpt: caption, title: "Player A 可能加盟 Club B。", summary: "Player A 可能加盟 Club B。" });
+      assert.equal(await database.prepare("SELECT subcategory FROM news_events").first("subcategory"), null);
+    }
     assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM news_articles").first("n"), Number(publish));
     assert.doesNotMatch(JSON.stringify([run, summary, evidence.results]), /canary|€20m/);
     assert.deepEqual((await database.prepare("PRAGMA foreign_key_check").all()).results, []);

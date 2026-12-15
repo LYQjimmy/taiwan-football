@@ -5,9 +5,10 @@ import {
   type Claim, type Lease,
 } from "./write-fence.server";
 import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, type CitationOrigin } from "./public-snapshot";
-import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, qualifiedExcerpt, supportedClaim } from "./article-evidence";
+import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, PublicationHold, qualifiedExcerpt, renderingBlocker, supportedClaim } from "./article-evidence";
 
 import { PENDING_ARTICLE, PUBLIC_EVENT, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
+import type { NewsField } from "./validation";
 import { getD1 } from "../../db";
 import { AIProviderError, GeminiProvider } from "../ai/gemini.server";
 import {
@@ -387,10 +388,7 @@ async function stageEvent(database: D1Database, writes: D1PreparedStatement[], r
 }
 
 async function eventEvidence(database: D1Database, eventId: string, event: EventCandidateProposal, revisionId: string, selected: AssertionForArticle[]) {
-  // The current renderer cannot establish monetary, duration or official claims.
-  if (event.transfer_fee || event.contract_length || event.official_basis || event.subcategory ||
-      event.from_club || event.players.length > 1 || event.competitions.length > 1 ||
-      event.clubs.some(club => club !== publicClub(event))) return [];
+  if (renderingBlocker(event)) return [];
   const approvedIds = new Set(selected.map(a => a.assertion_id));
   const rows = await database.prepare(`SELECT s.assertion_id,s.subject_text,s.predicate,s.object_text,s.modality,s.evidence_excerpt,s.source,
     ${citationOrigin} origin_json,v.caption_raw ${evidenceRelations} WHERE es.event_id=? AND ${eligibleEvidence}`)
@@ -409,9 +407,13 @@ async function eventEvidence(database: D1Database, eventId: string, event: Event
   return evidence.filter(a => currentClaims.has(a.draft.supported_claim));
 }
 
+function evidenceMismatch(outputField: NewsField) {
+  return new AIProviderError("schema_invalid", false, { outputFailure: "evidence_mismatch", outputField });
+}
+
 async function planArticle(database: D1Database, writes: D1PreparedStatement[], row: PendingRevision, previous: ExistingEvent | null, material: boolean, eventId: string, event: EventCandidateProposal, selected: AssertionForArticle[], provider: AIProvider): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
   const assertions = await eventEvidence(database, eventId, event, row.revision_id, selected);
-  if (!assertions.length) throw new AIProviderError("schema_invalid", false);
+  if (!assertions.length) throw new PublicationHold(event);
   // Keep the validation snapshot independent of any mutations by a provider.
   const proposal = await provider.writeArticle({
     event: { ...event, assertion_indexes: [], event_proposition: assertions.map(a => a.draft.supported_claim).join("") },
@@ -422,19 +424,20 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
   const byId = new Map(assertions.map(({ draft, origin, facts }) => [draft.assertion_id, { ...draft, origin, facts }]));
   const used = ids.map(id => byId.get(id));
   if (!ids.length || ids.length > 30 || new Set(ids).size !== ids.length ||
-    used.some(a => !a) || ((!previous || material) && !used.some(a => a?.current_input))) throw new AIProviderError("schema_invalid", false);
+    used.some(a => !a) || ((!previous || material) && !used.some(a => a?.current_input))) throw evidenceMismatch("used_assertion_ids");
   const claims = [...new Set(ids.map(id => byId.get(id)!.supported_claim))];
   const facts = citedFacts(event.category, ids.map(id => byId.get(id)!.facts));
-  if (!facts || !claims.includes(proposal.value.title) || proposal.value.summary !== claims.join("") ||
-      (event.transfer_outcome && event.transfer_outcome !== facts.transfer_outcome) ||
-      (event.bid_status && event.bid_status !== "none" && event.bid_status !== facts.bid_status) ||
-      (event.agreement_scope && event.agreement_scope !== "unknown" && event.agreement_scope !== facts.agreement_scope)) {
-    throw new AIProviderError("schema_invalid", false);
-  }
+  if (!facts) throw evidenceMismatch("used_assertion_ids");
+  if (!claims.includes(proposal.value.title)) throw evidenceMismatch("title");
+  if (proposal.value.summary !== claims.join("")) throw evidenceMismatch("summary");
+  if (event.transfer_outcome && event.transfer_outcome !== facts.transfer_outcome) throw evidenceMismatch("transfer_outcome");
+  if (event.bid_status && event.bid_status !== "none" && event.bid_status !== facts.bid_status) throw evidenceMismatch("bid_status");
+  if (event.agreement_scope && event.agreement_scope !== "unknown" && event.agreement_scope !== facts.agreement_scope)
+    throw evidenceMismatch("agreement_scope");
   const verified = { ...event, ...facts };
   const currentUsed = selected.filter(a => ids.includes(a.assertion_id));
   if (currentUsed.length && assessPublication(previous, verified, row.source_published_at, currentUsed, row.caption_raw ?? "").action !== "publish")
-    throw new AIProviderError("schema_invalid", false);
+    throw evidenceMismatch("used_assertion_ids");
   const progress = retainedProgress(previous, verified);
   const retained = {
     bid: !facts.bid_status && previous?.bid_status ? previous.bid_status : undefined,
@@ -616,7 +619,8 @@ export async function processRevision(database: D1Database, row: PendingRevision
       return;
     }
     await markRun(database, row, claim, "needs_review", {
-      errorClass: error instanceof AIProviderError ? error.persistedClass() : "pipeline_error",
+      errorClass: error instanceof PublicationHold ? "publication_hold:" + error.field :
+        error instanceof AIProviderError ? error.persistedClass() : "pipeline_error",
       retryCount: claim.retryCount,
     });
     summary.needsReview += 1;

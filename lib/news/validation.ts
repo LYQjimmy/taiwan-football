@@ -83,6 +83,11 @@ function transferFee(value: unknown): TransferFee {
 
 function eventCandidate(value: unknown): EventCandidateProposal {
   const row = object(value, "event_candidates");
+  // Reserved in V1. Reject the entire proposal, including at Sidecar ingest.
+  if (row.subcategory !== null) {
+    if (typeof row.subcategory !== "string") throw new NewsTypeError("subcategory");
+    throw new NewsFieldError("subcategory");
+  }
   const indexes = row.assertion_indexes;
   if (!Array.isArray(indexes) || indexes.some(item => typeof item !== "number")) throw new NewsTypeError("assertion_indexes");
   if (new Set(indexes).size !== indexes.length || indexes.some(index => !Number.isInteger(index) || index < 0)) {
@@ -90,7 +95,7 @@ function eventCandidate(value: unknown): EventCandidateProposal {
   }
   return {
     category: enumValue(row.category, "category", values.category),
-    subcategory: nullableString(row.subcategory, "subcategory", 100),
+    subcategory: row.subcategory,
     players: stringArray(row.players, "players"),
     clubs: stringArray(row.clubs, "clubs"),
     competitions: stringArray(row.competitions, "competitions"),
