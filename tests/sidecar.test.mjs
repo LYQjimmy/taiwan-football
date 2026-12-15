@@ -1,3 +1,4 @@
+import Ajv from "ajv";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -22,7 +23,7 @@ async function migrations(limit = Infinity) {
     const name = tag + ".sql";
     database.exec((await readFile(path.join(root, "drizzle", name), "utf8")).replaceAll("--> statement-breakpoint", ""));
   }
-  for (const source of ["433","fabriziorom"]) for(const purpose of ["grant","access","model"]) database.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?, 'mock', '2099-01-01', 'mock')").run("news-"+purpose+":"+source);
+  for (const source of ["433","fabriziorom"]) for(const purpose of ["grant","access","model"]) database.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?, 'mock', '2099-01-01T00:00:00.000Z', 'mock')").run("news-"+purpose+":"+source);
   return database;
 }
 
@@ -1322,7 +1323,7 @@ async function interceptedPublication(t, route, attack, interrupt) {
     VALUES ('p','fabriziorom','synthetic',?,'IMAGE',?,?,?, ?,0,'hash','v')`).run(caption, link, at, at, at);
   db.prepare(`INSERT INTO raw_post_revisions (revision_id,raw_post_id,revision_number,content_hash,caption_raw,
     media_type,source_permalink,source_published_at,observed_at) VALUES ('v','p',1,'hash',?,'IMAGE',?,?,?)`).run(caption, link, at, at);
-  db.exec("INSERT INTO raw_post_observations VALUES ('obs','p','v',1,'op','content','now'); UPDATE raw_posts SET current_observation_id='obs' WHERE raw_post_id='p'; INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('news-observation:obs','mock','now','2099')");
+  db.exec("INSERT INTO raw_post_observations VALUES ('obs','p','v',1,'op','content','now'); UPDATE raw_posts SET current_observation_id='obs' WHERE raw_post_id='p'; INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('news-observation:obs','mock','now','2099-01-01T00:00:00.000Z')");
   db.exec("INSERT INTO pipeline_health(pipeline_name,last_success_at) VALUES ('gemini-sidecar-probe','ok')");
   const analysis = {
     decision: "keep", reason_codes: ["transfer_report"],
@@ -1388,9 +1389,7 @@ async function interceptedPublication(t, route, attack, interrupt) {
         response = {ok:true};
       } else if (fields.decision) {
         calls.push("analysis");
-        // Site adapter expects a complete analysis even though its advertised
-        // schema requests a decision only (audit I, outside this test).
-        response = route === "site" ? analysis : { decision: "keep", reason_codes: [] };
+        response = { decision: analysis.decision, reason_codes: analysis.reason_codes };
       } else if (fields.assertions) {
         calls.push("assertions");
         response = { assertions: analysis.assertions };
@@ -1457,10 +1456,10 @@ async function interceptedPublication(t, route, attack, interrupt) {
   const expected = route === "site" ? [] : ["state", "meta", "meta", "prepare"];
   if (!captions[attack]) {
     expected.push("analysis");
-    if (route === "sidecar" && !["invalid", "missing"].includes(attack)) {
+    if (!["invalid", "missing"].includes(attack)) {
       expected.push("assertions");
       if (attack !== "predicate") expected.push("events");
-      if (!["predicate", "event"].includes(attack)) expected.push("evidence");
+      if (route === "sidecar" && !["predicate", "event"].includes(attack)) expected.push("evidence");
     }
     if (!["predicate", "event", "draft", "unbound", "invalid", "missing"].includes(attack)) expected.push("article");
   }
@@ -1697,6 +1696,7 @@ async function race(t, count = 1) {
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 7, 16) });
   db.function("strftime", { varargs: true }, (format, value, modifier) => {
     assert.equal(format, "%Y-%m-%dT%H:%M:%fZ");
+    if (modifier === "+0 seconds") return Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
     assert.equal(value, "now");
     return new Date(Date.now() + (modifier === "+270 seconds" ? 270_000 : modifier === "-10 minutes" ? -600_000 : 0)).toISOString();
   });
@@ -1751,13 +1751,25 @@ async function race(t, count = 1) {
 async function siteObservation(db,binding,input) {
   const raw=await siteModule("lib/raw-posts.server.ts");
   const lease={name:"news-fetch:"+input.source,owner:crypto.randomUUID()};
-  db.prepare("INSERT OR REPLACE INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?,?,'2099','now')").run(lease.name,lease.owner);
+  db.prepare("INSERT OR REPLACE INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?,?,'2099-01-01T00:00:00.000Z','now')").run(lease.name,lease.owner);
   try {
     return await raw.upsertRawPosts([input],{database:binding,lease,fetchId:crypto.randomUUID(),guards:()=>[]});
   } finally {
     db.prepare("DELETE FROM pipeline_leases WHERE lease_name=? AND owner_token=?").run(lease.name,lease.owner);
   }
 }
+
+test("RUNTIME-05 Sites rejects a legacy Sidecar subcategory before staging evidence or results", async t => {
+  const { owner, state, analysis } = await race(t);
+  const before = state();
+  analysis.event_candidates[0].subcategory = "private-canary";
+  for (const send of [owner.evidence, () => owner.finish([])]) {
+    const response = await send();
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "schema_invalid" });
+    assert.deepEqual(state(), before);
+  }
+});
 
 function interleave(db, pattern, before, after) {
   const binding = d1(db);
@@ -2110,7 +2122,7 @@ async function fixture(t) {
 }
 function admin(db) {
   const owner=crypto.randomUUID();
-  db.prepare("INSERT OR REPLACE INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('news-admin',?,'now','2099')").run(owner);
+  db.prepare("INSERT OR REPLACE INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('news-admin',?,'now','2099-01-01T00:00:00.000Z')").run(owner);
   return {name:"news-admin",owner};
 }
 async function head(db,post="fixture_0") {
@@ -2202,7 +2214,7 @@ for(const mode of ["observation","generation","both"]) test("P5-G03 stale "+mode
 test("P5-G04 source mutex, lease handoff, parallel first write and stale fetch",async t=>{
   const {db,advance}=await race(t,0);
   const fetch=await siteModule("lib/news/fetch.server.ts");
-  db.exec("INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('site','site','now','2099')");
+  db.exec("INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('site','site','now','2099-01-01T00:00:00.000Z')");
   await assert.rejects(fetch.beginFetch(d1(db),{name:"site",owner:"site"},2));
   advance();
   const left=await requestFor(db,[synthetic(1)]);
@@ -2586,7 +2598,7 @@ function mockSync(db) {
 test("P5-G01 P5-D04 site mock sync enforces separate access, processing and publication capabilities",async t=>{
   const db=await fixture(t),sync=await siteModule("lib/news/sync.server.ts");
   const options=mockSync(db);
-  const toggle=(key,expire)=>db.prepare("UPDATE pipeline_leases SET expires_at=? WHERE lease_name=?").run(expire?"2000":"2099","news-"+key+":fabriziorom");
+  const toggle=(key,expire)=>db.prepare("UPDATE pipeline_leases SET expires_at=? WHERE lease_name=?").run(expire?"2000":"2099-01-01T00:00:00.000Z","news-"+key+":fabriziorom");
   toggle("access",true);
   await assert.rejects(sync.runNewsSync(options));
   assert.deepEqual(options.calls,[]);
@@ -2709,7 +2721,7 @@ test("P5-D09 unresolved current counterevidence cannot be approved or become sup
 // Review #22. The mock source has distinct, non-reusable grant generations.
 function grantB(db,source="fabriziorom") {
   for (const purpose of ["grant","access","model"]) db.prepare(`INSERT OR REPLACE INTO pipeline_leases
-    (lease_name,owner_token,acquired_at,expires_at) VALUES (?,'grant-B','now','2099')`).run("news-"+purpose+":"+source);
+    (lease_name,owner_token,acquired_at,expires_at) VALUES (?,'grant-B','now','2099-01-01T00:00:00.000Z')`).run("news-"+purpose+":"+source);
 }
 
 for (const route of ["site","sidecar"]) for (const loss of ["removed","expired"]) {
@@ -2774,7 +2786,7 @@ test("P5-R01 replacing only the secondary source grant hides the entire edition"
 
 for(const route of ["site","sidecar"]) {
   const prefix=route==="site"?[]:["meta","meta"];
-  const stages=route==="site"?["analysis"]:["analysis","assertions","events"];
+  const stages=["analysis","assertions","events"];
   for(const [name,change] of [
     ["revoked",db=>db.exec("DELETE FROM pipeline_leases WHERE lease_name='news-grant:fabriziorom'")],
     ["generation",db=>grantB(db)],
@@ -2821,4 +2833,407 @@ for(const route of ["site","sidecar"]) for(const [loss,change] of [
   await assert.rejects(sync.runNewsSync({database:d1(db),maxPages:2}));
   assert.deepEqual(requests,["graph.facebook.com"]);
   assert.equal(count(db,"raw_posts"),0);
+});
+
+async function runtimeDatabase(t) {
+  const { Miniflare } = await import("miniflare");
+  const mf = new Miniflare({
+    modules: true, script: "export default { fetch() { return new Response(null) } }",
+    d1Databases: ["DB"], d1Persist: false,
+    outboundService() { throw new Error("unexpected network"); },
+  });
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB");
+  const { entries } = JSON.parse(await readFile(path.join(root, "drizzle/meta/_journal.json"), "utf8"));
+  for (const { tag } of entries) {
+    const sql = await readFile(path.join(root, "drizzle", tag + ".sql"), "utf8");
+    await db.batch(sql.split("--> statement-breakpoint").map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
+  }
+  for (const source of ["433", "fabriziorom"]) for (const purpose of ["grant", "access", "model"]) {
+    await db.prepare("INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES (?,'mock','now','2099-01-01T00:00:00.000Z')")
+      .bind("news-"+purpose+":"+source).run();
+  }
+  return db;
+}
+
+test("runtime Miniflare D1 keeps invalid signed assertions in review without storing diagnostics", async t => {
+  const { runScheduledCycle } = await import("../sidecar/.wrangler/sidecar-compiled/index.js");
+  const db = await runtimeDatabase(t);
+  const post = { id: "synthetic", media_type: "IMAGE", caption: "Player A could join Club B.",
+    permalink: "https://www.instagram.com/p/synthetic/", timestamp: "2026-08-09T13:00:00Z" };
+  const result = await runScheduledCycle({
+    SITES_INTERNAL_BASE_URL: productionUrl, NEWS_SIDECAR_TOKEN: token,
+    META_GRAPH_VERSION: "v23.0", META_PAGE_ACCESS_TOKEN: "synthetic",
+    META_IG_BUSINESS_ACCOUNT_ID: "123456", GEMINI_API_KEY: "synthetic",
+  }, async (url, init) => {
+    const u = new URL(url);
+    const body = init.body && JSON.parse(init.body);
+    if (u.origin === productionUrl) {
+      return call(null, u.pathname, { method: init.method, auth: init.headers.authorization.slice(7), body, binding: db });
+    }
+    if (u.hostname === "graph.facebook.com") {
+      const data = u.searchParams.get("fields").includes("username(fabriziorom)") ? [post] : [];
+      return Response.json({ business_discovery: { media: { data } } });
+    }
+    assert.equal(u.hostname, "generativelanguage.googleapis.com");
+    const fields = body.generationConfig.responseJsonSchema.properties;
+    const value = fields.ok ? { ok: true } : fields.decision ? { decision: "keep", reason_codes: [] }
+      : { assertions: "invalid-data-canary" };
+    return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [
+      { text: JSON.stringify(value), thoughtSignature: "synthetic-canary" },
+    ] } }] });
+  });
+  assert.equal(result.succeeded, 0);
+  assert.equal(result.processing[0].stage, "assertions");
+  assert.equal(result.processing[0].output_failure, "data_type");
+  const run = await db.prepare("SELECT * FROM processing_runs").first();
+  assert.equal(run.status, "needs_review");
+  assert.equal(run.retry_count, 0);
+  assert.doesNotMatch(JSON.stringify({ run, result }), /canary/);
+  assert.doesNotMatch(JSON.stringify(run), /data_type/);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM news_articles").first("n"), 0);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM source_assertions").first("n"), 0);
+  assert.deepEqual((await db.prepare("PRAGMA foreign_key_check").all()).results, []);
+});
+
+for (const route of ["site", "sidecar"]) for (const mode of [
+  "no_fee", "uncited_fee", "cited_fee", "subcategory", "contract_length", "from_club",
+  "unsupported_frame", "bad_title", "bad_summary", "foreign_id",
+  "stream", "malformed", "purge", "purge_after_assertions", "revised", "expired", "revoked",
+]) {
+  test("RUNTIME-03/04/05/06 Miniflare D1 full " + route + " " + mode, async t => {
+    const database = await runtimeDatabase(t);
+    const cutAt = { purge: "decision", purge_after_assertions: "assertions",
+      revised: "decision", expired: "decision", revoked: "assertions" }[mode];
+    let interrupted = false;
+    const write = (sql, ...params) => database.prepare(sql).bind(...params).run();
+    const sentence = "Player A could join Club B.";
+    const caption = sentence + ({
+      cited_fee: " The fee is €20m.", contract_length: " The contract is for two years.",
+      from_club: " Player A is currently at Club C.",
+    }[mode] ?? "");
+    const post = { id: "synthetic", caption, media_type: "IMAGE",
+      permalink: "https://www.instagram.com/p/synthetic/", timestamp: "2026-08-09T13:00:00Z" };
+    const fee = !["uncited_fee", "cited_fee"].includes(mode) ? null :
+      { precision: "exact", amount: 20, currency: "EUR", base_fee: null, add_ons: null, wording: "€20m" };
+    const calls = [];
+    const fetcher = async (url, init) => {
+      const u = new URL(url);
+      const body = init.body && JSON.parse(init.body);
+      if (route === "sidecar" && u.origin === productionUrl) {
+        return call(null, u.pathname, { method: init.method, auth: init.headers.authorization.slice(7), body, binding: database });
+      }
+      if (route === "sidecar" && u.hostname === "graph.facebook.com") {
+        const data = u.searchParams.get("fields").includes("username(fabriziorom)") ? [post] : [];
+        return Response.json({ business_discovery: { media: { data } } });
+      }
+      assert.equal(u.href, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent");
+      const schema = body.generationConfig.responseJsonSchema;
+      const fields = schema.properties;
+      calls.push(Object.keys(fields)[0]);
+      if (fields.decision && mode === "stream") {
+        return new Response(new ReadableStream({ start(controller) {
+          controller.error(new TypeError("private-canary"));
+        } }), { status: 200 });
+      }
+      if (fields.decision && mode === "malformed") return new Response("{", { status: 200 });
+      if (cutAt && fields[cutAt]) {
+        // Execute the cut while the upstream request is in flight. Check the
+        // mutation again outside fetch so transport handling cannot mask it.
+        const source = "fabriziorom";
+        const raw = await siteModule("lib/raw-posts.server.ts");
+        if (mode.startsWith("purge")) {
+          const authority = { name: "news-admin", owner: crypto.randomUUID() };
+          const operation = crypto.randomUUID();
+          await write("INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES (?,?,'now','2099-01-01T00:00:00.000Z')", authority.name, authority.owner);
+          await (await observationModule()).revokeSource(database, source, "mock", operation, authority);
+          const observationId = await database.prepare("SELECT current_observation_id FROM raw_posts").first("current_observation_id");
+          interrupted = await raw.purgeMetaPlatformPost(source, post.id, {
+            database, authority, operation, observationId, eventIds: [],
+          });
+        } else if (mode === "revised") {
+          const lease = { name: "news-fetch:" + source, owner: crypto.randomUUID() };
+          await write("INSERT OR REPLACE INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES (?,?,'now','2099-01-01T00:00:00.000Z')", lease.name, lease.owner);
+          const [result] = await raw.upsertRawPosts([{ ...post, source, caption: "Revised post." }],
+            { database, lease, fetchId: crypto.randomUUID(), guards: () => [] });
+          interrupted = result.revised;
+        } else {
+          const result = await write(mode === "expired"
+            ? "UPDATE pipeline_leases SET expires_at='2000-01-01T00:00:00.000Z' WHERE lease_name LIKE 'news-task:%'"
+            : "DELETE FROM pipeline_leases WHERE lease_name='news-model:fabriziorom'");
+          interrupted = result.meta.changes === 1;
+        }
+      }
+      let value;
+      if (fields.ok) value = { ok: true };
+      else if (fields.decision) value = { decision: "keep", reason_codes: ["transfer_report"] };
+      else if (fields.assertions) value = { assertions: [{ assertion_type: "transfer", subject_text: "Player A",
+        predicate: mode === "unsupported_frame" ? "completed_transfer" : "could_join",
+        object_text: "Club B", modality: "possible", evidence_excerpt: caption, confidence: 0.9 }] };
+      else if (fields.event_candidates) value = { event_candidates: [{ category: "transfer",
+        subcategory: mode === "subcategory" ? "private-canary" : null,
+        players: ["Player A"], clubs: ["Club B"], competitions: [],
+        from_club: mode === "from_club" ? "Club C" : null, to_club: "Club B",
+        transfer_status: "rumour", bid_status: "none", transfer_outcome: "pending", agreement_scope: null,
+        official_basis: null, transfer_fee: fee, contract_length: mode === "contract_length" ? "two years" : null,
+        event_proposition: sentence, assertion_indexes: [0] }] };
+      else {
+        const [citation] = JSON.parse(body.contents[0].parts[0].text).assertions;
+        value = {
+          title: mode === "bad_title" ? "private-canary" : citation.supported_claim,
+          summary: mode === "bad_summary" ? "private-canary" : citation.supported_claim,
+          used_assertion_ids: [mode === "foreign_id" ? "foreign-canary" : citation.assertion_id],
+        };
+      }
+      // Deliberately deliver the out-of-schema reply too. A mock assertion thrown
+      // inside fetch would be caught as a network failure by the adapter.
+      schemaResults.push(ajv.validate(schema, value));
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [
+        { thought: true, text: "thought-canary" }, { text: JSON.stringify(value), thoughtSignature: "synthetic-canary" },
+      ] } }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 } });
+    };
+    const ajv = new Ajv();
+    const schemaResults = [];
+    let summary;
+    if (route === "site") {
+      const raw = await siteModule("lib/raw-posts.server.ts");
+      const { processPendingNews } = await sitePipeline();
+      const lease = { name: "news-fetch:fabriziorom", owner: crypto.randomUUID() };
+      await database.prepare("INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES (?,?,'now','2099-01-01T00:00:00.000Z')").bind(lease.name, lease.owner).run();
+      await raw.upsertRawPosts([{ source: "fabriziorom", ...post }], { database, lease, fetchId: crypto.randomUUID(), guards: () => [] });
+      t.mock.method(globalThis, "fetch", fetcher);
+      summary = await processPendingNews({ database });
+    } else {
+      const { runScheduledCycle } = await import("../sidecar/.wrangler/sidecar-compiled/index.js");
+      const cycle = runScheduledCycle({
+        SITES_INTERNAL_BASE_URL: productionUrl, NEWS_SIDECAR_TOKEN: token,
+        META_GRAPH_VERSION: "v23.0", META_PAGE_ACCESS_TOKEN: "synthetic",
+        META_IG_BUSINESS_ACCOUNT_ID: "123456", GEMINI_API_KEY: "synthetic",
+      }, fetcher);
+      if (cutAt) await assert.rejects(cycle, /sites_authorization_failed/);
+      else summary = await cycle;
+    }
+    if (cutAt || mode === "stream" || mode === "malformed") {
+      const expected = route === "site" ? ["decision"] : ["ok", "decision"];
+      if (cutAt === "assertions") expected.push("assertions");
+      assert.deepEqual(calls, expected);
+      const count = table => database.prepare("SELECT COUNT(*) AS n FROM " + table).first("n");
+      for (const table of ["news_articles", "article_revisions", "article_evidence", "source_assertions",
+        "processing_runs WHERE status='succeeded'", "raw_posts WHERE processed=1"]) assert.equal(await count(table), 0);
+      assert.deepEqual((await database.prepare("PRAGMA foreign_key_check").all()).results, []);
+      if (cutAt) {
+        assert.equal(interrupted, true);
+        if (mode.startsWith("purge")) for (const table of ["raw_posts", "raw_post_revisions", "processing_runs",
+          "pipeline_leases WHERE lease_name LIKE 'news-task:%'"]) assert.equal(await count(table), 0);
+        if (mode === "revised") assert.equal(await count("raw_posts WHERE caption_raw='Revised post.'"), 1);
+      } else {
+        const run = await database.prepare("SELECT status,error_class,retry_count FROM processing_runs").first();
+        const retry = mode === "stream";
+        assert.equal(run.status, retry ? "retryable" : "needs_review");
+        assert.equal(run.retry_count, Number(retry));
+        const reason = retry ? "response_read" : "response_json";
+        const classification = retry ? "network" : "schema_invalid";
+        assert.equal(run.error_class, classification + ":http_200" + (route === "site" ? ":" + reason : ""));
+        if (route === "sidecar") {
+          const diagnostic = summary.processing[0];
+          assert.equal(diagnostic.output_failure, reason);
+          assert.equal(diagnostic.retryable, retry);
+          assert.equal(diagnostic.http_status, 200);
+        }
+        assert.doesNotMatch(JSON.stringify([run,summary]), /canary/);
+      }
+      return;
+    }
+    const publish = mode === "no_fee";
+    const expected = ["decision", "assertions", "event_candidates"];
+    if (route === "sidecar") expected.unshift("ok");
+    const articleField = { bad_title: "title", bad_summary: "summary", foreign_id: "used_assertion_ids" }[mode];
+    if (publish || articleField) expected.push("title");
+    assert.deepEqual(calls, expected);
+    assert.deepEqual(schemaResults, expected.map(k => !(k === "event_candidates" && mode === "subcategory")));
+    assert.equal(summary.succeeded, Number(publish));
+    const run = await database.prepare("SELECT status,input_tokens,output_tokens,error_class,retry_count FROM processing_runs").first();
+    assert.equal(run.retry_count, 0);
+    if (mode === "subcategory" || articleField) {
+      const reason = articleField ? "evidence_mismatch" : "business_rule";
+      const field = articleField ?? "subcategory";
+      if (route === "site") {
+        assert.equal(run.error_class, "schema_invalid:" + (articleField ? "" : "http_200:") + reason + ":" + field);
+      } else {
+        const status = summary.processing[0];
+        assert.equal(status.stage, articleField ? "article" : "events");
+        assert.equal(status.output_field, field);
+        assert.equal(status.output_failure, reason);
+        assert.equal(status.http_status, 200);
+        assert.equal(status.retryable, false);
+      }
+      if (!articleField) for (const table of ["news_events", "source_assertions"]) {
+        assert.equal(await database.prepare("SELECT count(*) AS n FROM " + table).first("n"), 0);
+      }
+    }
+    if (mode === "from_club" || mode === "unsupported_frame") {
+      const field = mode === "from_club" ? "from_club" : "assertions";
+      assert.equal(run.error_class, "publication_hold:" + field);
+      if (mode === "from_club") assert.equal(await database.prepare("SELECT from_club_text FROM news_events").first("from_club_text"), "Club C");
+      if (route === "sidecar") {
+        const status = summary.processing[0];
+        assert.equal(status.output_failure, "publication_hold");
+        assert.equal(status.error_class, null);
+        assert.equal(status.output_field, field);
+        assert.equal(status.http_status, null);
+      }
+    }
+    assert.equal(run.status, publish ? "succeeded" : "needs_review");
+    const billed = expected.filter(field => field !== "ok").length;
+    assert.deepEqual([run.input_tokens, run.output_tokens], [4 * billed, 5 * billed]);
+    if (publish) {
+      assert.deepEqual(await database.prepare("SELECT pipeline_version,prompt_version,schema_version FROM processing_runs").first(),
+        { pipeline_version: "news-v1.5", prompt_version: "news-understanding-v2", schema_version: "news-understanding-v2" });
+      assert.deepEqual(await database.prepare("SELECT prompt_version,schema_version FROM article_revisions").first(),
+        { prompt_version: "news-article-evidence-v3", schema_version: "news-public-snapshot-v2" });
+      await write("UPDATE processing_runs SET prompt_version='news-understanding-v1',schema_version='news-understanding-v1'");
+      const repeat = await (await sitePipeline()).processPendingNews({ database, provider: {
+        async analyzeRawPost() { assert.fail("historical replay"); },
+      } });
+      assert.equal(repeat.attempted, 0);
+      assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM processing_runs WHERE status='succeeded' AND prompt_version='news-understanding-v1'").first("n"), 1);
+    }
+    if (mode === "uncited_fee") {
+      if (route === "site") assert.equal(run.error_class, "schema_invalid:http_200:evidence_mismatch:transfer_fee.wording");
+      else {
+        assert.equal(summary.processing[0].output_field, "transfer_fee.wording");
+        assert.equal(summary.processing[0].output_failure, "evidence_mismatch");
+        assert.doesNotMatch(run.error_class, /transfer_fee/);
+      }
+    }
+    if (mode === "cited_fee" || mode === "contract_length") {
+      assert.equal(run.error_class, null);
+      assert.equal(await database.prepare("SELECT review_state FROM news_events").first("review_state"), "needs_review");
+    }
+    const evidence = await database.prepare(`SELECT s.evidence_excerpt,r.title,r.summary FROM article_evidence e
+      JOIN source_assertions s ON s.assertion_id=e.assertion_id
+      JOIN article_revisions r ON r.article_revision_id=e.article_revision_id
+      JOIN news_articles a ON a.article_id=r.article_id WHERE a.article_status='published'`).all();
+    assert.equal(evidence.results.length, Number(publish));
+    if (publish) {
+      assert.deepEqual(evidence.results[0], { evidence_excerpt: caption, title: "Player A 可能加盟 Club B。", summary: "Player A 可能加盟 Club B。" });
+      assert.equal(await database.prepare("SELECT subcategory FROM news_events").first("subcategory"), null);
+    }
+    assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM news_articles").first("n"), Number(publish));
+    assert.doesNotMatch(JSON.stringify([run, summary, evidence.results]), /canary|€20m/);
+    assert.deepEqual((await database.prepare("PRAGMA foreign_key_check").all()).results, []);
+  });
+}
+
+function expiredAtOffset(db) {
+ const v=one(db,"SELECT strftime('%Y-%m-%dT%H:%M:%f+08:00','now','+7 hours') exp").exp;
+ assert.equal(db.prepare("SELECT julianday(?)<julianday('now') expired").get(v).expired,1);
+ return v;
+}
+function expire(db,purpose,exp){
+ db.prepare("UPDATE pipeline_leases SET expires_at=? WHERE lease_name=?").run(exp,"news-"+purpose+":fabriziorom");
+}
+for (const variant of ["utc","offset","invalid"]) {
+ test("Independent read expiration "+variant,async t=>{
+   const db=await fixture(t);
+   await report(db,1,"pending",{status:"rumour"});
+   const [item]=await articles(db); assert.ok(item);
+   expire(db,"grant",variant==="utc"?new Date(Date.now()-3600000).toISOString():variant==="offset"?expiredAtOffset(db):"invalid");
+   const list=(await articles(db)).length, detail=(await call(db,"/api/news/"+item.id,{auth:null})).status;
+   console.log("read",variant,{list,detail});
+   assert.deepEqual({list,detail},{list:0,detail:404});
+ });
+}
+test("Independent child deadline cannot be extended from parent",async t=>{
+  const {db,owner,draft,advance}=await race(t);
+  const article=await draft(owner);
+  assert.equal((await owner.finish(article)).status,200);
+  db.exec("UPDATE pipeline_leases SET expires_at='2026-08-16T00:00:01.000Z' WHERE lease_name LIKE 'news-observation:%'");
+  assert.equal((await articles(db)).length,1);
+  advance();
+  assert.equal((await articles(db)).length,0);
+});
+for(const route of ["site","sidecar"]) {
+ const prefix=route==="site"?[]:["meta","meta"];
+ test("Independent "+route+" model expired +08 before analysis",t=>interceptedPublication(t,route,"clean",{
+   before:db=>expire(db,"model",expiredAtOffset(db)), expected:prefix,
+ }));
+ test("Independent "+route+" child token deleted during analysis",t=>interceptedPublication(t,route,"clean",{
+   after:"analysis",change:db=>db.exec("DELETE FROM pipeline_leases WHERE lease_name LIKE 'news-observation:%'"),expected:[...prefix,"analysis"],
+ }));
+ test("Independent "+route+" secondary grant rotates during drafting",t=>interceptedPublication(t,route,"clean",{
+   other:true,after:"evidence",change:db=>grantB(db,"433"),expected:[...prefix,"analysis","assertions","events"],
+ }));
+}
+test("Independent site access expired +08 before fetch",async t=>{
+ const db=await fixture(t), sync=await siteModule("lib/news/sync.server.ts"), calls=[];
+ expire(db,"access",expiredAtOffset(db));
+ t.mock.method(globalThis,"fetch",async url=>{calls.push("meta");return Response.json({business_discovery:{media:{data:[]}}})});
+ await sync.runNewsSync({database:d1(db)}).catch(()=>{});
+ assert.deepEqual(calls,[]);
+});
+test("Independent scoped A revoke followed by B restore and reprocess",async t=>{
+ const db=await fixture(t),auth=admin(db),obs=await observationModule();
+ await report(db,1,"pending",{status:"rumour"});
+ const initial=one(db,"SELECT * FROM article_revisions"),op=crypto.randomUUID();
+ await obs.revokeSource(d1(db),"fabriziorom","mock",op,auth);
+ await obs.revokeSource(d1(db),"fabriziorom","mock",op,auth);
+ assert.equal((await head(db)).seq,2);assert.equal((await articles(db)).length,0);
+ grantB(db);
+ assert.equal((await articles(db)).length,0);
+ await control(db,auth,"restored");
+ assert.equal((await articles(db)).length,0);
+ const v=await (await sitePipeline()).processPendingNews(mockSync(db));
+ assert.equal(v.succeeded,1);assert.equal(versions(db),2);
+ assert.equal((await articles(db)).length,1);
+ assert.deepEqual(initial,one(db,"SELECT * FROM article_revisions WHERE revision_number=1"));
+ assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
+});
+test("Independent in-flight restore A must not bind later grant B",async t=>{
+ const db=await fixture(t),auth=admin(db),obs=await observationModule();
+ await report(db,1,"pending",{status:"rumour"});
+ await control(db,auth,"unavailable");
+ const before=await head(db);
+ let cut=false;
+ const binding=interleave(db,/INSERT INTO raw_post_observations/,()=>{grantB(db);cut=true});
+ const outcome=await obs.changeAvailability(binding,before,"restored","restore-approved-in-A",new Date().toISOString(),auth).catch(e=>e.message);
+ const next=await head(db);
+ const rebound=count(db,"pipeline_leases WHERE lease_name LIKE 'news-observation:%' AND owner_token='grant-B'");
+ const io=mockSync(db);
+ await (await sitePipeline()).processPendingNews(io);
+ assert.ok(cut);
+ const visible=(await articles(db)).length;
+ console.log("restore handoff", {outcome,old:before.seq,next:next.seq,rebound,calls:io.calls,visible,versions:versions(db)});
+ assert.deepEqual({rebound,calls:io.calls,visible},{rebound:0,calls:[],visible:0});
+});
+test("Independent expired worker cannot submit either staged or error result",async t=>{
+ const {db,owner,draft,advance,state}=await race(t);
+ const arts=await draft(owner);advance();const before=state();
+ assert.equal((await owner.finish(arts)).status,409);
+ assert.equal((await owner.finish([], {error:{http_status:null,google_status:null,google_code:null,error_class:"network",retryable:true}})).status,409);
+ assert.deepEqual(before,state());assert.equal(versions(db),0);
+});
+test("Independent final article batch interrupted at run terminal write",async t=>{
+ const {db,owner,draft}=await race(t); const arts=await draft(owner);
+ db.exec("CREATE TRIGGER stop_at_run BEFORE UPDATE OF status ON processing_runs WHEN NEW.status='succeeded' BEGIN SELECT RAISE(ABORT,'late abort'); END");
+ const res=await owner.finish(arts);
+ console.log("terminal batch",res.status,one(db,"SELECT status FROM processing_runs").status);
+ for(const t of ["news_articles","article_revisions","article_evidence","raw_posts WHERE processed=1"])assert.equal(count(db,t),0,t);
+ assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
+});
+test("Independent new Meta fetch under B cannot dispatch A cursor",async t=>{
+ const db=await fixture(t),auth=admin(db),obs=await observationModule();
+ const req=await requestFor(db,[synthetic("fixture_0","Advertisement.")]);
+ const segment=req.sources.find(s=>s.source==="fabriziorom");
+ segment.pages[0].next=segment.next_cursor="from_grant_A";segment.pages[0].end=false;segment.possible_gap=true;
+ assert.equal((await send(db,req)).status,200);
+ await finishEmpty(db,req);
+ await obs.revokeSource(d1(db),"fabriziorom","mock","stopA",auth);
+ grantB(db);
+ await control(db,auth,"restored");
+ const seen=[];
+ t.mock.method(globalThis,"fetch",async url=>{seen.push(new URL(url).searchParams.get("fields").includes("after(from_grant_A)"));return Response.json({business_discovery:{media:{data:[]}}})});
+ const sync=await siteModule("lib/news/sync.server.ts");
+ await sync.runNewsSync({database:d1(db),provider:mockSync(db).provider});
+ assert.equal(seen.length,2);assert.equal(seen.includes(true),false);
 });

@@ -1,12 +1,12 @@
 import "server-only";
+import { liveExpiry, modelInput } from "./observation-sql";
 
-import { commit, leaseGuard, liveTask, sqlNow, type Lease } from "./write-fence.server";
+import { commit, leaseGuard, liveTask, type Lease } from "./write-fence.server";
 import { getD1 } from "../../db";
 import { GEMINI_NEWS_MODEL } from "../ai/gemini-contract";
 import { AIProviderError } from "../ai/gemini.server";
 import type { GeminiErrorClass } from "../ai/gemini-error";
 import type { PublicInstagramPost } from "../meta-instagram.server";
-import { currentObservation } from "./observations.server";
 import { buildEventKey, enforceAnalysisInvariants, unsafeAnalysis, unsafeNewsData } from "./rules";
 import { authorizePage, beginFetch, acceptFetch, releaseFetch, type Segment } from "./fetch.server";
 import {
@@ -146,7 +146,7 @@ export async function acquireSidecarState(database?: D1Database) {
   const leaseToken = crypto.randomUUID();
   const acquired = await database.prepare(`INSERT INTO pipeline_leases (lease_name, owner_token, expires_at, acquired_at)
     VALUES (?, ?, ?, ?) ON CONFLICT(lease_name) DO UPDATE SET owner_token = excluded.owner_token,
-    expires_at = excluded.expires_at, acquired_at = excluded.acquired_at WHERE pipeline_leases.expires_at <= ${sqlNow}`).bind(
+    expires_at = excluded.expires_at, acquired_at = excluded.acquired_at WHERE NOT ${liveExpiry("pipeline_leases")}`).bind(
     LEASE_NAME, leaseToken, expiresAt, now,
   ).run();
   if (!changed(acquired)) return null;
@@ -169,9 +169,9 @@ export async function acquireSidecarState(database?: D1Database) {
 }
 
 async function validLease(database: D1Database, token: string): Promise<boolean> {
-  const row = await database.prepare("SELECT owner_token, expires_at FROM pipeline_leases WHERE lease_name = ?")
-    .bind(LEASE_NAME).first<{ owner_token: string; expires_at: string }>();
-  return Boolean(row && row.expires_at > new Date().toISOString() && await equalToken(row.owner_token, token));
+  const row = await database.prepare(`SELECT owner_token FROM pipeline_leases WHERE lease_name = ? AND ${liveExpiry()}`)
+    .bind(LEASE_NAME).first<{ owner_token: string }>();
+  return Boolean(row && await equalToken(row.owner_token, token));
 }
 
 function post(value: unknown, source: "fabriziorom" | "433"): PublicInstagramPost {
@@ -264,14 +264,10 @@ async function processingTask(database: D1Database, result: Record<string, unkno
     o.observation_id, o.seq observation_seq, g.owner_token grant_id,
     r.caption_raw, r.source_published_at, pr.retry_count FROM processing_runs pr
     JOIN raw_posts p ON p.raw_post_id=pr.raw_post_id AND p.current_revision_id=pr.revision_id
-    JOIN raw_post_revisions r ON r.revision_id=pr.revision_id AND r.raw_post_id=p.raw_post_id
-    ${currentObservation}
-    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow} AND EXISTS (SELECT 1 FROM pipeline_leases m
-      WHERE m.lease_name='news-model:'||p.source AND m.owner_token=g.owner_token AND m.expires_at>${sqlNow})
+    ${modelInput}
     JOIN pipeline_leases task ON task.lease_name='news-task:'||pr.run_id
     WHERE pr.run_id=? AND pr.revision_id=? AND pr.pipeline_version=? AND pr.status='processing'
-    AND pr.input_content_hash=r.content_hash AND p.content_hash=r.content_hash
-    AND p.unavailable_at IS NULL AND r.unavailable_at IS NULL AND ${liveTask}
+    AND pr.input_content_hash=r.content_hash AND ${liveTask}
     AND json_extract(task.owner_token,'$.route')=? AND json_extract(task.owner_token,'$.owner')=?
     AND json_extract(task.owner_token,'$.generation')=?
     AND pr.input_observation_id=o.observation_id AND o.observation_id=? AND o.seq=? AND r.content_hash=?
@@ -351,7 +347,7 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
         continue;
       }
       await markRun(database, pending, claim, error.retryable ? "retryable" : "needs_review", {
-        errorClass: providerError.persistedClass(), retryCount: error.retryable ? pending.retry_count + 1 : pending.retry_count,
+        ...usage(result.usage), errorClass: providerError.persistedClass(), retryCount: error.retryable ? pending.retry_count + 1 : pending.retry_count,
       });
       if (error.retryable) summary.retryable += 1; else summary.needsReview += 1;
       continue;

@@ -1,4 +1,5 @@
 import "server-only";
+import { liveExpiry } from "./observation-sql";
 
 import { getD1 } from "../../db";
 import { getInstagramSourcePages, INSTAGRAM_SOURCES, type InstagramSource } from "../meta-instagram.server";
@@ -16,7 +17,7 @@ export async function runNewsSync(options: { maxPages?: number; processLimit?: n
   await database.prepare(`INSERT INTO pipeline_leases (lease_name,owner_token,acquired_at,expires_at)
     VALUES (?,?,${sqlNow},strftime('%Y-%m-%dT%H:%M:%fZ','now','+270 seconds'))
     ON CONFLICT(lease_name) DO UPDATE SET owner_token=excluded.owner_token,acquired_at=excluded.acquired_at,
-    expires_at=excluded.expires_at WHERE pipeline_leases.expires_at<=${sqlNow}`).bind(parent.name,parent.owner).run();
+    expires_at=excluded.expires_at WHERE NOT ${liveExpiry("pipeline_leases")}`).bind(parent.name,parent.owner).run();
   try {
     const states=await beginFetch(database,parent,limit);
     const cursors=Object.fromEntries(states.map(s=>[s.source,s.next_cursor]));

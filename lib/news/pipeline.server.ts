@@ -5,10 +5,12 @@ import {
   versions, evidenceState, type Claim, type Lease,
 } from "./write-fence.server";
 import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, type CitationOrigin } from "./public-snapshot";
-import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, qualifiedExcerpt, supportedClaim } from "./article-evidence";
+import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, PublicationHold, qualifiedExcerpt, renderingBlocker, supportedClaim } from "./article-evidence";
 
 import { PENDING_ARTICLE, PUBLIC_EVENT, UNDISPUTED, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
+import type { NewsField } from "./validation";
 import { getD1 } from "../../db";
+import { addUsage } from "../ai/gemini-contract";
 import { AIProviderError, GeminiProvider } from "../ai/gemini.server";
 import {
   ARTICLE_PROMPT_VERSION,
@@ -16,6 +18,7 @@ import {
   NEWS_PROMPT_VERSION,
   NEWS_SCHEMA_VERSION,
   type AIProvider,
+  type AIUsage,
   type AssertionForArticle,
   type EventCandidateProposal,
   type RawPostAIInput,
@@ -29,8 +32,7 @@ import {
   transferWindowFor,
 } from "./rules";
 
-import { currentObservation } from "./observations.server";
-import { modelGrant } from "./observation-sql";
+import { liveExpiry, modelInput, modelGrant } from "./observation-sql";
 
 export type PendingRevision = {
   observation_id: string;
@@ -77,12 +79,12 @@ async function acquireLease(database: D1Database, leaseName: string, seconds = 1
   const result = await database.prepare(`INSERT INTO pipeline_leases (lease_name, owner_token, expires_at, acquired_at)
     VALUES (?, ?, ?, ?)
     ON CONFLICT(lease_name) DO UPDATE SET owner_token = excluded.owner_token, expires_at = excluded.expires_at, acquired_at = excluded.acquired_at
-    WHERE pipeline_leases.expires_at <= ${sqlNow}`).bind(leaseName, owner, expires, now).run();
+    WHERE NOT ${liveExpiry("pipeline_leases")}`).bind(leaseName, owner, expires, now).run();
   return result.success && changes(result) > 0 ? owner : null;
 }
 
 async function releaseLease(database: D1Database, leaseName: string, owner: string): Promise<void> {
-  await database.prepare("DELETE FROM pipeline_leases WHERE lease_name = ? AND owner_token = ? AND expires_at > " + sqlNow).bind(leaseName, owner).run();
+  await database.prepare(`DELETE FROM pipeline_leases WHERE lease_name = ? AND owner_token = ? AND ${liveExpiry()}`).bind(leaseName, owner).run();
 }
 
 // A processing row is reclaimable only after its particular parent or child
@@ -95,12 +97,9 @@ const ready = `(pr.status IN ('pending','retryable') AND (pr.next_retry_at IS NU
 async function pendingRows(database: D1Database, limit: number) {
   const rows = await database.prepare(`SELECT p.raw_post_id, r.revision_id, r.content_hash, p.source,
     o.observation_id,o.seq observation_seq,g.owner_token grant_id,
-    r.caption_raw, r.source_published_at FROM raw_posts p ${currentObservation}
-    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow} AND EXISTS (SELECT 1 FROM pipeline_leases m
-      WHERE m.lease_name='news-model:'||p.source AND m.owner_token=g.owner_token AND m.expires_at>${sqlNow}) AND length(g.owner_token)>0
-    JOIN raw_post_revisions r ON r.revision_id=p.current_revision_id AND r.raw_post_id=p.raw_post_id AND p.content_hash=r.content_hash
+    r.caption_raw, r.source_published_at FROM raw_posts p ${modelInput}
     LEFT JOIN processing_runs pr ON pr.revision_id=r.revision_id AND pr.pipeline_version=?
-    WHERE p.unavailable_at IS NULL AND r.unavailable_at IS NULL AND (pr.run_id IS NULL OR (pr.input_observation_id IS NOT o.observation_id AND NOT ${liveTask}) OR ${ready})
+    WHERE (pr.run_id IS NULL OR (pr.input_observation_id IS NOT o.observation_id AND NOT ${liveTask}) OR ${ready})
     ORDER BY r.source_published_at ASC LIMIT ?`).bind(NEWS_PIPELINE_VERSION, limit).all<PendingRevision>();
   return rows.results ?? [];
 }
@@ -389,10 +388,7 @@ async function stageEvent(database: D1Database, writes: D1PreparedStatement[], r
 }
 
 async function eventEvidence(database: D1Database, eventId: string, event: EventCandidateProposal, revisionId: string, selected: AssertionForArticle[]) {
-  // The current renderer cannot establish monetary, duration or official claims.
-  if (event.transfer_fee || event.contract_length || event.official_basis || event.subcategory ||
-      event.from_club || event.players.length > 1 || event.competitions.length > 1 ||
-      event.clubs.some(club => club !== publicClub(event))) return [];
+  if (renderingBlocker(event)) return [];
   const approvedIds = new Set(selected.map(a => a.assertion_id));
   const rows = await database.prepare(`SELECT s.assertion_id,s.subject_text,s.predicate,s.object_text,s.modality,s.evidence_excerpt,s.source,
     ${citationOrigin} origin_json,v.caption_raw ${evidenceRelations} WHERE es.event_id=? AND ${eligibleEvidence} AND ${modelGrant}`)
@@ -409,6 +405,10 @@ async function eventEvidence(database: D1Database, eventId: string, event: Event
   });
   const currentClaims = new Set(evidence.filter(a => a.draft.current_input).map(a => a.draft.supported_claim));
   return evidence.filter(a => currentClaims.has(a.draft.supported_claim));
+}
+
+function evidenceMismatch(outputField: NewsField) {
+  return new AIProviderError("schema_invalid", false, { outputFailure: "evidence_mismatch", outputField });
 }
 
 type WriterRequest = { eventKey: string; ids: string[] };
@@ -435,10 +435,10 @@ export async function authorizeModel(db: D1Database, row: PendingRevision, claim
 
 async function planArticle(database: D1Database, writes: D1PreparedStatement[], row: Pick<PendingRevision,"observation_id"|"revision_id"|"source_published_at"|"caption_raw">, previous: ExistingEvent | null, material: boolean, eventId: string, event: EventCandidateProposal, selected: AssertionForArticle[], provider: AIProvider,
   work: { correction: { approval?:string; revision:string; evidence:Awaited<ReturnType<typeof eventEvidence>> } }
-    | { authorize: (request: WriterRequest) => Promise<void> }): Promise<{ inputTokens: number | null; outputTokens: number | null }> {
+    | { consumed: AIUsage; authorize: (request: WriterRequest) => Promise<void> }): Promise<void> {
   const correction = "correction" in work ? work.correction : undefined;
   const assertions = correction?.evidence ?? await eventEvidence(database, eventId, event, row.revision_id, selected);
-  if (!assertions.length) throw new AIProviderError("schema_invalid", false);
+  if (!assertions.length) throw new PublicationHold(event);
   const beforeSend = async () => {
     if ("authorize" in work) await work.authorize({
       eventKey: buildEventKey(event,row.source_published_at),
@@ -453,24 +453,26 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
     event: { ...event, assertion_indexes: [], event_proposition: assertions.map(a => a.draft.supported_claim).join("") },
     assertions: assertions.map(a => ({ ...a.draft })),
   }, beforeSend);
+  if ("consumed" in work) addUsage(work.consumed, proposal.usage);
   if (unsafeNewsData(proposal.value)) throw new AIProviderError("schema_invalid", false);
   const ids = proposal.value.used_assertion_ids;
   const byId = new Map(assertions.map(({ draft, origin, facts }) => [draft.assertion_id, { ...draft, origin, facts }]));
   const used = ids.map(id => byId.get(id));
   if (!ids.length || ids.length > 30 || new Set(ids).size !== ids.length ||
-    used.some(a => !a) || ((!previous || material) && !used.some(a => a?.current_input))) throw new AIProviderError("schema_invalid", false);
+    used.some(a => !a) || ((!previous || material) && !used.some(a => a?.current_input))) throw evidenceMismatch("used_assertion_ids");
   const claims = [...new Set(ids.map(id => byId.get(id)!.supported_claim))];
   const facts = citedFacts(event.category, ids.map(id => byId.get(id)!.facts));
-  if (!facts || !claims.includes(proposal.value.title) || proposal.value.summary !== claims.join("") ||
-      (event.transfer_outcome && event.transfer_outcome !== facts.transfer_outcome) ||
-      (event.bid_status && event.bid_status !== "none" && event.bid_status !== facts.bid_status) ||
-      (event.agreement_scope && event.agreement_scope !== "unknown" && event.agreement_scope !== facts.agreement_scope)) {
-    throw new AIProviderError("schema_invalid", false);
-  }
+  if (!facts) throw evidenceMismatch("used_assertion_ids");
+  if (!claims.includes(proposal.value.title)) throw evidenceMismatch("title");
+  if (proposal.value.summary !== claims.join("")) throw evidenceMismatch("summary");
+  if (event.transfer_outcome && event.transfer_outcome !== facts.transfer_outcome) throw evidenceMismatch("transfer_outcome");
+  if (event.bid_status && event.bid_status !== "none" && event.bid_status !== facts.bid_status) throw evidenceMismatch("bid_status");
+  if (event.agreement_scope && event.agreement_scope !== "unknown" && event.agreement_scope !== facts.agreement_scope)
+    throw evidenceMismatch("agreement_scope");
   const verified = { ...event, ...facts };
   const currentUsed = selected.filter(a => ids.includes(a.assertion_id));
   if (!correction && currentUsed.length && assessPublication(previous, verified, row.source_published_at, currentUsed, row.caption_raw ?? "").action !== "publish")
-    throw new AIProviderError("schema_invalid", false);
+    throw evidenceMismatch("used_assertion_ids");
   const progress = retainedProgress(previous, verified);
   const retained = {
     bid: !facts.bid_status && previous?.bid_status ? previous.bid_status : undefined,
@@ -495,7 +497,7 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
           .bind(existing.current_revision_id).all<{ assertion_id: string; supported_claim: string; title: string; summary: string }>();
         if (rows.results?.length === ids.length && rows.results.every(r => byId.has(r.assertion_id) &&
           r.title === proposal.value.title && r.summary === proposal.value.summary &&
-          r.supported_claim === bindings.get(r.assertion_id))) return proposal.usage;
+          r.supported_claim === bindings.get(r.assertion_id))) return;
       }
     } catch {
       // A malformed legacy evidence list is replaced by a valid revision below.
@@ -579,7 +581,7 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
       WHERE r.article_revision_id=? AND a.event_id=? AND a.article_status='published'
       AND (SELECT count(*) FROM article_evidence WHERE article_revision_id=?)=?)`,
       revisionId, eventId, revisionId, ids.length));
-  return proposal.usage;
+  return;
 }
 
 async function stageRevision(database: D1Database, row: PendingRevision, proposal: ReturnType<typeof enforceAnalysisInvariants>, claim: Claim) {
@@ -625,43 +627,43 @@ export async function processRevision(database: D1Database, row: PendingRevision
     summary.rejected += 1;
     return;
   }
+  const consumed: AIUsage = { inputTokens: null, outputTokens: null };
   try {
     const beforeSend = () => authorizeModel(database,row,claim);
     await beforeSend();
     const analyzed = await provider.analyzeRawPost(input,beforeSend);
+    addUsage(consumed, analyzed.usage);
     const proposal = enforceAnalysisInvariants(input, analyzed.value);
     if (proposal.decision === "reject") {
       await markRun(database, row, claim, "succeeded", { ...analyzed.usage, processed: true });
       summary.rejected += 1;
       return;
     }
-    let articleInputTokens = 0, articleOutputTokens = 0;
     const { drafts, review } = await stageRevision(database, row, proposal, claim);
     const editions: D1PreparedStatement[] = [];
     // Stage every affected event before a provider failure can interrupt writing.
     for (const { staged, event } of drafts) {
-      const articleUsage = await planArticle(database, editions, row, staged.existing, staged.material, staged.eventId, event, staged.selected, provider,
-        { authorize: request => authorizeModel(database,row,claim,request) });
-      articleInputTokens += articleUsage.inputTokens ?? 0;
-      articleOutputTokens += articleUsage.outputTokens ?? 0;
+      await planArticle(database, editions, row, staged.existing, staged.material, staged.eventId, event, staged.selected, provider,
+        { consumed, authorize: request => authorizeModel(database,row,claim,request) });
     }
     const status = review || proposal.event_candidates.length === 0 ? "needs_review" : "succeeded";
     await markRun(database, row, claim, status, {
       processed: true, editions,
-      inputTokens: (analyzed.usage.inputTokens ?? 0) + articleInputTokens,
-      outputTokens: (analyzed.usage.outputTokens ?? 0) + articleOutputTokens,
+      ...consumed,
     });
     if (status === "needs_review") summary.needsReview += 1;
     else summary.succeeded += 1;
   } catch (error) {
     if (staleWrite(error)) throw error;
+    if (error instanceof AIProviderError) addUsage(consumed, error.usage);
     if (error instanceof BatchInterrupted || (error instanceof AIProviderError && error.retryable)) {
-      await markRun(database, row, claim, "retryable", { errorClass: error instanceof AIProviderError ? error.persistedClass() : "batch_interrupted", retryCount: claim.retryCount + 1 });
+      await markRun(database, row, claim, "retryable", { ...consumed, errorClass: error instanceof AIProviderError ? error.persistedClass() : "batch_interrupted", retryCount: claim.retryCount + 1 });
       summary.retryable += 1;
       return;
     }
     await markRun(database, row, claim, "needs_review", {
-      errorClass: error instanceof AIProviderError ? error.persistedClass() : "pipeline_error",
+      ...consumed, errorClass: error instanceof PublicationHold ? "publication_hold:" + error.field :
+        error instanceof AIProviderError ? error.persistedClass() : "pipeline_error",
       retryCount: claim.retryCount,
     });
     summary.needsReview += 1;

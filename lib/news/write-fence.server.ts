@@ -1,5 +1,5 @@
 import "server-only";
-import { currentObservation, observationGrant, sqlNow } from "./observation-sql";
+import { liveExpiry, modelInput, observationGrant, sqlNow } from "./observation-sql";
 import { NEWS_PIPELINE_VERSION } from "./types";
 import type { PendingRevision } from "./pipeline.server";
 
@@ -24,7 +24,7 @@ export function requireEvidence(db: D1Database, condition: string, ...args: D1Va
 
 export function leaseGuard(db: D1Database, lease: Lease) {
   return requireSQL(db, `EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name=? AND owner_token=?
-    AND expires_at > ${sqlNow})`, lease.name, lease.owner);
+    AND ${liveExpiry()})`, lease.name, lease.owner);
 }
 
 export function staleWrite(error: unknown) {
@@ -55,14 +55,10 @@ export async function leasedWrite(db: D1Database, lease: Lease, statements: D1Pr
 }
 
 export function inputGuard(db: D1Database, row: PendingRevision) {
-  return requireSQL(db, `EXISTS (SELECT 1 FROM raw_posts p JOIN raw_post_revisions r
-    ON r.raw_post_id=p.raw_post_id AND r.revision_id=p.current_revision_id AND p.content_hash=r.content_hash
-    ${currentObservation}
-    JOIN pipeline_leases g ON g.lease_name='news-grant:'||p.source AND g.expires_at>${sqlNow} AND EXISTS (SELECT 1 FROM pipeline_leases m
-      WHERE m.lease_name='news-model:'||p.source AND m.owner_token=g.owner_token AND m.expires_at>${sqlNow})
-      AND g.owner_token=? AND o.observation_id=? AND o.seq=?
-    WHERE p.raw_post_id=? AND r.revision_id=? AND r.content_hash=? AND p.source=?
-    AND r.caption_raw IS ? AND r.source_published_at=? AND p.unavailable_at IS NULL AND r.unavailable_at IS NULL)`,
+  return requireSQL(db, `EXISTS (SELECT 1 FROM raw_posts p ${modelInput}
+    WHERE g.owner_token=? AND o.observation_id=? AND o.seq=?
+    AND p.raw_post_id=? AND r.revision_id=? AND r.content_hash=? AND p.source=?
+    AND r.caption_raw IS ? AND r.source_published_at=?)`,
     row.grant_id,row.observation_id,row.observation_seq,row.raw_post_id, row.revision_id, row.content_hash, row.source, row.caption_raw, row.source_published_at);
 }
 
@@ -72,7 +68,7 @@ export function inputGuard(db: D1Database, row: PendingRevision) {
 export const liveTask = `EXISTS (SELECT 1 FROM pipeline_leases t JOIN pipeline_leases parent
   ON parent.lease_name=json_extract(t.owner_token,'$.route')
   AND parent.owner_token=json_extract(t.owner_token,'$.owner')
-  WHERE t.lease_name='news-task:'||pr.run_id AND t.expires_at > ${sqlNow} AND parent.expires_at > ${sqlNow})`;
+  WHERE t.lease_name='news-task:'||pr.run_id AND ${liveExpiry("t")} AND ${liveExpiry("parent")})`;
 
 export function taskGuards(db: D1Database, row: PendingRevision, claim: Claim) {
   return [leaseGuard(db, claim.lease), inputGuard(db, row),
@@ -82,7 +78,7 @@ export function taskGuards(db: D1Database, row: PendingRevision, claim: Claim) {
       AND json_extract(t.owner_token,'$.obs')=? AND json_extract(t.owner_token,'$.seq')=?
       AND json_extract(t.owner_token,'$.grant')=? AND pr.status='processing'
       AND json_extract(t.owner_token,'$.route')=? AND json_extract(t.owner_token,'$.owner')=?
-      AND json_extract(t.owner_token,'$.generation')=? AND t.expires_at > ${sqlNow})`,
+      AND json_extract(t.owner_token,'$.generation')=? AND ${liveExpiry("t")})`,
       claim.runId, row.raw_post_id, row.revision_id, row.content_hash, NEWS_PIPELINE_VERSION,
       row.observation_id,row.observation_id,row.observation_seq,row.grant_id,claim.lease.name, claim.lease.owner, claim.generation)];
 }
@@ -96,8 +92,8 @@ export function versions(keys: string) {
     a.article_id,a.current_revision_number,a.article_status,a.updated_at,r.article_revision_id,
     (SELECT json_group_array(json_array(es.assertion_id,es.source_role,
       p.current_revision_id,p.content_hash,p.unavailable_at,v.unavailable_at,p.current_observation_id,s.observation_id,es.raw_post_id,s.revision_id,s.source,${observationGrant},
-      (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-model:'||p.source AND expires_at>${sqlNow}),
-      (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-grant:'||p.source AND expires_at>${sqlNow})) ORDER BY es.assertion_id)
+      (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-model:'||p.source AND ${liveExpiry()}),
+      (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-grant:'||p.source AND ${liveExpiry()})) ORDER BY es.assertion_id)
       FROM event_sources es JOIN source_assertions s USING(assertion_id)
       JOIN raw_posts p ON p.raw_post_id=s.raw_post_id JOIN raw_post_revisions v ON v.revision_id=s.revision_id
       WHERE es.event_id=e.event_id)) ORDER BY k.key,e.event_id)

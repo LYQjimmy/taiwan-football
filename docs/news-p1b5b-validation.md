@@ -22,12 +22,20 @@
 
 - R-01 沿用 `pipeline_leases`。同一批次為每個可用的新觀察建立一筆 `news-observation:<id>`，綁定來源授權的世代及當時到期時間。初始化可用觀察前也需要有效的合成授權。切版時移除舊綁定，來源撤權第一批即移除該來源所有現行綁定。新授權不會補綁舊觀察。未綁定、世代不符或到期即封鎖。即使只延長父授權期限，也不延長觀察原有的有效期。
 - 權限恢復時，先完成先前的停用與撤權核對。經核准以 restored 建立新觀察，再由新任務重新抽取和核准，產生另一個公開版。不可沿用舊授權 ID，也不可直接把新授權寫進舊觀察。只使用合成、不可重用的授權世代識別，禁止存入供應商憑證。
-- R-02 站內逐頁驗抓取權，分析及每次撰稿前再驗任務與模型使用權。站內分析沿用單次 Gemini 請求。Sidecar v2 在每次 Meta 翻頁、Gemini 探測、分析、主張抽取、事件辨識和撰稿之前，向既有 ingest 端點送出經驗證的 `authorize` 請求。撰稿須核對送出的全部候選主張，包括其他來源及最後沒有進入 U 的證據。未獲明確核准即停止。新版接收端和 Worker 必須配套使用，舊 Worker 不會主動逐次確認。
+- R-02 站內逐頁驗抓取權，分析及每次撰稿前再驗任務與模型使用權。站內在 Gemini 每次載入設定後，分別對分析、主張抽取、事件辨識與撰稿重新驗證。Sidecar v2 在每次 Meta 翻頁、Gemini 探測、分析、主張抽取、事件辨識和撰稿之前，向既有 ingest 端點送出經驗證的 `authorize` 請求。撰稿須核對送出的全部候選主張，包括其他來源及最後沒有進入 U 的證據。未獲明確核准即停止。新版接收端和 Worker 必須配套使用，舊 Worker 不會主動逐次確認。
 - 授權檢查只代表查核當下。供應商請求與資料庫無法跨網路原子提交，最後查核到送出之間仍有時間差，已送出的內容無法撤回。後續請求重新查核，結果寫入另有租約與版本保護。驗收僅涵蓋 mock provider 和本機資料庫，無正式來源授權。
+
+## 整合版的額外限制與回歸測試
+
+- 所有新聞授權、工作及管理租約的期限須為 UTC 毫秒格式，例如 `2030-01-01T00:00:00.000Z`。SQL 以當下時鐘及日期正規化往返比對。含時區偏移、缺少毫秒、日期不合法或到期的值一律不授權。切換前須由發放端核對，不可依字串大小自動續期。
+- 恢復核准綁定停用當時所查的來源、觀察、修訂及核准時的有效來源授權 ID。授權在交易提交前換代時，整批拒絕，須重新查核及核准。完整撤權的第一批同時清除來源游標與水位，標記可能有缺口。授權切換必須走撤權流程，不可直接覆寫父授權。
+- NEWS-RUNTIME-06 共用當前資料、授權及任務檢查，直接攔截兩路的模型請求，於分析或主張抽取中完成撤權與清除、修訂、租約過期或模型權失效。檢查不再送出下一次請求且不建立文章。
+- 每個成功任務統計 Gemini 分析、主張、事件與各篇撰稿的輸入／輸出用量，探測單獨處理。串流中斷屬可重試的網路錯誤，完整但非 JSON 的回應須待審。這些用量來自可讀取的回應，不是供應商帳單。
+- 抽取提示與 Schema 為 `news-understanding-v2`，撰稿提示為 `news-article-evidence-v3`。維持 `news-v1.5` 任務識別與 `news-public-snapshot-v2` 公開快照。版本標籤只套用到新領取的工作，已完成的相同觀察不會因標籤改動重跑。0006 初始化所需的重審仍依原規格執行。
 
 ## 本機驗收索引
 
-先執行 `node scripts/check-local.mjs` 建置測試 Worker，再執行 `node --test --test-name-pattern=P5- tests/sidecar.test.mjs tests/sidecar-cycle.test.mjs`。Miniflare 使用 `node --test tests/news-observation-d1.test.mjs` 獨立驗證，不能併入 portable runner 計數。另執行 `node node_modules/typescript/bin/tsc --noEmit --incremental false`。
+先執行 `node scripts/check-local.mjs` 建置測試 Worker，再執行 `node --test --test-name-pattern=P5- tests/sidecar.test.mjs tests/sidecar-cycle.test.mjs`。完整 runner 已納入 Miniflare D1，可用 `node --test tests/news-observation-d1.test.mjs` 單獨重跑，統計時不重複計算。另執行 `node node_modules/typescript/bin/tsc --noEmit --incremental false`。
 
 | 案例 | TCS v1.2 | 可重跑的驗證 |
 |---|---|---|

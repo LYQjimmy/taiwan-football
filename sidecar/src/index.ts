@@ -1,23 +1,22 @@
+import { analyzeGeminiPost } from "../../lib/ai/gemini-analysis";
 import {
-  GEMINI_ANALYSIS_SCHEMA,
-  GEMINI_ANALYSIS_SYSTEM,
-  GEMINI_ASSERTIONS_SCHEMA,
-  GEMINI_ASSERTIONS_SYSTEM,
   GEMINI_ARTICLE_SCHEMA,
   articleInput,
-  modelData,
+  GeminiOutputError,
+  addUsage,
+  readGeminiOutput,
+  minimalResult,
+  type OutputFailure,
   GEMINI_ARTICLE_SYSTEM,
-  GEMINI_EVENTS_SCHEMA,
-  GEMINI_EVENTS_SYSTEM,
   GEMINI_MINIMAL_SCHEMA,
   GEMINI_MINIMAL_SYSTEM,
   GEMINI_NEWS_MODEL,
 } from "../../lib/ai/gemini-contract";
 import { classifyGeminiHttpError, safeGoogleCode, safeGoogleStatus, type GeminiErrorClass } from "../../lib/ai/gemini-error";
-import { supportedClaim } from "../../lib/news/article-evidence";
+import { PublicationHold, supportedClaim } from "../../lib/news/article-evidence";
 import { buildEventKey, enforceAnalysisInvariants, publicClub, unsafeNewsData } from "../../lib/news/rules";
 import type { AIUsage, DraftEvidence, RawPostAnalysis, RawPostAIInput } from "../../lib/news/types";
-import { parseArticleProposal, parseRawPostAnalysis } from "../../lib/news/validation";
+import { parseArticleProposal, type NewsField } from "../../lib/news/validation";
 
 const META_ORIGIN = "https://graph.facebook.com";
 const GEMINI_ORIGIN = "https://generativelanguage.googleapis.com";
@@ -70,6 +69,8 @@ type CycleSourceStatus = {
   provider_code: number | null;
 };
 type CycleProcessingStatus = {
+  output_failure?: OutputFailure | PublicationHold["reason"];
+  output_field?: NewsField;
   status: "completed" | "retryable" | "needs_review";
   stage: "probe" | "analysis" | "assertions" | "events" | "article" | null;
   error_class: GeminiErrorClass | null;
@@ -88,7 +89,7 @@ type CycleResult = {
   processing: CycleProcessingStatus[];
 };
 class UpstreamFailure extends Error {
-  constructor(readonly safe: SafeError) { super(safe.error_class); }
+  constructor(readonly safe: SafeError, readonly output?: GeminiOutputError) { super(safe.error_class); }
 }
 class RequestTimeout extends Error {}
 
@@ -273,100 +274,68 @@ async function fetchSource(state: SourceState, env: Env, fetcher: typeof fetch, 
     http_status:safe?.http_status ?? null,provider_code:safe?.google_code ?? null};
 }
 
-function geminiUsage(payload: Record<string, unknown>): AIUsage {
-  const metadata = payload.usageMetadata;
-  const row = metadata && typeof metadata === "object" ? metadata as Record<string, unknown> : {};
-  return { inputTokens: typeof row.promptTokenCount === "number" ? row.promptTokenCount : null, outputTokens: typeof row.candidatesTokenCount === "number" ? row.candidatesTokenCount : null };
-}
-
-async function gemini<T>(systemInstruction: string, input: unknown, schema: unknown, parse: (value: unknown) => T, env: Env, fetcher: typeof fetch): Promise<{ value: T; usage: AIUsage }> {
+async function gemini<T>(systemInstruction: string, input: unknown, schema: unknown, parse: (value: unknown) => T, env: Env, fetcher: typeof fetch, total?: AIUsage): Promise<{ value: T; usage: AIUsage }> {
   if (unsafeNewsData(input)) throw new Error("schema_invalid");
-  let response: Response;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
   try {
-    response = await fetchWithTimeout(`${GEMINI_ORIGIN}/v1beta/models/${encodeURIComponent(GEMINI_NEWS_MODEL)}:generateContent`, {
-      method: "POST", redirect: "manual",
-      headers: { "content-type": "application/json", "x-goog-api-key": required(env.GEMINI_API_KEY, "gemini_key") },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: "user", parts: [{ text: JSON.stringify(input) }] }],
-        generationConfig: { responseMimeType: "application/json", responseJsonSchema: schema },
-      }),
-    }, GEMINI_TIMEOUT_MS, fetcher);
-  } catch (error) {
-    throw new UpstreamFailure({ error_class: error instanceof RequestTimeout ? "timeout" : "network", retryable: true, http_status: null, google_code: null, google_status: null });
-  }
-  if (!response.ok) {
-    let googleCode: number | null = null;
-    let googleStatus: string | null = null;
+    let response: Response;
     try {
-      const payload = await response.json() as Record<string, unknown>;
-      const error = payload.error;
-      if (error && typeof error === "object") {
-        googleCode = safeGoogleCode((error as Record<string, unknown>).code);
-        googleStatus = safeGoogleStatus((error as Record<string, unknown>).status);
-      }
-    } catch { /* Error body text is deliberately discarded. */ }
-    const classified = classifyGeminiHttpError(response.status, response.headers.get("x-ratelimit-reason"));
-    throw new UpstreamFailure({ error_class: classified.errorClass, retryable: classified.retryable, http_status: response.status, google_code: googleCode, google_status: googleStatus });
+      response = await fetcher(`${GEMINI_ORIGIN}/v1beta/models/${encodeURIComponent(GEMINI_NEWS_MODEL)}:generateContent`, {
+        method: "POST", redirect: "manual",
+        headers: { "content-type": "application/json", "x-goog-api-key": required(env.GEMINI_API_KEY, "gemini_key") },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: "user", parts: [{ text: JSON.stringify(input) }] }],
+          generationConfig: { responseMimeType: "application/json", responseJsonSchema: schema },
+        }),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      throw new UpstreamFailure({ error_class: controller.signal.aborted ? "timeout" : "network", retryable: true, http_status: null, google_code: null, google_status: null });
+    }
+    if (!response.ok) {
+      let googleCode: number | null = null;
+      let googleStatus: string | null = null;
+      try {
+        const payload = await response.json() as Record<string, unknown>;
+        const error = payload.error;
+        if (error && typeof error === "object") {
+          googleCode = safeGoogleCode((error as Record<string, unknown>).code);
+          googleStatus = safeGoogleStatus((error as Record<string, unknown>).status);
+        }
+      } catch { /* Error body text is deliberately discarded. */ }
+      const classified = classifyGeminiHttpError(response.status, response.headers.get("x-ratelimit-reason"));
+      throw new UpstreamFailure({ error_class: classified.errorClass, retryable: classified.retryable, http_status: response.status, google_code: googleCode, google_status: googleStatus });
+    }
+    try {
+      return await readGeminiOutput(response, parse, total);
+    } catch (error) {
+      const invalid = error instanceof GeminiOutputError;
+      const timeout = controller.signal.aborted || (error instanceof Error && error.name === "AbortError");
+      throw new UpstreamFailure({ error_class: invalid ? "schema_invalid" : timeout ? "timeout" : "network", retryable: !invalid,
+        http_status: response.status, google_code: null, google_status: null },
+        invalid ? error : new GeminiOutputError("response_read"));
+    }
+  } finally {
+    clearTimeout(timer);
   }
-  try {
-    const payload = await response.json() as Record<string, unknown>;
-    return { value: parse(modelData(payload)), usage: geminiUsage(payload) };
-  } catch (error) {
-    if (error instanceof UpstreamFailure) throw error;
-    throw new UpstreamFailure({ error_class: "schema_invalid", retryable: false, http_status: response.status, google_code: null, google_status: null });
-  }
-}
-
-function minimal(value: unknown): { ok: true } {
-  if (!value || typeof value !== "object" || (value as Record<string, unknown>).ok !== true) throw new Error("schema_invalid");
-  return { ok: true };
 }
 
 async function processTask(task: PreparedTask, leaseToken: string, env: Env, fetcher: typeof fetch) {
+  const analysisUsage: AIUsage = { inputTokens: null, outputTokens: null };
+  const writerUsage: AIUsage = { inputTokens: null, outputTokens: null };
   let verifiedAnalysis: RawPostAnalysis | null = null;
   let stage: Exclude<CycleProcessingStatus["stage"], "probe" | null> = "analysis";
   try {
     const input: RawPostAIInput = { source: task.source, source_post_timestamp: task.source_post_timestamp, caption: task.caption };
     const taskRef = taskIdentity(task);
-    await authorize(env,fetcher,leaseToken,"analysis",taskRef);
-    const analyzed = await gemini(GEMINI_ANALYSIS_SYSTEM, input, GEMINI_ANALYSIS_SCHEMA, (value) => {
-      if (!value || typeof value !== "object") throw new Error("schema_invalid");
-      return parseRawPostAnalysis({ ...(value as Record<string, unknown>), assertions: [], event_candidates: [] });
-    }, env, fetcher);
-    let combined = analyzed.value;
-    if (combined.decision === "keep") {
-      stage = "assertions";
-      await authorize(env,fetcher,leaseToken,"assertions",taskRef);
-      const assertions = await gemini(GEMINI_ASSERTIONS_SYSTEM, input, GEMINI_ASSERTIONS_SCHEMA, (value) => {
-        if (!value || typeof value !== "object") throw new Error("schema_invalid");
-        const row = value as Record<string, unknown>;
-        const normalized = Array.isArray(row.assertions) ? row.assertions.map((item) => {
-          if (!item || typeof item !== "object") return item;
-          const assertion = item as Record<string, unknown>;
-          return { ...assertion, object_text: assertion.object_text === "" ? null : assertion.object_text };
-        }) : row.assertions;
-        return parseRawPostAnalysis({ decision: "keep", reason_codes: [], assertions: normalized, event_candidates: [] }).assertions;
-      }, env, fetcher);
-      if (assertions.value.some(a => !input.caption.includes(a.evidence_excerpt) ||
-          !a.evidence_excerpt.includes(a.subject_text) || (a.object_text && !a.evidence_excerpt.includes(a.object_text)))) {
-        throw new Error("schema_invalid");
-      }
-      combined = { ...combined, assertions: assertions.value };
-    }
-    if (combined.decision === "keep" && combined.assertions.length > 0) {
-      stage = "events";
-      // Preserve the index mapping without relaying model-authored free text.
-      const quotes = combined.assertions.map(({ evidence_excerpt, subject_text, object_text, modality }) =>
-        ({ evidence_excerpt, subject_text, object_text, modality }));
-      await authorize(env,fetcher,leaseToken,"events",taskRef);
-      const events = await gemini(GEMINI_EVENTS_SYSTEM, { input, assertions: quotes }, GEMINI_EVENTS_SCHEMA, (value) => {
-        if (!value || typeof value !== "object") throw new Error("schema_invalid");
-        const { event_candidates } = value as Record<string, unknown>;
-        return parseRawPostAnalysis({ decision: "keep", reason_codes: [], assertions: combined.assertions, event_candidates }).event_candidates;
-      }, env, fetcher);
-      combined = { ...combined, event_candidates: events.value };
-    }
+    const combined = await analyzeGeminiPost(input, async (step, system, data, schema, parse) => {
+      stage = step;
+      await authorize(env, fetcher, leaseToken, step, taskRef);
+      const result = await gemini(system, data, schema, parse, env, fetcher, analysisUsage);
+      return result.value;
+    });
     const enforced = enforceAnalysisInvariants(input, combined);
     verifiedAnalysis = enforced;
     const articles = [];
@@ -385,8 +354,9 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
       const seen = new Set<string>();
       for (const draft of drafts) {
         const event = events.get(draft.event_key);
-        if (!event || seen.has(draft.event_key) || !Array.isArray(draft.assertions) ||
-            !draft.assertions.length || unsafeNewsData(draft)) throw new Error("invalid_evidence");
+        if (!event || seen.has(draft.event_key)) throw new GeminiOutputError("evidence_mismatch", "event_candidates");
+        if (!Array.isArray(draft.assertions) || unsafeNewsData(draft)) throw new GeminiOutputError("evidence_mismatch", "assertions");
+        if (!draft.assertions.length) throw new PublicationHold(event);
         seen.add(draft.event_key);
         const identity = { ...event, to_club: publicClub(event) };
         const allowed = new Set(event.assertion_indexes.flatMap(index => {
@@ -396,32 +366,43 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
         if (draft.assertions.some(a => !allowed.has(a.supported_claim) ||
             typeof a.assertion_id !== "string" || !/^[a-z0-9_-]{1,200}$/iu.test(a.assertion_id) ||
             (a.source !== undefined && a.source !== "433" && a.source !== "fabriziorom") ||
-            (a.current_input !== undefined && typeof a.current_input !== "boolean"))) throw new Error("invalid_evidence");
+            (a.current_input !== undefined && typeof a.current_input !== "boolean"))) throw new GeminiOutputError("evidence_mismatch", "assertions");
         await authorize(env,fetcher,leaseToken,"article",{
           ...taskRef,event_key:draft.event_key,assertion_ids:draft.assertions.map(a=>a.assertion_id),
         });
-        const article = await gemini(GEMINI_ARTICLE_SYSTEM, articleInput(draft.assertions), GEMINI_ARTICLE_SCHEMA, parseArticleProposal, env, fetcher);
-        const byId = new Map(draft.assertions.map(a => [a.assertion_id, a.supported_claim]));
-        const claims = [...new Set(article.value.used_assertion_ids.map(id => byId.get(id)))];
-        if (byId.size !== draft.assertions.length || claims.includes(undefined) ||
-            !claims.includes(article.value.title) || claims.join("") !== article.value.summary) throw new Error("invalid_evidence");
+        const article = await gemini(GEMINI_ARTICLE_SYSTEM, articleInput(draft.assertions), GEMINI_ARTICLE_SCHEMA, (value) => {
+          const proposal = parseArticleProposal(value);
+          const byId = new Map(draft.assertions.map(a => [a.assertion_id, a.supported_claim]));
+          const claims = [...new Set(proposal.used_assertion_ids.map(id => byId.get(id)))];
+          if (byId.size !== draft.assertions.length || claims.includes(undefined))
+            throw new GeminiOutputError("evidence_mismatch", "used_assertion_ids");
+          if (!claims.includes(proposal.title)) throw new GeminiOutputError("evidence_mismatch", "title");
+          if (claims.join("") !== proposal.summary) throw new GeminiOutputError("evidence_mismatch", "summary");
+          return proposal;
+        }, env, fetcher, writerUsage);
         articles.push({ event_key: draft.event_key, ...article.value, usage: article.usage });
       }
     }
-    return { observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced, articles, usage: analyzed.usage, error: null, diagnostic_stage: null };
+    return { ...taskRef, analysis: enforced, articles, usage: analysisUsage, error: null, diagnostic_stage: null, output: undefined };
   } catch (error) {
     if (error instanceof DispatchDenied) throw error;
+    // Failed tasks return no drafts. Fold any reported writer usage in exactly once.
+    addUsage(analysisUsage, writerUsage);
     const safe = error instanceof UpstreamFailure ? error.safe : { error_class: "schema_invalid" as const, retryable: false, http_status: null, google_code: null, google_status: null };
-    return { observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: verifiedAnalysis, articles: [], usage: { inputTokens: null, outputTokens: null }, error: safe, diagnostic_stage: stage };
+    return { ...taskIdentity(task), analysis: verifiedAnalysis, articles: [], usage: analysisUsage, error: safe, diagnostic_stage: stage,
+      output: error instanceof UpstreamFailure ? error.output :
+        error instanceof GeminiOutputError || error instanceof PublicationHold ? error : undefined };
   }
 }
 
-function processingStatus(error: SafeError | null, stage: CycleProcessingStatus["stage"]): CycleProcessingStatus {
+function processingStatus(error: SafeError | null, stage: CycleProcessingStatus["stage"], output?: GeminiOutputError | PublicationHold): CycleProcessingStatus {
   return error
     ? {
         status: error.retryable ? "retryable" : "needs_review",
         stage,
-        error_class: error.error_class,
+        ...(output ? { output_failure: output.reason } : {}),
+        ...(output?.field ? { output_field: output.field } : {}),
+        error_class: output instanceof PublicationHold ? null : error.error_class,
         retryable: error.retryable,
         http_status: error.http_status,
         google_code: error.google_code,
@@ -464,19 +445,22 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
   if (!prepared || !Array.isArray(prepared.tasks) || prepared.tasks.length > 1 ||
       prepared.tasks.some(task => !task.observation_id || !Number.isSafeInteger(task.observation_seq) || !task.content_hash || typeof task.generation !== "string" || !task.generation || task.generation.length > 100))
     throw new Error("sites_prepare_schema");
+  // Diagnostics belong to the local cycle only. Keep the strict ingest payload unchanged.
+  let probeFailure: GeminiOutputError | undefined;
   let probe: { ok: boolean; error: SafeError | null } | null = null;
   if (state.ai_probe_required && prepared.tasks.length) {
     await authorize(env,fetcher,state.lease_token,"probe",taskIdentity(prepared.tasks[0]));
     try {
-      await gemini(GEMINI_MINIMAL_SYSTEM, { test: "ok" }, GEMINI_MINIMAL_SCHEMA, minimal, env, fetcher);
+      await gemini(GEMINI_MINIMAL_SYSTEM, { test: "ok" }, GEMINI_MINIMAL_SCHEMA, minimalResult, env, fetcher);
       probe = { ok: true, error: null };
     } catch (error) {
+      if (error instanceof UpstreamFailure) probeFailure = error.output;
       probe = { ok: false, error: error instanceof UpstreamFailure ? error.safe : { error_class: "schema_invalid", retryable: false, http_status: null, google_code: null, google_status: null } };
     }
   }
   const results = [];
   for (const task of prepared.tasks) {
-    if (probe && !probe.ok) results.push({ observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: probe.error, diagnostic_stage: "probe" as const });
+    if (probe && !probe.ok) results.push({ ...taskIdentity(task), analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: probe.error, diagnostic_stage: "probe" as const, output: probeFailure });
     else results.push(await processTask(task, state.lease_token, env, fetcher));
   }
   const finished = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
@@ -496,8 +480,8 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
     tasks: prepared.tasks.length,
     succeeded: Number(summary?.succeeded ?? 0),
     sources: sourceResults.map((source) => ({ source: source.source, success: source.success, error_class: source.error_class, http_status: source.http_status, provider_code: source.provider_code })),
-    ai_probe: probe ? processingStatus(probe.error, probe.ok ? null : "probe") : null,
-    processing: results.map((result) => processingStatus(result.error, result.diagnostic_stage)),
+    ai_probe: probe ? processingStatus(probe.error, probe.ok ? null : "probe", probeFailure) : null,
+    processing: results.map((result) => processingStatus(result.error, result.diagnostic_stage, result.output)),
   };
 }
 

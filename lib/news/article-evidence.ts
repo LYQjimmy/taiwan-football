@@ -1,5 +1,6 @@
 import { currentObservation, granted } from "./observation-sql";
-import { unsafeNewsData } from "./rules";
+import { publicClub, unsafeNewsData } from "./rules";
+import type { NewsField } from "./validation";
 import type { AssertionForArticle, EventCandidateProposal } from "./types";
 
 // Reused by the drafting snapshot, the final publication batch and public reads.
@@ -15,6 +16,29 @@ export const eligibleEvidence = `${granted('p.source')} AND s.assertion_status =
   AND length(trim(s.evidence_excerpt)) > 0 AND instr(v.caption_raw,s.evidence_excerpt) > 0
   AND (v.source_permalink LIKE 'https://www.instagram.com/%' OR v.source_permalink LIKE 'https://instagram.com/%')`;
 
+
+// Keep the same renderer limits on both paths. A hold describes evidence
+// we cannot render, not an invalid Gemini response. Never alter the event.
+export function renderingBlocker(event: EventCandidateProposal) {
+  if (event.transfer_fee) return "transfer_fee";
+  if (event.contract_length) return "contract_length";
+  if (event.official_basis) return "official_basis";
+  if (event.subcategory) return "subcategory";
+  if (event.from_club) return "from_club";
+  if (event.players.length > 1) return "players";
+  if (event.competitions.length > 1) return "competitions";
+  if (event.clubs.some(club => club !== publicClub(event))) return "clubs";
+  return null;
+}
+
+export class PublicationHold extends Error {
+  readonly reason = "publication_hold";
+  readonly field: NewsField;
+  constructor(event: EventCandidateProposal) {
+    super("publication_hold");
+    this.field = renderingBlocker(event) ?? "assertions";
+  }
+}
 
 // A renderer must recognize the entire assertion in context. Its Chinese output
 // is also the exact span that can be attributed to this assertion in a revision.

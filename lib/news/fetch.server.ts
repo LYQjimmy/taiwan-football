@@ -1,4 +1,5 @@
 import "server-only";
+import { liveExpiry } from "./observation-sql";
 import { buildRawPostContentHash, upsertRawPosts } from "../raw-posts.server";
 import type { InstagramSource, PublicInstagramPost } from "../meta-instagram.server";
 import { commit, leaseGuard, requireSQL, sqlNow, type Lease } from "./write-fence.server";
@@ -51,9 +52,9 @@ export async function beginFetch(db: D1Database, parent: Lease, limit: number) {
       db.prepare(`INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at)
         SELECT ?,?,expires_at,${sqlNow} FROM pipeline_leases WHERE lease_name=? AND owner_token=?
         ON CONFLICT(lease_name) DO UPDATE SET owner_token=excluded.owner_token,expires_at=excluded.expires_at,
-        acquired_at=excluded.acquired_at WHERE pipeline_leases.expires_at<=${sqlNow}
+        acquired_at=excluded.acquired_at WHERE NOT ${liveExpiry("pipeline_leases")}
         OR NOT EXISTS (SELECT 1 FROM pipeline_leases old WHERE old.lease_name=json_extract(pipeline_leases.owner_token,'$.route')
-          AND old.owner_token=json_extract(pipeline_leases.owner_token,'$.parent') AND old.expires_at>${sqlNow})`)
+          AND old.owner_token=json_extract(pipeline_leases.owner_token,'$.parent') AND ${liveExpiry("old")})`)
         .bind(name,owner,parent.name,parent.owner),leaseGuard(db,{name,owner}));
     states.push({source,fetch_id:r.id,next_cursor:c?.next_cursor ?? null,possible_gap:Boolean(c?.possible_gap),
       watermark_post_id:c?.watermark_post_id ?? null,watermark_published_at:c?.watermark_published_at ?? null});
@@ -73,7 +74,7 @@ export async function authorizePage(db: D1Database, parent: Lease, source: strin
       AND json_extract(f.owner_token,'$.route')=route.lease_name
       AND json_extract(f.owner_token,'$.parent')=route.owner_token
       AND json_extract(f.owner_token,'$.digest') IS NULL
-      AND min(f.expires_at,route.expires_at,g.expires_at,access.expires_at)>${sqlNow}`)
+      AND ${liveExpiry("f")} AND ${liveExpiry("route")} AND ${liveExpiry("g")} AND ${liveExpiry("access")}`)
     .bind(parent.name,parent.owner,source,source,source,fetchId).first();
   if (!permitted) throw new Error("lease_invalid");
 }

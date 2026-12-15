@@ -1,7 +1,7 @@
 import "server-only";
 import { commit, requireSQL, type Lease, leaseGuard } from "./write-fence.server";
 
-import { granted, observationGrant, sqlNow } from "./observation-sql";
+import { liveExpiry, granted, observationGrant, sqlNow } from "./observation-sql";
 export { currentObservation } from "./observation-sql";
 
 export function grantGuard(db: D1Database, source: string) {
@@ -11,18 +11,21 @@ export function grantGuard(db: D1Database, source: string) {
 export type Head = {
   raw_post_id: string; current_revision_id: string; current_observation_id: string | null;
   seq: number | null; content_hash: string; last_fetch_id: string | null;
+  restore_grant: string | null;
   unavailable_at: string | null; kind: string | null; source: string;
 };
 
 export const headSQL = `SELECT p.raw_post_id,p.current_revision_id,p.content_hash,p.last_fetch_id,
-  p.current_observation_id,p.unavailable_at,p.source,o.seq,o.kind FROM raw_posts p
+  p.current_observation_id,p.unavailable_at,p.source,o.seq,o.kind,
+  (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-grant:'||p.source
+    AND p.unavailable_at IS NOT NULL AND length(owner_token)>0 AND ${liveExpiry()}) restore_grant FROM raw_posts p
   LEFT JOIN raw_post_observations o ON o.observation_id=p.current_observation_id
   AND o.raw_post_id=p.raw_post_id AND o.revision_id=p.current_revision_id`;
 
 export function headGuard(db: D1Database, h: Head) {
-  return requireSQL(db, `EXISTS (${headSQL} WHERE p.raw_post_id=? AND p.current_revision_id=?
+  return requireSQL(db, `EXISTS (${headSQL} WHERE p.raw_post_id=? AND p.source=? AND p.current_revision_id=?
     AND p.current_observation_id IS ? AND o.seq IS ? AND p.content_hash=? AND p.last_fetch_id IS ?
-    AND p.unavailable_at IS ? AND o.kind IS ?)`, h.raw_post_id, h.current_revision_id, h.current_observation_id,
+    AND p.unavailable_at IS ? AND o.kind IS ?)`, h.raw_post_id, h.source, h.current_revision_id, h.current_observation_id,
     h.seq, h.content_hash, h.last_fetch_id, h.unavailable_at, h.kind);
 }
 
@@ -38,7 +41,7 @@ export function observation(db: D1Database, id: string, raw: string, rev: string
 export function bindObservation(db: D1Database, id: string, source: string) {
   return db.prepare(`INSERT INTO pipeline_leases (lease_name,owner_token,acquired_at,expires_at)
     SELECT 'news-observation:'||?,owner_token,${sqlNow},expires_at FROM pipeline_leases
-    WHERE lease_name='news-grant:'||? AND length(owner_token)>0 AND expires_at>${sqlNow}`).bind(id,source);
+    WHERE lease_name='news-grant:'||? AND length(owner_token)>0 AND ${liveExpiry()}`).bind(id,source);
 }
 
 // Include pending material not yet in U. Retire only proven material holds.
@@ -96,11 +99,12 @@ export async function changeAvailability(db: D1Database, h: Head, kind: Action, 
   if (prior?.kind === kind && h.seq && (prior.seq===h.seq+1 || prior.seq===h.seq)) return false;
   if (prior || !h.seq || !operation || (kind !== "unavailable" && authority?.name !== "news-admin"))
     throw new Error("control_denied");
-  if (kind === "restored" && (!h.unavailable_at || !["unavailable","withdrawn","revoked"].includes(h.kind ?? ""))) throw new Error("control_denied");
+  if (kind === "restored" && (!h.restore_grant || !h.unavailable_at || !["unavailable","withdrawn","revoked"].includes(h.kind ?? ""))) throw new Error("control_denied");
   const id = crypto.randomUUID();
   const controls = () => [
     ...(authority ? [leaseGuard(db, authority)] : []),
-    ...(kind === "restored" ? [grantGuard(db,h.source)] : []),
+    // Pin the approved head's generation, including across the asynchronous prior lookup.
+    ...(kind === "restored" ? [leaseGuard(db, { name: "news-grant:" + h.source, owner: h.restore_grant! })] : []),
     ...(kind === "revoked" ? [requireSQL(db,"NOT EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name='news-grant:'||?)",h.source)] : []),
   ];
   await commit(db, [
@@ -129,6 +133,7 @@ export async function revokeSource(db:D1Database, source:string, grantId:string,
     db.prepare("DELETE FROM pipeline_leases WHERE lease_name IN ('news-access:'||?,'news-model:'||?) AND owner_token=?")
       .bind(source,source,grantId),
     db.prepare("DELETE FROM pipeline_leases WHERE lease_name='news-fetch:'||?").bind(source),
+    db.prepare("UPDATE source_health SET next_cursor=NULL,watermark_post_id=NULL,watermark_published_at=NULL,possible_gap=1 WHERE source=?").bind(source),
     db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN
       (SELECT 'news-observation:'||current_observation_id FROM raw_posts WHERE source=?)`).bind(source),
     db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN (SELECT 'news-task:'||pr.run_id FROM processing_runs pr
