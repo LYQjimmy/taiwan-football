@@ -25,7 +25,7 @@ React／TypeScript、Next 相容路由，透過 vinext／Vite 建置至 Cloudfla
 
 ## 安裝與驗證
 
-需要 Node ≥22.13.0；完整現有測試使用 `node:sqlite`，建議 Node 24。
+需要 Node ≥22.13.0；行為測試使用 `node:sqlite` 的 D1 shim，驗收測試另外啟動本機 Miniflare/workerd 的真實 D1，建議 Node 24。
 
 ```sh
 npm ci
@@ -33,7 +33,9 @@ node scripts/check-local.mjs
 npx tsc --noEmit --incremental false
 ```
 
-portable runner 依序建置主站、match sidecar、news 測試 bundle，再跑六份現有測試；不部署、不套用正式 migration、不執行真實 provider 同步。產物只在忽略的 dist／.wrangler／.test-results。它移除子程序的 provider／部署 Secret 環境變數。
+portable runner 依序建置主站、match sidecar、news 測試 bundle，再跑既有測試、matches 行為測試、測試工具與 Miniflare D1 驗收；不部署、不套用正式 migration、不執行真實 provider 同步。產物只在忽略的 dist／.wrangler／.test-results。它移除子程序的 provider／部署 Secret 環境變數。
+
+三層驗證的界線：`node:sqlite` shim 證明產品邏輯與 SQL guard；Miniflare D1 證明真實 workerd 的 batch／transaction／constraint／trigger 行為；正式 Cloudflare D1、實際 compatibility date、遠端 migration 與 Secrets **不在**本機 runner 內，需另行授權驗證。營運判讀見 `docs/phase0/matches-quota-runbook.md`。
 
 原 package scripts 保持不變，其中 inline `WRANGLER_LOG_PATH=...` 適用 POSIX shell；Windows PowerShell 可使用上述 portable runner 或先設定 PowerShell 環境變數後直接執行工具。
 
