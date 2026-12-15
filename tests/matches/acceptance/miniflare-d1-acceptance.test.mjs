@@ -387,23 +387,11 @@ test("A4: an expired lease inside the guarded tail rolls back run, state and set
     assert.equal(result.ok, false);
     database.d1.beforeBatch = null;
 
-    // The sidecar summary keeps `ok: false` but (as of this branch) does not
-    // propagate `posted.reason` on the main path, so read the precise refusal
-    // from the Claim/Ingest contract itself. This is a real, recorded finding.
-    await withEnv({ ...ROUTE_ENV, ...GOVERNANCE_ENV }, async () => {
-      const response = await harness.modules.ingestRoute.POST(
-        new Request("https://sites.test/api/internal/matches-sidecar/ingest", {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${TEST_ENV.MATCHES_SIDECAR_TOKEN}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify(payload),
-        }),
-      );
-      assert.equal(response.status, 409);
-      assert.equal((await response.json()).error, "lease_lost");
-    });
+    // The run summary follows the Ingest verdict: a refused settlement is a
+    // failed run with the Ingest reason, never a succeeded one (D-A).
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "lease_lost");
+    assert.equal(result.sitesStatus, 409);
 
     // The guarded tail is one real D1 batch: nothing from it committed.
     assert.equal(await database.count("fixture_sync_runs"), 0);
@@ -468,6 +456,9 @@ test("A5: a failed guarded tail leaves earlier fixture chunks committed and the 
 
     assert.equal(result.ok, false);
     database.d1.beforeBatch = null;
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "ingest_failed");
+    assert.equal(result.sitesStatus, 500);
 
     // A fixture-only chunk committed before the guarded tail. This is the
     // documented non-atomic window, observed on the real engine.
@@ -490,6 +481,26 @@ test("A5: a failed guarded tail leaves earlier fixture chunks committed and the 
     assert.equal(page.fixtures.length, fixtures);
     assert.equal(page.lastSyncedAt, null);
     assert.equal(page.lastDataReceivedAt, null);
+
+    // The runbook's partial-write identification query must find this state.
+    const drift = await database.all(`
+      SELECT f.competition_id,
+             MAX(f.last_synced_at) AS newest_fixture,
+             s.last_attempt_status,
+             s.last_succeeded_at
+      FROM fixtures f
+      LEFT JOIN competition_sync_state s
+             ON s.competition_id = f.competition_id
+      GROUP BY f.competition_id
+      HAVING newest_fixture > COALESCE(s.last_succeeded_at, '')
+      ORDER BY newest_fixture DESC
+    `);
+    assert.deepEqual(
+      drift.map((row) => row.competition_id),
+      ["cmp_premier_league"],
+      "the documented drift query must detect the partial write",
+    );
+    assert.equal(drift[0].last_succeeded_at, null);
   }, LEDGER_MIGRATIONS);
 });
 

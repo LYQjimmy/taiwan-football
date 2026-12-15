@@ -832,3 +832,146 @@ test("G-07: a successful run commits run, state and both settlements in one tail
     );
   }, LEDGER_MIGRATIONS);
 });
+
+/* -------------------------------------------------------------------------- */
+/* D-A: the run summary must follow the Ingest verdict, both governed paths    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Run the real governed pipeline with an Ingest that refuses the evidence.
+ * `overrides.ingest` replaces the route (as in G-03); otherwise the real route
+ * runs and `beforeIngest` fires immediately before it, which is how a lease is
+ * expired after the claim but before settlement.
+ */
+async function runRefusedIngest(database, {
+  overrides = {},
+  beforeIngest,
+  sidecarEnv = {},
+} = {}) {
+  const route = governedRouter(harness, overrides);
+  const clock = fakeClock(new Date());
+  return withEnv({ ...ROUTE_ENV, ...GOVERNANCE_ENV }, async () => {
+    return runSidecar(harness, {
+      env: { MATCHES_QUOTA_GOVERNANCE: "enabled", ...sidecarEnv },
+      now: clock.clock(),
+      clock: clock.clock,
+      sleep: clock.sleep,
+      requestIntervalMs: 0,
+      handler: async (url, init) => {
+        if (url.hostname === "sites.test" && url.pathname.endsWith("/ingest")) {
+          await beforeIngest?.();
+        }
+        return route(url, init);
+      },
+    });
+  });
+}
+
+function succeedingProvider(overrides = {}) {
+  return {
+    leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+    fixtures: () => ({ body: apiFootballFixtures([]) }),
+    ...overrides,
+  };
+}
+
+test("D-A1: an ingest 409 lease_lost is reported as failed with its reason", async () => {
+  await withDatabase(async (database) => {
+    const { result } = await runRefusedIngest(database, {
+      overrides: succeedingProvider(),
+      beforeIngest: () => {
+        // Expire the owner's lease after the claim, before settlement. The
+        // reservation stays reserved; no automatic reclamation exists.
+        database.sqlite
+          .prepare("UPDATE pipeline_leases SET expires_at = ? WHERE lease_name = ?")
+          .run("2000-01-01T00:00:00.000Z", harness.modules.quota.QUOTA_LEASE_NAME);
+      },
+    });
+
+    // Pre-fix this was `{ ok: false, status: "succeeded", reason: undefined }`.
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "lease_lost");
+    assert.equal(result.status, "failed");
+    assert.notEqual(result.status, "succeeded");
+    assert.equal(result.sitesStatus, 409);
+
+    // Nothing was committed for the refused run.
+    assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 0);
+    assert.equal(countRows(database.sqlite, "competition_sync_state"), 0);
+    const open = database.sqlite
+      .prepare("SELECT state, consumed FROM quota_reservations")
+      .all();
+    assert.equal(open.length, 2);
+    assert.ok(open.every((row) => row.state === "reserved" && row.consumed === null));
+  }, LEDGER_MIGRATIONS);
+});
+
+test("D-A2: an ingest 409 run_conflict is reported as failed with its reason", async () => {
+  await withDatabase(async (database) => {
+    const { result } = await runRefusedIngest(database, {
+      overrides: succeedingProvider({
+        ingest: () => ({ status: 409, body: { error: "run_conflict" } }),
+      }),
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "run_conflict");
+    assert.equal(result.status, "failed");
+    assert.notEqual(result.status, "succeeded");
+    assert.equal(result.sitesStatus, 409);
+  }, LEDGER_MIGRATIONS);
+});
+
+test("D-A3: an ingest 503 without an error body is reported as sites_http_503", async () => {
+  await withDatabase(async (database) => {
+    const { result } = await runRefusedIngest(database, {
+      overrides: succeedingProvider({ ingest: () => ({ status: 503 }) }),
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "sites_http_503");
+    assert.equal(result.status, "failed");
+    assert.notEqual(result.status, "succeeded");
+    assert.equal(result.sitesStatus, 503);
+  }, LEDGER_MIGRATIONS);
+});
+
+test("D-A4: an ingest network error is reported as failed with sites_network", async () => {
+  await withDatabase(async (database) => {
+    const { result } = await runRefusedIngest(database, {
+      overrides: succeedingProvider({
+        ingest: () => {
+          throw new Error("ingest_network_down");
+        },
+      }),
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "sites_network");
+    assert.equal(result.status, "failed");
+    assert.notEqual(result.status, "succeeded");
+    assert.equal(result.sitesStatus, 0);
+  }, LEDGER_MIGRATIONS);
+});
+
+test("D-A5: the football-data-only governed path also follows the ingest verdict", async () => {
+  await withDatabase(async (database) => {
+    const { result, calls } = await runRefusedIngest(database, {
+      // No API-Football key selects the second governed path; football-data is
+      // audit-only and therefore makes no claim.
+      sidecarEnv: { API_FOOTBALL_KEY: "" },
+      overrides: {
+        footballData: () => ({ body: footballDataMatches([]) }),
+        ingest: () => ({ status: 500, body: { error: "quota_store_unavailable" } }),
+      },
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "quota_store_unavailable");
+    assert.equal(result.status, "failed");
+    assert.notEqual(result.status, "succeeded");
+    assert.equal(result.sitesStatus, 500);
+    assert.equal(result.apiFootballRequests, 0);
+    assert.equal(claimCalls(calls).length, 0, "the audit-only path must not claim");
+  }, LEDGER_MIGRATIONS);
+});

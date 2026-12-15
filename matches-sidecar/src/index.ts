@@ -1141,10 +1141,18 @@ function governedRunResult(
   status: "succeeded" | "partial" | "failed",
   reason?: string,
 ) {
+  // Ingest has the final word: if it refused the evidence, nothing was
+  // committed, so the run is failed and the Ingest reason wins over the
+  // provider-side `reason`. That provider reason is already in `ctx.tags`, so
+  // nothing is lost. A successful Ingest keeps the provider summary as is: a
+  // fetch that failed still reports `status: "failed"` with its reason while
+  // `ok: true` records that the evidence itself was accepted (D-A).
+  const accepted = posted.ok;
+  const finalReason = accepted ? reason : posted.reason;
   return {
-    ok: posted.ok,
-    ...(reason ? { reason } : {}),
-    status,
+    ok: accepted,
+    ...(finalReason ? { reason: finalReason } : {}),
+    status: accepted ? status : "failed",
     windowFrom: from,
     windowTo: to,
     apiFootballRequests: ctx.providerRequests,
