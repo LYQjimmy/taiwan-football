@@ -14,6 +14,7 @@
 //   A5  non-atomic fixture chunk partial write and its public presentation
 //   A6  recovery after a partial write
 //   A7  stale "last synced" presentation after a partial failure
+//   A8  counter-example: a normal partial sync is not a partial write (DOC-01)
 //
 // Nothing here enables governance in production, calls a provider, or changes a
 // migration. Governance is enabled only through the runtime env of the test.
@@ -483,16 +484,19 @@ test("A5: a failed guarded tail leaves earlier fixture chunks committed and the 
     assert.equal(page.lastDataReceivedAt, null);
 
     // The runbook's partial-write identification query must find this state.
+    // The discriminating column is `last_data_received_at`, not
+    // `last_succeeded_at`: a normal partial sync also leaves fixtures newer
+    // than the last full success (A8 is the counter-example).
     const drift = await database.all(`
       SELECT f.competition_id,
              MAX(f.last_synced_at) AS newest_fixture,
              s.last_attempt_status,
-             s.last_succeeded_at
+             s.last_data_received_at
       FROM fixtures f
       LEFT JOIN competition_sync_state s
              ON s.competition_id = f.competition_id
       GROUP BY f.competition_id
-      HAVING newest_fixture > COALESCE(s.last_succeeded_at, '')
+      HAVING newest_fixture > COALESCE(s.last_data_received_at, '')
       ORDER BY newest_fixture DESC
     `);
     assert.deepEqual(
@@ -500,7 +504,8 @@ test("A5: a failed guarded tail leaves earlier fixture chunks committed and the 
       ["cmp_premier_league"],
       "the documented drift query must detect the partial write",
     );
-    assert.equal(drift[0].last_succeeded_at, null);
+    assert.equal(drift[0].last_data_received_at, null);
+    assert.equal(drift[0].last_attempt_status, null);
   }, LEDGER_MIGRATIONS);
 });
 
@@ -637,3 +642,120 @@ test("A7: after a partial failure the page keeps the old lastSyncedAt while some
     assert.equal(await database.count("fixture_sync_runs"), 1, "only the first run is recorded");
   }, LEDGER_MIGRATIONS);
 });
+
+/* -------------------------------------------------------------------------- */
+/* A8 — counter-example: a normal partial sync is not a partial write        */
+/* -------------------------------------------------------------------------- */
+
+test("A8: a normal partial sync keeps fixtures and last_data_received_at in step, so the drift query stays empty", async () => {
+  await withMiniflareDatabase(async (database) => {
+    // World Cup qualifying fans out into seven league requests, so one success
+    // plus six provider failures is a competition-level `partial`: the guarded
+    // tail commits, but `last_succeeded_at` stays behind. This is exactly the
+    // state the old `newest_fixture > last_succeeded_at` rule misread as a
+    // partial write (DOC-01).
+    const wcqLeagues = [29, 30, 31, 32, 33, 34, 37];
+    const clock = fakeClock(new Date("2026-06-15T10:00:00.000Z"));
+    const out = await runPipeline(database, {
+      clock,
+      requestIntervalMs: 0,
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: wcqLeagues }) }),
+        fixtures: (url) => {
+          const leagueId = Number(url.searchParams.get("league"));
+          if (leagueId === 29) {
+            return { body: manyFixtures(6, { leagueId: 29 }) };
+          }
+          return { status: 500, body: { error: "provider_unavailable" } };
+        },
+      },
+    });
+    const result = out.result;
+
+    assert.equal(result.ok, true, `partial run was refused: ${result.reason}`);
+    assert.equal(result.status, "partial");
+    assert.equal(result.sitesStatus, 200);
+
+    // The tail committed: run row and sync state exist.
+    const recorded = await runRow(database, result.runId);
+    assert.equal(recorded.status, "partial");
+    const state = await competitionState(database, "cmp_world_cup_qualifiers");
+    assert.equal(state.last_attempt_status, "partial");
+    assert.equal(state.last_data_received_at, out.payload.completedAt);
+    assert.equal(state.last_succeeded_at, null);
+
+    const newest = await database.get(
+      "SELECT MAX(last_synced_at) AS value FROM fixtures WHERE competition_id = ?",
+      "cmp_world_cup_qualifiers",
+    );
+    assert.equal(
+      newest.value,
+      state.last_data_received_at,
+      "a committed partial run advances fixtures and last_data_received_at together",
+    );
+    // `last_succeeded_at` is still null above: the run was never fully
+    // successful, yet the tail committed and the data is real.
+
+    // The old rule flags this healthy partial sync.
+    const legacy = await database.all(`
+      SELECT f.competition_id, MAX(f.last_synced_at) AS newest_fixture
+      FROM fixtures f
+      LEFT JOIN competition_sync_state s
+             ON s.competition_id = f.competition_id
+      GROUP BY f.competition_id
+      HAVING newest_fixture > COALESCE(s.last_succeeded_at, '')
+    `);
+    assert.deepEqual(
+      legacy.map((row) => row.competition_id),
+      ["cmp_world_cup_qualifiers"],
+      "last_succeeded_at alone cannot separate partial from a partial write",
+    );
+
+    // The corrected rule does not: data was received, only the tail was partial.
+    const drift = await database.all(`
+      SELECT f.competition_id,
+             MAX(f.last_synced_at) AS newest_fixture,
+             s.last_attempted_at,
+             s.last_attempt_status,
+             s.last_data_received_at,
+             s.last_succeeded_at
+      FROM fixtures f
+      LEFT JOIN competition_sync_state s
+             ON s.competition_id = f.competition_id
+      GROUP BY f.competition_id
+      HAVING newest_fixture > COALESCE(s.last_data_received_at, '')
+      ORDER BY newest_fixture DESC
+    `);
+    assert.deepEqual(drift, [], "a normal partial sync must not look like a partial write");
+
+    // The second runbook query classifies it as a normal partial.
+    const partial = await database.all(`
+      SELECT f.competition_id,
+             MAX(f.last_synced_at) AS newest_fixture,
+             s.last_attempt_status,
+             s.last_data_received_at,
+             s.last_succeeded_at
+      FROM fixtures f
+      JOIN competition_sync_state s
+        ON s.competition_id = f.competition_id
+      GROUP BY f.competition_id
+      HAVING newest_fixture <= s.last_data_received_at
+         AND (s.last_succeeded_at IS NULL
+              OR s.last_succeeded_at < s.last_data_received_at)
+    `);
+    assert.deepEqual(
+      partial.map((row) => [row.competition_id, row.last_attempt_status]),
+      [["cmp_world_cup_qualifiers", "partial"]],
+    );
+    assert.equal(partial[0].newest_fixture, out.payload.completedAt);
+
+    // Public presentation: lastSyncedAt stays behind while data is visible, and
+    // that is expected for a partial run, not evidence of a lost tail.
+    const page = await harness.modules.publicServer.listUpcomingFixtures("world-cup-qualifiers");
+    assert.equal(page.fixtures.length, 6);
+    assert.equal(page.lastSyncedAt, null);
+    assert.equal(page.lastDataReceivedAt, out.payload.completedAt);
+    assert.equal(await database.count("fixture_sync_runs"), 1);
+  }, LEDGER_MIGRATIONS);
+});
+

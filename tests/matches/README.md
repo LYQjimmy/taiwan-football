@@ -212,6 +212,7 @@ read against it. It covers:
 | A5 | Fixtures committed in an earlier chunk survive a failed tail; the page shows them with no `lastSyncedAt`. |
 | A6 | A later successful run heals the competition without duplicating fixtures. |
 | A7 | After a prior success, a partial failure leaves newer fixture rows under the old `lastSyncedAt`. |
+| A8 | Counter-example: a normal partial sync commits the tail, so `MAX(fixtures.last_synced_at) = last_data_received_at` and the partial-write drift query stays empty; only the legacy `last_succeeded_at` rule would flag it. |
 
 The failure injection replaces one statement inside a real D1 batch with invalid
 SQL, so the rollback is workerd's own, not the harness's. Tests assert
@@ -233,7 +234,10 @@ A4 also asserts the run summary: an expired lease must surface as
 `succeeded` (D-A). A5 asserts `status: "failed"`, `reason: "ingest_failed"`,
 `sitesStatus: 500`. The D-A regression cases in `quota-pipeline.test.mjs`
 cover `lease_lost`, `run_conflict`, an HTTP 503, a network error, and the
-football-data-only path.
+football-data-only path. A5 and A8 together separate the two similar-looking
+states: an Ingest refusal means the guarded tail did not commit, but fixture
+chunks before the tail may already have; a normal `partial` run commits the tail
+and keeps `MAX(fixtures.last_synced_at)` equal to `last_data_received_at`.
 
 Partial-write identification, timestamp semantics, recovery and abnormal
 reservation handling are documented in
