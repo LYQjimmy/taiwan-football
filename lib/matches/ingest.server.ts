@@ -9,6 +9,16 @@ import {
 } from "./reconcile";
 import type { MatchIdentity } from "./reconcile";
 import { controlledChineseTeamName } from "./team-names";
+import { deriveSettlementPayloadDigest } from "./quota-contract";
+import {
+  inspectQuotaPayloadReplay,
+  prepareQuotaSettlement,
+} from "./quota.server";
+import type {
+  QuotaSettlementBatchPlan,
+  QuotaSettlementResult,
+} from "./quota.server";
+import type { QuotaGovernanceSettings } from "./quota-config";
 import type {
   FixtureProvider,
   FixtureStatus,
@@ -44,6 +54,30 @@ type FixtureRow = {
   updated_at: string;
 };
 
+/**
+ * Ingest refusals carry the quota error code so the route can answer 400/409/
+ * 404/500 without guessing from a message. The code is never derived from the
+ * caller's payload; it comes from the Ledger or from the governance check.
+ */
+export class MatchIngestError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, status: number, message: string) {
+    super(message);
+    this.name = "MatchIngestError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export type IngestMatchSyncOptions = {
+  /** Deployment settings; absent/disabled keeps the historical contract. */
+  governance?: QuotaGovernanceSettings;
+  /** Live trusted clock for settlement (tests inject a fake clock). */
+  now?: () => string;
+};
+
 function providerKey(provider: FixtureProvider, providerId: string) {
   return `${provider}:${providerId}`;
 }
@@ -52,16 +86,270 @@ function fixturePairKey(competitionId: string, homeTeamId: string, awayTeamId: s
   return `${competitionId}:${homeTeamId}:${awayTeamId}`;
 }
 
+/**
+ * Write fixture chunks first, then the bookkeeping/settlement tail as **one**
+ * guarded `db.batch()`. The chunk size subtracts the whole reserved tail from
+ * the 75-statement window, so the final transaction can never be split and the
+ * run row, competition state and ledger envelopes commit or roll back together
+ * (G-07). Fixture rows in earlier chunks stay outside the guarantee, as
+ * documented (the existing 1A-5 behaviour).
+ */
+function assertTailFits(tail: number) {
+  if (tail > 75) {
+    throw new MatchIngestError(
+      "quota_store_unavailable",
+      500,
+      "the guarded settlement tail exceeds one D1 batch",
+    );
+  }
+}
+
 async function runBatches(database: D1Database, statements: D1PreparedStatement[]) {
   for (let index = 0; index < statements.length; index += 75) {
     await database.batch(statements.slice(index, index + 75));
   }
 }
 
-export async function ingestMatchSync(payload: MatchSyncPayload) {
+/**
+ * Reserve the whole tail for the final `db.batch()` so the run row,
+ * `competition_sync_state` and every settlement envelope commit or roll back
+ * together. Earlier fixture chunks remain outside the atomic guarantee.
+ */
+async function runBatchesWithTail(
+  database: D1Database,
+  head: D1PreparedStatement[],
+  tail: D1PreparedStatement[],
+): Promise<{
+  finalResults: D1Result<Record<string, unknown>>[];
+  tailOffset: number;
+}> {
+  assertTailFits(tail.length);
+  if (tail.length === 0) {
+    await runBatches(database, head);
+    return { finalResults: [], tailOffset: 0 };
+  }
+  if (head.length === 0) {
+    const finalResults = await database.batch(tail);
+    return { finalResults, tailOffset: 0 };
+  }
+  const chunk = 75 - tail.length;
+  if (chunk <= 0) {
+    throw new MatchIngestError(
+      "quota_store_unavailable",
+      500,
+      "the guarded settlement tail leaves no room for the bookkeeping rows",
+    );
+  }
+  let index = 0;
+  while (head.length - index > chunk) {
+    await database.batch(head.slice(index, index + chunk));
+    index += chunk;
+  }
+  const remainingHead = head.slice(index);
+  const finalResults = await database.batch([...remainingHead, ...tail]);
+  return { finalResults, tailOffset: remainingHead.length };
+}
+
+function isSettlementError(error: unknown): boolean {
+  const message = error instanceof Error
+    ? error.message
+    : typeof error === "string"
+      ? error
+      : "";
+  return /quota_ledger_assertions|quota_reservations_apply_settlement|quota_reservations/.test(
+    message,
+  );
+}
+
+type CompetitionStatus = "succeeded" | "partial" | "failed";
+
+function summarizePayload(payload: MatchSyncPayload) {
+  // A competition only counts as fully succeeded when every supported provider
+  // result for it succeeded. World Cup qualifying fans out into seven league
+  // requests: one success plus six failures is `partial`, not `succeeded`.
+  const supportedResultsByCompetition = new Map<string, typeof payload.results>();
+  for (const result of payload.results) {
+    if (!result.supported) continue;
+    supportedResultsByCompetition.set(result.competitionId, [
+      ...(supportedResultsByCompetition.get(result.competitionId) ?? []),
+      result,
+    ]);
+  }
+  const competitionStatuses = COMPETITIONS.map((competition) => {
+    const results = supportedResultsByCompetition.get(competition.id) ?? [];
+    if (results.length === 0) return "failed" as const;
+    const succeeded = results.filter((result) => result.success).length;
+    if (succeeded === results.length) return "succeeded" as const;
+    return succeeded > 0 ? "partial" as const : "failed" as const;
+  });
+  const reasonByCompetition = new Map<string, string>();
+  for (const competition of COMPETITIONS) {
+    const results = supportedResultsByCompetition.get(competition.id) ?? [];
+    if (
+      results.length > 0 &&
+      results.every((result) => result.success) &&
+      results.some((result) => result.errorClass === "no_required_seasons")
+    ) {
+      // §10: a disjoint season is a legal empty success, but the reason is
+      // still recorded so "we fetched nothing" is distinguishable from
+      // "the provider answered". Baseline payloads never set this.
+      reasonByCompetition.set(competition.id, "no_required_seasons");
+    }
+  }
+  const competitionSucceeded = competitionStatuses.filter(
+    (item) => item === "succeeded",
+  ).length;
+  const competitionPartial = competitionStatuses.filter(
+    (item) => item === "partial",
+  ).length;
+  const competitionFailed = competitionStatuses.filter(
+    (item) => item === "failed",
+  ).length;
+  const competitionStatusById = new Map<string, CompetitionStatus>(
+    COMPETITIONS.map((competition, index) => [
+      competition.id,
+      competitionStatuses[index],
+    ]),
+  );
+  // The schema has only succeeded/failed counters, so competitions_failed
+  // records every competition that did not fully succeed (partial + failed).
+  const competitionNotSucceeded = competitionPartial + competitionFailed;
+  const status = competitionSucceeded === COMPETITIONS.length
+    ? "succeeded"
+    : competitionSucceeded + competitionPartial > 0
+      ? "partial"
+      : "failed";
+  const errors = payload.results
+    .filter((result) => result.supported && !result.success)
+    .map((result) => `${result.competitionId}:${result.provider}:${result.errorClass ?? "unknown"}`)
+    .slice(0, 30);
+  const errorsByCompetition = new Map<string, string[]>();
+  for (const result of payload.results) {
+    if (!result.supported || result.success) continue;
+    errorsByCompetition.set(result.competitionId, [
+      ...(errorsByCompetition.get(result.competitionId) ?? []),
+      `${result.competitionId}:${result.provider}:${result.errorClass ?? "unknown"}`,
+    ]);
+  }
+  return {
+    supportedResultsByCompetition,
+    competitionStatusById,
+    competitionSucceeded,
+    competitionPartial,
+    competitionNotSucceeded,
+    status,
+    errors,
+    errorsByCompetition,
+    reasonByCompetition,
+    fixturesReceived: payload.results
+      .filter((result) => result.supported && result.success)
+      .reduce((total, result) => total + result.fixtures.length, 0),
+  };
+}
+
+async function selectMissingTeamNames(database: D1Database): Promise<string[]> {
+  const rows = (await database.prepare(`
+    SELECT name FROM teams WHERE translation_status = 'missing' ORDER BY name LIMIT 500
+  `).all<{ name: string }>()).results ?? [];
+  return rows.map((row) => row.name);
+}
+
+/**
+ * G-02 replay: the same `runId` and canonical digest must return the original
+ * summary without writing fixtures, a run row or a counter. The summary is
+ * recomputed from the same canonical payload (the digest matched), while the
+ * missing-name list reflects the current database.
+ */
+async function replaySummary(
+  database: D1Database,
+  payload: MatchSyncPayload,
+  runId: string,
+) {
+  const summary = summarizePayload(payload);
+  const missingTeamNames = await selectMissingTeamNames(database);
+  return {
+    runId,
+    status: summary.status,
+    competitionsSucceeded: summary.competitionSucceeded,
+    competitionsPartial: summary.competitionPartial,
+    competitionsFailed: summary.competitionNotSucceeded,
+    fixturesReceived: summary.fixturesReceived,
+    missingTeamNames,
+    replayed: true,
+  };
+}
+
+export async function ingestMatchSync(
+  payload: MatchSyncPayload,
+  options: IngestMatchSyncOptions = {},
+) {
   const database = await getD1();
+  // Fixture and run timestamps keep using the canonical payload instant; the
+  // ledger settlement uses a live clock read immediately before the final batch
+  // (G-06), never the payload.
   const now = payload.completedAt;
+  const runId = payload.runId ?? `fixture_sync_${crypto.randomUUID()}`;
   const statements: D1PreparedStatement[] = [];
+
+  let payloadDigest: string | null = null;
+  if (options.governance?.enabled) {
+    if (options.governance.error) {
+      throw new MatchIngestError(options.governance.error, 400, "quota governance is misconfigured");
+    }
+    // G-02: once governance is enabled, a payload that contains API-Football
+    // activity must carry the stable run id and a non-empty envelope array.
+    // A football-data-only run spends no governed API-Football unit and is the
+    // one legitimate payload with no envelope (§7.5 rule 8 / §11.1).
+    const hasApiFootballActivity =
+      payload.requestCounts.apiFootball > 0 ||
+      payload.results.some((result) => result.provider === "api_football");
+    if (hasApiFootballActivity) {
+      if (!payload.runId || !payload.quota || payload.quota.length === 0) {
+        throw new MatchIngestError("quota_required", 400, "a quota envelope array is required");
+      }
+    } else if (payload.quota && payload.quota.length > 0 && !payload.runId) {
+      throw new MatchIngestError("quota_required", 400, "a quota payload requires a run id");
+    }
+    if (payload.quota && payload.quota.length > 0) {
+      // G-05: Ingest derives the canonical digest itself. A caller-supplied
+      // value is never trusted as proof of payload identity.
+      payloadDigest = await deriveSettlementPayloadDigest({
+        runId,
+        envelopes: payload.quota,
+      });
+
+      // G-02: the lease is released by the original settlement, so a
+      // lost-response retry must be recognised before `settleQuota` answers
+      // `lease_lost`. Only a run row committed together with exactly these
+      // recorded envelopes is a replay; anything else under the same runId is
+      // a conflict and writes nothing.
+      let replayState: "replay" | "conflict" | "none";
+      try {
+        replayState = await inspectQuotaPayloadReplay({
+          runId,
+          payloadDigest,
+          envelopes: payload.quota,
+          database,
+        });
+      } catch {
+        throw new MatchIngestError(
+          "quota_store_unavailable",
+          500,
+          "the quota replay check failed",
+        );
+      }
+      if (replayState === "replay") {
+        return replaySummary(database, payload, runId);
+      }
+      if (replayState === "conflict") {
+        throw new MatchIngestError(
+          "run_conflict",
+          409,
+          "the run id already belongs to a different payload",
+        );
+      }
+    }
+  }
 
   for (const competition of COMPETITIONS) {
     statements.push(
@@ -597,60 +885,22 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
     for (const fixture of result.fixtures) ingestFixture(fixture);
   }
 
-  // A competition only counts as fully succeeded when every supported provider
-  // result for it succeeded. World Cup qualifying fans out into seven league
-  // requests: one success plus six failures is `partial`, not `succeeded`.
-  const supportedResultsByCompetition = new Map<string, typeof payload.results>();
-  for (const result of payload.results) {
-    if (!result.supported) continue;
-    supportedResultsByCompetition.set(result.competitionId, [
-      ...(supportedResultsByCompetition.get(result.competitionId) ?? []),
-      result,
-    ]);
-  }
-  const competitionStatuses = COMPETITIONS.map((competition) => {
-    const results = supportedResultsByCompetition.get(competition.id) ?? [];
-    if (results.length === 0) return "failed" as const;
-    const succeeded = results.filter((result) => result.success).length;
-    if (succeeded === results.length) return "succeeded" as const;
-    return succeeded > 0 ? "partial" as const : "failed" as const;
-  });
-  const competitionSucceeded = competitionStatuses.filter(
-    (item) => item === "succeeded",
-  ).length;
-  const competitionPartial = competitionStatuses.filter(
-    (item) => item === "partial",
-  ).length;
-  const competitionFailed = competitionStatuses.filter(
-    (item) => item === "failed",
-  ).length;
-  const competitionStatusById = new Map(
-    COMPETITIONS.map((competition, index) => [
-      competition.id,
-      competitionStatuses[index],
-    ]),
-  );
-  // The schema has only succeeded/failed counters, so competitions_failed
-  // records every competition that did not fully succeed (partial + failed).
-  const competitionNotSucceeded = competitionPartial + competitionFailed;
-  const status = competitionSucceeded === COMPETITIONS.length
-    ? "succeeded"
-    : competitionSucceeded + competitionPartial > 0
-      ? "partial"
-      : "failed";
-  const errors = payload.results
-    .filter((result) => result.supported && !result.success)
-    .map((result) => `${result.competitionId}:${result.provider}:${result.errorClass ?? "unknown"}`)
-    .slice(0, 30);
-  const errorsByCompetition = new Map<string, string[]>();
-  for (const result of payload.results) {
-    if (!result.supported || result.success) continue;
-    errorsByCompetition.set(result.competitionId, [
-      ...(errorsByCompetition.get(result.competitionId) ?? []),
-      `${result.competitionId}:${result.provider}:${result.errorClass ?? "unknown"}`,
-    ]);
-  }
-  const runId = `fixture_sync_${crypto.randomUUID()}`;
+  const bookkeepingStart = statements.length;
+  const summary = summarizePayload(payload);
+  const {
+    supportedResultsByCompetition,
+    competitionStatusById,
+    competitionSucceeded,
+    competitionNotSucceeded,
+    status,
+    errors,
+    errorsByCompetition,
+    reasonByCompetition,
+  } = summary;
+  const runTags = payload.tags ?? [];
+  // Run tags are operational evidence; keep them ahead of the 30-entry cap so
+  // a `quota_observation_degraded` or `quota_rate_limited` tag is never lost.
+  const runSummaryEntries = [...runTags, ...errors].slice(0, 30);
   statements.push(
     database.prepare(`
       INSERT INTO fixture_sync_runs (
@@ -669,8 +919,8 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
       payload.requestCounts.footballData,
       competitionSucceeded,
       competitionNotSucceeded,
-      successfulResults.reduce((total, result) => total + result.fixtures.length, 0),
-      errors.length ? JSON.stringify(errors) : null,
+      summary.fixturesReceived,
+      runSummaryEntries.length ? JSON.stringify(runSummaryEntries) : null,
       now,
     ),
   );
@@ -751,7 +1001,7 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
         competitionStatus === "failed" ? null : now,
         competitionStatus,
         competitionStatus === "succeeded"
-          ? null
+          ? reasonByCompetition.get(competitionId) ?? null
           : competitionErrors.length
             ? JSON.stringify(competitionErrors.slice(0, 30))
             : null,
@@ -760,21 +1010,85 @@ export async function ingestMatchSync(payload: MatchSyncPayload) {
     );
   }
 
-  await runBatches(database, statements);
-  const missingNames = (await database.prepare(`
-    SELECT name FROM teams WHERE translation_status = 'missing' ORDER BY name LIMIT 500
-  `).all<{ name: string }>()).results?.map((row) => row.name) ?? [];
+  let settlementPlan: QuotaSettlementBatchPlan | null = null;
+  if (payloadDigest && payload.quota) {
+    // Read the live clock at the operation, after the fixture statements are
+    // prepared but before any write: the lease epoch must still be live at the
+    // moment the batch settles, not at request start (G-06).
+    const settlementNow = options.now?.() ?? new Date().toISOString();
+    const prepared = await prepareQuotaSettlement({
+      runId,
+      payloadDigest,
+      envelopes: payload.quota,
+      database,
+      now: settlementNow,
+    });
+    if (!prepared.ok) {
+      throw new MatchIngestError(prepared.code, prepared.status, prepared.message);
+    }
+    if (prepared.plan.replayed) {
+      // Whole-payload replay: the run row and every envelope already committed.
+      // Do not rewrite fixtures or the run row; return the same summary.
+      return replaySummary(database, payload, runId);
+    }
+    const existingRun = await database
+      .prepare("SELECT run_id FROM fixture_sync_runs WHERE run_id = ?")
+      .bind(runId)
+      .first<{ run_id: string }>();
+    if (existingRun) {
+      throw new MatchIngestError(
+        "run_conflict",
+        409,
+        "the run id already belongs to a different payload",
+      );
+    }
+    settlementPlan = prepared.plan;
+  }
+
+  let finalResults:
+    | { finalResults: D1Result<Record<string, unknown>>[]; tailOffset: number }
+    | null = null;
+  if (settlementPlan) {
+    const tail = statements.splice(bookkeepingStart);
+    const bookkeepingTailLength = tail.length;
+    // G-07: the settlement statements join the run row and competition state in
+    // the same final batch. The Ledger's in-batch assertion rolls the whole
+    // tail back if any envelope is partial or raced.
+    tail.push(...settlementPlan.statements);
+    try {
+      finalResults = await runBatchesWithTail(database, statements, tail);
+    } catch (error) {
+      if (isSettlementError(error)) {
+        const diagnosis = await settlementPlan.diagnose();
+        throw new MatchIngestError(diagnosis.code, diagnosis.status, diagnosis.message);
+      }
+      throw error;
+    }
+    const settlement: QuotaSettlementResult = settlementPlan.interpret(
+      finalResults.finalResults.slice(
+        finalResults.tailOffset + bookkeepingTailLength,
+      ),
+    );
+    if (!settlement.ok) {
+      // The assertion should already have aborted. If a build still reaches
+      // here, never report the run as successful.
+      throw new MatchIngestError(settlement.code, settlement.status, settlement.message);
+    }
+  } else {
+    // Ungoverned baseline path: preserve the historical 75-statement chunking
+    // exactly (governance is off by default and the ledger is not involved).
+    await runBatches(database, statements);
+  }
+
+  const missingNames = await selectMissingTeamNames(database);
 
   return {
     runId,
     status,
     competitionsSucceeded: competitionSucceeded,
-    competitionsPartial: competitionPartial,
+    competitionsPartial: summary.competitionPartial,
     competitionsFailed: competitionNotSucceeded,
-    fixturesReceived: successfulResults.reduce(
-      (total, result) => total + result.fixtures.length,
-      0,
-    ),
+    fixturesReceived: summary.fixturesReceived,
     missingTeamNames: missingNames,
   };
 }

@@ -1,4 +1,8 @@
 import { COMPETITIONS, getCompetitionBySlug } from "./catalog";
+import {
+  isQuotaRunId,
+  parseQuotaSettlementEnvelope,
+} from "./quota-contract";
 import type {
   CompetitionSyncResult,
   FixtureProvider,
@@ -320,6 +324,45 @@ export function parseMatchSyncPayload(value: unknown): MatchSyncPayload {
     throw new Error("invalid_sync_payload");
   }
 
+  let runId: string | undefined;
+  if (value.runId !== undefined) {
+    if (!isQuotaRunId(value.runId)) throw new Error("invalid_sync_payload");
+    runId = value.runId;
+  }
+
+  let quota: MatchSyncPayload["quota"];
+  if (value.quota !== undefined) {
+    // Mode A has exactly two phases (catalog + fixtures). More than two
+    // envelopes is not a shape Ingest can settle in one run.
+    if (!Array.isArray(value.quota) || value.quota.length > 2) {
+      throw new Error("invalid_sync_payload");
+    }
+    const reservationIds = new Set<string>();
+    const parsed = value.quota.map((entry) => {
+      const envelope = parseQuotaSettlementEnvelope(entry);
+      if (!envelope || reservationIds.has(envelope.reservationId)) {
+        throw new Error("invalid_sync_payload");
+      }
+      reservationIds.add(envelope.reservationId);
+      return envelope;
+    });
+    quota = parsed;
+  }
+
+  let tags: string[] | undefined;
+  if (value.tags !== undefined) {
+    if (
+      !Array.isArray(value.tags) ||
+      value.tags.length > 16 ||
+      value.tags.some(
+        (tag) => typeof tag !== "string" || !/^[a-z0-9_:-]{1,80}$/.test(tag),
+      )
+    ) {
+      throw new Error("invalid_sync_payload");
+    }
+    tags = value.tags as string[];
+  }
+
   return {
     startedAt: new Date(value.startedAt).toISOString(),
     completedAt: new Date(value.completedAt).toISOString(),
@@ -330,6 +373,9 @@ export function parseMatchSyncPayload(value: unknown): MatchSyncPayload {
       footballData: value.requestCounts.footballData as number,
     },
     results: results as CompetitionSyncResult[],
+    ...(runId !== undefined ? { runId } : {}),
+    ...(quota !== undefined ? { quota } : {}),
+    ...(tags !== undefined ? { tags } : {}),
   };
 }
 

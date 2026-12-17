@@ -4,8 +4,8 @@
 // `node:sqlite` database with an explicit fake clock. They do not call any
 // provider; the ledger never does. Cases that structurally require the
 // sidecar/ingest pipeline (pacing, subrequest guard, plan construction,
-// run/competition reporting) are recorded as Deferred in the matrix at the
-// bottom of this file and are not asserted here.
+// run/competition reporting) are asserted in quota-pipeline.test.mjs; the
+// matrix at the bottom of this file confirms every Q case now has a test.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -1916,26 +1916,16 @@ test("an 0000-0004 database upgrades to 0005 without changing its data", async (
 });
 
 // Q cases that structurally require the 1A-6b-2 sidecar/ingest integration.
-// They are Deferred, never reported as passing.
-const DEFERRED = new Map([
-  ["Q-36", "sidecar preflight: /status unreachable with no same-day row"],
-  ["Q-37", "sidecar run tagging: quota_observation_degraded"],
-  ["Q-38", "sidecar/ingest: claim B denied suppresses every fixture call"],
-  ["Q-39", "sidecar: double-season plan reduction in Mode A"],
-  ["Q-42", "sidecar: 50-subrequest budget guard"],
-  ["Q-43", "sidecar: 7 s global pacing"],
-  ["Q-44", "sidecar: per-minute header wait"],
-  ["Q-45", "sidecar: football-data-only pacing path (claim refusal is checked at the ledger)"],
-  ["Q-47", "sidecar: football-data per-minute pacing"],
-  ["Q-48", "ingest/reporting: competition_sync_state on an unattempted item"],
-  ["Q-49", "ingest/reporting: fixture_sync_runs status"],
-  ["Q-50", "sidecar: 429 mid-run classification"],
-  ["Q-65", "sidecar: catalog season/window overlap"],
-  ["Q-66", "sidecar: catalog_incomplete classification"],
-  ["Q-67", "sidecar: empty required plan run"],
-]);
+// They are asserted in tests/matches/behavior/quota-pipeline.test.mjs instead
+// of this ledger-only suite; the matrix check below confirms each one has a
+// corresponding integration test.
+const INTEGRATION_CASES = [
+  "Q-36", "Q-37", "Q-38", "Q-39", "Q-42", "Q-43", "Q-44", "Q-45",
+  "Q-47", "Q-48", "Q-49", "Q-50", "Q-65", "Q-66", "Q-67",
+];
+const DEFERRED = new Map();
 
-test("acceptance matrix: every Q case is Pass or Deferred", () => {
+test("acceptance matrix: every Q case is Pass or Deferred", async () => {
   const all = Array.from(
     { length: 74 },
     (_, index) => `Q-${String(index + 1).padStart(2, "0")}`,
@@ -1948,7 +1938,36 @@ test("acceptance matrix: every Q case is Pass or Deferred", () => {
   }
 
   const pass = all.filter((id) => !DEFERRED.has(id));
-  assert.equal(pass.length, 59);
-  assert.equal(DEFERRED.size, 15);
+  assert.equal(pass.length, 74);
+  assert.equal(DEFERRED.size, 0);
   assert.equal(pass.length + DEFERRED.size, 74);
+
+  const pipeline = await readFile(
+    path.join(ROOT, "tests/matches/behavior/quota-pipeline.test.mjs"),
+    "utf8",
+  );
+  const ledger = await readFile(
+    path.join(ROOT, "tests/matches/behavior/quota-ledger.test.mjs"),
+    "utf8",
+  );
+  const integration = new Set(INTEGRATION_CASES);
+  for (const id of all) {
+    const title = new RegExp(`^test\\(["\`][^\\n]*\\b${id}\\b`, "m");
+    if (integration.has(id)) {
+      assert.match(
+        pipeline,
+        title,
+        `${id} needs an integration test in quota-pipeline.test.mjs`,
+      );
+    } else {
+      assert.match(
+        ledger,
+        title,
+        `${id} is neither Deferred nor covered by a test in quota-ledger.test.mjs`,
+      );
+    }
+  }
+  for (const id of INTEGRATION_CASES) {
+    assert.ok(all.includes(id), `${id} is not a real case`);
+  }
 });

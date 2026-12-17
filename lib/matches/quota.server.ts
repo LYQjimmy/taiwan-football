@@ -23,12 +23,36 @@ import { getD1 } from "../../db";
  * uses the existing `getD1()` seam.
  */
 
+import {
+  canonicalPlanItems,
+  canonicalSettlementPayload,
+  derivePlanDigest,
+  deriveSettlementPayloadDigest,
+  isQuotaOwnerToken,
+  isQuotaRunId,
+  sha256Hex,
+} from "./quota-contract";
+import type {
+  QuotaPhase,
+  QuotaPlanItem,
+  QuotaProvider,
+  QuotaPurpose,
+  QuotaSettlementEnvelopeShape,
+} from "./quota-contract";
+
+export type { QuotaPhase, QuotaPlanItem, QuotaProvider, QuotaPurpose };
+export {
+  canonicalPlanItems,
+  canonicalSettlementPayload,
+  derivePlanDigest,
+  deriveSettlementPayloadDigest,
+  isQuotaOwnerToken,
+  isQuotaRunId,
+};
+
 export const QUOTA_LEASE_NAME = "matches-sidecar-sync";
 export const DEFAULT_LEASE_TTL_MS = 20 * 60 * 1_000;
 
-export type QuotaProvider = "api_football" | "football_data";
-export type QuotaPurpose = "schedule" | "retry" | "manual";
-export type QuotaPhase = "catalog" | "fixtures";
 export type QuotaEnforcement = "daily" | "rate_only";
 export type QuotaObservationSource = "status" | "header" | "config";
 
@@ -202,16 +226,6 @@ function isAssertionFailure(error: unknown): boolean {
       : error;
   const message = cause instanceof Error ? cause.message : String(cause ?? "");
   return /quota_ledger_assertions/.test(message);
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(value),
-  );
-  return [...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
 }
 
 function affectedRows(result: D1Result<Record<string, unknown>> | undefined): number | null {
@@ -524,11 +538,6 @@ export function normalizeObservation(input: QuotaObservation): QuotaObservation 
 /* Plan and id derivation                                                     */
 /* -------------------------------------------------------------------------- */
 
-export type QuotaPlanItem = {
-  leagueId: number;
-  season: number;
-};
-
 function planItemFromUnknown(value: unknown): QuotaPlanItem {
   if (!value || typeof value !== "object") {
     throw new QuotaInputError("plan_mismatch", "plan item must be an object");
@@ -575,22 +584,6 @@ export function normalizeReportedPlanItems(items: unknown): QuotaPlanItem[] {
     seen.add(key);
     return parsed;
   });
-}
-
-export function canonicalPlanItems(items: readonly QuotaPlanItem[]): string {
-  return JSON.stringify(
-    items.map(({ leagueId, season }) => ({ leagueId, season })),
-  );
-}
-
-export async function derivePlanDigest(
-  provider: QuotaProvider,
-  quotaDay: string,
-  items: readonly QuotaPlanItem[],
-): Promise<string> {
-  return sha256Hex(
-    `quota-plan-v1\n${provider}\n${quotaDay}\n${canonicalPlanItems(items)}`,
-  );
 }
 
 export async function deriveReservationId(input: {
@@ -1645,15 +1638,7 @@ async function claimQuotaInternal(input: QuotaClaimInput): Promise<QuotaClaimRes
 /* Settlement                                                                 */
 /* -------------------------------------------------------------------------- */
 
-export type QuotaSettlementEnvelope = {
-  reservationId: string;
-  ownerToken: string;
-  quotaDay: string;
-  consumed: number;
-  planDigest?: string | null;
-  reportedItems?: QuotaPlanItem[] | null;
-  providerRemainingAfter?: number | null;
-};
+export type QuotaSettlementEnvelope = QuotaSettlementEnvelopeShape;
 
 export type QuotaSettlementInput = {
   runId: string;
@@ -1998,11 +1983,102 @@ async function diagnoseSettlementFailure(
   }
 }
 
-export async function settleQuota(
+export type QuotaSettlementBatchPlan = {
+  database: D1Database;
+  statements: D1PreparedStatement[];
+  /**
+   * True when every envelope was already settled with this `runId`, digest and
+   * live epoch, and reproduced the recorded envelope (R-06). Ingest uses it to
+   * skip rewriting fixtures and the run row on a whole-payload replay; the
+   * ledger itself still returns the original success.
+   */
+  replayed: boolean;
+  interpret(results: D1Result<Record<string, unknown>>[]): QuotaSettlementResult;
+  diagnose(): Promise<QuotaSettlementFailure>;
+};
+
+export type QuotaSettlementPreparation =
+  | { ok: true; plan: QuotaSettlementBatchPlan }
+  | QuotaSettlementFailure;
+
+/**
+ * Prepare — but do not execute — a settlement batch. This is the seam G-07
+ * needs: Ingest appends these statements to the *same* `db.batch()` that writes
+ * the run row and `competition_sync_state`, so a partial or raced settlement
+ * rolls all three back together. `settleQuota` is the standalone wrapper for
+ * callers that do not need to join another transaction.
+ */
+export type QuotaPayloadReplayState = "replay" | "conflict" | "none";
+
+/**
+ * G-02 lost-response detection, one level above the Ledger. A released lease
+ * makes the Ledger answer `lease_lost` to a second settlement (Q-61/R-03),
+ * but the sidecar may legitimately retry a payload whose response was lost.
+ * The run row is written in the same final batch as the settlements, so its
+ * presence proves the first ingest committed; the recorded envelope set then
+ * has to reproduce exactly. A different canonical payload under the same
+ * `runId` is a conflict, never a second write.
+ */
+export async function inspectQuotaPayloadReplay(input: {
+  runId: string;
+  payloadDigest: string;
+  envelopes: QuotaSettlementEnvelope[];
+  database?: D1Database;
+}): Promise<QuotaPayloadReplayState> {
+  if (
+    !input.runId ||
+    !input.payloadDigest ||
+    !Array.isArray(input.envelopes) ||
+    input.envelopes.length === 0
+  ) {
+    return "none";
+  }
+  const database = await resolveDatabase(input.database);
+  const run = await database
+    .prepare("SELECT run_id FROM fixture_sync_runs WHERE run_id = ?")
+    .bind(input.runId)
+    .first<{ run_id: string }>();
+  if (!run) return "none";
+
+  const placeholders = input.envelopes.map(() => "?").join(", ");
+  const rows = (await database.prepare(`
+    SELECT reservation_id, provider, quota_day, purpose, phase, owner_token,
+           lease_epoch, requested, request_digest, plan_digest, plan_items,
+           settlement_digest, consumed, provider_remaining_after, state,
+           debited, ledger_applied_at, run_id, created_at, expires_at, settled_at
+    FROM quota_reservations
+    WHERE reservation_id IN (${placeholders})
+  `).bind(...input.envelopes.map((envelope) => envelope.reservationId))
+    .all<QuotaReservationRow>()).results ?? [];
+  const byId = new Map(rows.map((row) => [row.reservation_id, row]));
+
+  for (const envelope of input.envelopes) {
+    const row = byId.get(envelope.reservationId);
+    if (
+      !row ||
+      row.state !== "settled" ||
+      !row.ledger_applied_at ||
+      row.run_id !== input.runId ||
+      row.settlement_digest !== input.payloadDigest ||
+      row.owner_token !== envelope.ownerToken ||
+      row.quota_day !== envelope.quotaDay
+    ) {
+      return "conflict";
+    }
+    try {
+      assertReplayMatchesReservation(row, envelope);
+    } catch {
+      return "conflict";
+    }
+  }
+  return "replay";
+}
+
+export async function prepareQuotaSettlement(
   input: QuotaSettlementInput,
-): Promise<QuotaSettlementResult> {
+): Promise<QuotaSettlementPreparation> {
   try {
-    return await settleQuotaInternal(input);
+    return await buildQuotaSettlementPlan(input);
   } catch (error) {
     if (error instanceof QuotaInputError) {
       return settlementFailure(error.code, error.message);
@@ -2014,9 +2090,9 @@ export async function settleQuota(
   }
 }
 
-async function settleQuotaInternal(
+async function buildQuotaSettlementPlan(
   input: QuotaSettlementInput,
-): Promise<QuotaSettlementResult> {
+): Promise<QuotaSettlementPreparation> {
   if (!input.runId || typeof input.runId !== "string") {
     throw new QuotaInputError("quota_policy_invalid", "runId is required");
   }
@@ -2238,69 +2314,94 @@ async function settleQuotaInternal(
       )
   `).bind(QUOTA_LEASE_NAME, owner, owner));
 
+  function interpret(results: D1Result<Record<string, unknown>>[]): QuotaSettlementResult {
+    for (const [reservationId, index] of transitionIndex) {
+      const changes = affectedRows(results[index]);
+      if (changes !== 1) {
+        const finalRow = resultRows<QuotaReservationRow>(results[finalSelectIndex])
+          .find((row) => row.reservation_id === reservationId);
+        if (
+          finalRow?.state === "settled" &&
+          finalRow.ledger_applied_at &&
+          finalRow.settlement_digest === input.payloadDigest
+        ) {
+          replayedById.set(reservationId, true);
+          continue;
+        }
+        return settlementFailure(
+          finalRow?.state === "reserved" ? "lease_lost" : "quota_store_unavailable",
+          "the guarded settlement transition did not apply",
+          reservationId,
+        );
+      }
+    }
+
+    const finalRows = resultRows<QuotaReservationRow>(results[finalSelectIndex]);
+    const finalById = new Map(finalRows.map((row) => [row.reservation_id, row]));
+    const output: QuotaSettlementResultRow[] = [];
+    for (const envelope of input.envelopes) {
+      const row = finalById.get(envelope.reservationId);
+      if (
+        !row ||
+        row.state !== "settled" ||
+        !row.ledger_applied_at ||
+        row.settlement_digest !== input.payloadDigest
+      ) {
+        return settlementFailure(
+          "quota_store_unavailable",
+          "the settlement did not install a complete success state",
+          envelope.reservationId,
+        );
+      }
+      output.push({
+        reservationId: envelope.reservationId,
+        state: "settled",
+        replayed: replayedById.get(envelope.reservationId) ?? false,
+        consumed: row.consumed ?? envelope.consumed,
+        ledgerAppliedAt: row.ledger_applied_at,
+        providerRemainingAfter: row.provider_remaining_after,
+      });
+    }
+
+    const ledgers = resultRows<QuotaLedgerRow>(results[ledgerSelectIndex])
+      .map((row) => toQuotaLedgerView(row));
+
+    return { ok: true, results: output, ledgers };
+  }
+
+  return {
+    ok: true,
+    plan: {
+      database,
+      statements,
+      replayed: input.envelopes.every((envelope) =>
+        replayedById.get(envelope.reservationId) === true,
+      ),
+      interpret,
+      diagnose: () => diagnoseSettlementFailure(database, input, now, owner),
+    },
+  };
+}
+
+export async function settleQuota(
+  input: QuotaSettlementInput,
+): Promise<QuotaSettlementResult> {
+  const preparation = await prepareQuotaSettlement(input);
+  if (!preparation.ok) return preparation;
+  const { plan } = preparation;
+
   let results: D1Result<Record<string, unknown>>[];
   try {
-    results = await runBatch(database, statements);
+    results = await runBatch(plan.database, plan.statements);
   } catch (error) {
     if (!(error instanceof QuotaStoreError)) throw error;
     // The batch is one transaction, so a failed assertion means nothing was
     // applied. Re-read the state to answer with the precise refusal reason
     // instead of a generic 500; a partial commit is impossible.
-    return await diagnoseSettlementFailure(database, input, now, owner);
+    return await plan.diagnose();
   }
 
-  for (const [reservationId, index] of transitionIndex) {
-    const changes = affectedRows(results[index]);
-    if (changes !== 1) {
-      const finalRow = resultRows<QuotaReservationRow>(results[finalSelectIndex])
-        .find((row) => row.reservation_id === reservationId);
-      if (
-        finalRow?.state === "settled" &&
-        finalRow.ledger_applied_at &&
-        finalRow.settlement_digest === input.payloadDigest
-      ) {
-        replayedById.set(reservationId, true);
-        continue;
-      }
-      return settlementFailure(
-        finalRow?.state === "reserved" ? "lease_lost" : "quota_store_unavailable",
-        "the guarded settlement transition did not apply",
-        reservationId,
-      );
-    }
-  }
-
-  const finalRows = resultRows<QuotaReservationRow>(results[finalSelectIndex]);
-  const finalById = new Map(finalRows.map((row) => [row.reservation_id, row]));
-  const output: QuotaSettlementResultRow[] = [];
-  for (const envelope of input.envelopes) {
-    const row = finalById.get(envelope.reservationId);
-    if (
-      !row ||
-      row.state !== "settled" ||
-      !row.ledger_applied_at ||
-      row.settlement_digest !== input.payloadDigest
-    ) {
-      return settlementFailure(
-        "quota_store_unavailable",
-        "the settlement did not install a complete success state",
-        envelope.reservationId,
-      );
-    }
-    output.push({
-      reservationId: envelope.reservationId,
-      state: "settled",
-      replayed: replayedById.get(envelope.reservationId) ?? false,
-      consumed: row.consumed ?? envelope.consumed,
-      ledgerAppliedAt: row.ledger_applied_at,
-      providerRemainingAfter: row.provider_remaining_after,
-    });
-  }
-
-  const ledgers = resultRows<QuotaLedgerRow>(results[ledgerSelectIndex])
-    .map((row) => toQuotaLedgerView(row));
-
-  return { ok: true, results: output, ledgers };
+  return plan.interpret(results);
 }
 
 /* -------------------------------------------------------------------------- */
