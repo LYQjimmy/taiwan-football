@@ -6,7 +6,7 @@
 
 [Google Structured Output 限制](https://ai.google.dev/gemini-api/docs/structured-output#simplifying-complex-schemas)指出，複雜陣列的長度限制會展開項目結構，列舉、分支和巢狀物件也會增加解碼狀態。新版要求所有鍵、封閉物件、指定型別及列舉。可空的字串列舉使用兩個簡單分支，分別允許列舉字串與 JSON null。保留簡單的原因碼陣列上限，複雜陣列的上限由本機執行。長度、去重、證據、索引關聯和發布判定都不能只靠 Schema。實際 HTTP 400 風險須在另行授權的整合測試確認。
 
-[共用字彙](../../lib/news/vocabulary.ts)同時供 TypeScript 型別、Schema 與本機驗證使用。九組列舉逐字匹配，不修正大小寫、別名或空白，不把未知字串轉為 null。「可空」均指鍵仍必填，值可以是 JSON null。字串長度按 JavaScript 字串長度計。
+[共用字彙](../../lib/news/vocabulary.ts)同時供 TypeScript 型別、Schema 與本機驗證使用。十組 Gemini 列舉逐字匹配，不修正大小寫、別名或空白，不把未知字串轉為 null。「可空」均指鍵仍必填，值可以是 JSON null。字串長度按 JavaScript 字串長度計。
 
 ## 各階段差異
 
@@ -18,7 +18,8 @@
 | Analysis · decision | 原 Schema 和本機有兩份清單，指令含其他階段的抽取工作 | 共用 decision，僅 keep 進入斷言階段。reject、needs_review 直接結束 |
 | Analysis · reason_codes | 每項長度僅本機知道 | 最多 20 個非空原因碼，每項最多 200，允許空清單 |
 | Assertions · assertions | 上限只在本機 | 指令最多 30 筆，本機硬性檢查。Schema 不設 maxItems。空清單停止，缺欄位拒收 |
-| assertion_type、predicate | 只指定字串 | 描述與本機要求非空、各最多 100 |
+| assertion_type | 只指定字串 | 描述與本機要求非空、最多 100 |
+| predicate | 只指定字串 | NEWS-RUNTIME-07 共用 15 種關係及待審值 unsupported |
 | subject_text、object_text | 供應商要求字串，本機也可能接受直接傳入 null | 主詞 1–200，受詞最多 300。模型無受詞只可傳空字串，進入內部資料才轉為 null。兩者均須在引句中 |
 | modality | 任意字串可通過供應商 Schema | 共用 modality，必填不可空。official 不代表能發布 |
 | evidence_excerpt、confidence | 缺少長度和範圍提示 | 引句為原文連續片段，1–500。信心值為 0–1 有限數。證據不合格不送往 Events |
@@ -61,13 +62,47 @@
 |---|---|---|
 | Probe | `b18eb43d42910c3d31c044ae72d32fd0ea0caf096a1311cb84b939009bf69728` | `b18eb43d42910c3d31c044ae72d32fd0ea0caf096a1311cb84b939009bf69728` |
 | Analysis | `5820bcb43a8837b8ad37fd1aa41e8894cb467b49a103aeb2b537dc70d9bf4f76` | `5820bcb43a8837b8ad37fd1aa41e8894cb467b49a103aeb2b537dc70d9bf4f76` |
-| Assertions | `556bf200d7bc8870665bcfadf65349e5a2c86ec87ed7a310c568819cd9cd2a71` | `4399f78e179a401d7b7109549f87efd1c00d0846b1595de910253d2103b5174d` |
+| Assertions | `556bf200d7bc8870665bcfadf65349e5a2c86ec87ed7a310c568819cd9cd2a71` | `65f41078e91065d69078abdf2af28dcf5c3511424683eb9dee0b9c4f2cb2414c` |
 | Events | `a0f24fadc126032ee015a824307bdc76a9523d2e568af7d2aaa8540203b2d098` | `cac9d7f52084c9ce94cd76cd00032a696d3fbbd89d585778f6efbc646ddbd420` |
 | Article | `5a46248078b7c45d25b752af3eed0226f3ef5f9fc847a69d008d7995e3e95823` | `5a46248078b7c45d25b752af3eed0226f3ef5f9fc847a69d008d7995e3e95823` |
+
+NEWS-RUNTIME-07 僅更動 Assertions 的 Schema。前版 24ccf9e9 的 Assertions SHA-256 為 `4399f78e179a401d7b7109549f87efd1c00d0846b1595de910253d2103b5174d`。
 
 NEWS-RUNTIME-05 僅更動 Events 的 Schema。前版 15796b4 的 Events SHA-256 為 `9e478112b45f42bdd14b38bba521875354b5db3a718239ae6efe6c56741b4a59`。
 
 [Ajv 與列舉](../../tests/news-system.test.mjs)、[正式轉接器與去敏案例](../../tests/gemini-runtime.test.mjs)、[主站與 Sidecar 的隔離 D1 流程](../../tests/sidecar.test.mjs)隨 `node scripts/check-local.mjs` 執行。Ajv 只驗證 JSON Schema，無法證明 Google 解碼器接受新版結構。
+
+## NEWS-RUNTIME-07 主張關係與發布契約
+
+[24ccf9e9](https://github.com/LYQjimmy/taiwan-football/tree/24ccf9e9056fc2a9bb4f34f9838d20ef768e8a59) 的 Assertions 指令規範了語氣，未限定 predicate。舊 Schema 接受任意字串，解析器只檢查非空和 100 字元上限。兩路真實驗收的 Assertions 請求雜湊相同。Sidecar 的引文、語氣及結構通過，替換合成對照組中單一 predicate 後，`supportedClaim()` 無法產生可引用主張。實際字串未保存，無法判斷模型為何選用它。
+
+最小合成反例以 `Player A could join Club B.` 為原文，保留完整引文、主受詞和 `possible`，只把 `could_join` 改成測試自造的 `synthetic_relation`。舊 Schema 接受，舊發布器拒絕。另一反例使用合法的 `completed_transfer`，仍不得據此宣稱已完成轉會。
+
+### 模型可選關係
+
+[共用字彙](../../lib/news/vocabulary.ts)產生 Assertions 指令中的關係說明及單層字串 enum，兩路的 Gemini 解析器要求逐字相符。15 個關係涵蓋下表句型。第 16 個值 `unsupported` 供不明確或沒有相符關係的主張待審，不能用來發布。原文、語氣和上下文都須通過[證據檢查](../../lib/news/article-evidence.ts)，列舉本身不能證明事實。
+
+| 原文可證明的語意 | 新 Gemini predicate | 舊版轉會資料另可相容的值 |
+|---|---|---|
+| 可能加盟，保留 possible | `could_join` | `rumour` |
+| 正在談判，含尚未成交 | `negotiates` | `negotiations` |
+| 達成協議 | `reached_agreement` | `agreement`、`agreed` |
+| 已談妥個人條件 | `agreed_personal_terms` | `personal_terms` 及一般協議值 |
+| 已加盟、簽約或完成轉會 | `completed_transfer` | `completed`、`joined`、`signed_for` |
+| 交易破局 | `collapsed` | 無 |
+| Here we go 報導，不能當作官宣 | `here_we_go` | 無 |
+| 報價準備、提交、撤回、獲接受、遭拒 | `preparing`、`submitted`、`withdrawn`、`accepted`、`rejected` | `bid` |
+| 主教練任命、辭職 | `appointed`、`resigned` | 舊版只查句型，現在也須精確比對關係 |
+| 球隊奪冠 | `won` | 舊版只查句型，現在也須精確比對關係 |
+
+既有轉會比對器另接受非終局句型的 `pending`，並沿用大小寫、空格及連字號正規化。`pending` 只表示尚無終局，進度仍由原句決定，不把舊值當成特定進度與 Events 比對。個人條件與首輪報價遭拒的雙句證據沿用兩項事實檢查。這些舊值不加入供應商選單，不回寫或猜測模型關係。內部 v2 分析資料仍須經發布器複核，舊人事或冠軍主張若缺乏相符關係，重新驗證時會被擋下。
+
+### 兩路驗收與待審
+
+- 主站 GeminiProvider 和 Sidecar Worker 都呼叫 [analyzeGeminiPost](../../lib/ai/gemini-analysis.ts)。未知字串於 Assertions 階段以固定欄位 `predicate` 拒收，任務待審，不呼叫 Events。明示 `unsupported` 保留主張，由共用規則將分析標為待審。
+- Events 只收到引文、主受詞與語氣，不轉送模型謂詞。主站直接取得事件證據，Sidecar v2 經 evidence 取得相同快照再於 Worker 驗證。若本次選中的主張無法全部重建，或具體關係的引文支持的轉會進度與事件標籤不符，兩路均在撰稿前待審。不得以另一筆合格證據掩蓋不相容主張。既有來源授權、引文、衝突和原子發布檢查均保留。
+- 模型契約採單層 enum，避免自由字串漂移，也不增加巢狀條件及陣列展開。本機保留 30 筆上限。提示及 Schema 標籤升至 `news-understanding-v3`，沿用 `news-v1.5` 任務身分，v1、v2 已完成觀察不得因此重跑。
+- 建置主站和 Worker 後，執行 `node --test --test-name-pattern=RUNTIME-07 tests/news-system.test.mjs tests/gemini-runtime.test.mjs tests/sidecar.test.mjs`。實際解碼相容性及模型選詞仍待獨立授權的真實驗收。
 
 ## NEWS-RUNTIME-05 發布契約矩陣
 

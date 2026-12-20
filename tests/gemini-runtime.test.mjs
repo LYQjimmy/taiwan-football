@@ -51,7 +51,7 @@ function mockSite(t, responses) {
     const schema = body.generationConfig.responseJsonSchema;
     const value = responses[calls.length];
     assert.ok(ajv.validate(schema, value), ajv.errorsText());
-    calls.push({ schema, input: JSON.parse(body.contents[0].parts[0].text) });
+    calls.push({ schema, system: body.systemInstruction.parts[0].text, input: JSON.parse(body.contents[0].parts[0].text) });
     return Response.json({ ...signed(value), usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 } });
   });
   return calls;
@@ -146,7 +146,7 @@ async function cycle(reply, eventsReply = { event_candidates: [] }) {
   const env = { SITES_INTERNAL_BASE_URL: "https://test.chatgpt.site", NEWS_SIDECAR_TOKEN: "synthetic",
     META_PAGE_ACCESS_TOKEN: "synthetic", META_GRAPH_VERSION: "v23.0", META_IG_BUSINESS_ACCOUNT_ID: "123456",
     GEMINI_API_KEY: "synthetic" };
-  let schema, final, events = 0;
+  let schema, final, assertionsRequest, events = 0;
   const sent = [];
   const result = await runScheduledCycle(env, async (url, init) => {
     const u = new URL(url);
@@ -169,13 +169,14 @@ async function cycle(reply, eventsReply = { event_candidates: [] }) {
     if (fields.decision) return Response.json(signed({ decision: "keep", reason_codes: [] }));
     if (fields.assertions) {
       schema = fields.assertions;
+      assertionsRequest = { system: body.systemInstruction.parts[0].text, schema: body.generationConfig.responseJsonSchema };
       return reply();
     }
     events++;
     return Response.json(signed(eventsReply));
   });
   assert.doesNotMatch(JSON.stringify({ sent, result }), /canary/);
-  return { schema, final, events, status: result.processing[0] };
+  return { schema, final, events, assertionsRequest, status: result.processing[0] };
 }
 
 test("runtime sidecar sends unbounded assertion schema and validates 30 signed assertions", async () => {
@@ -309,3 +310,14 @@ for (const [value, reason] of [["private-canary", "business_rule"], ["null", "bu
     assert.doesNotMatch(JSON.stringify(final), /canary|subcategory|output_field/);
   });
 }
+
+test("RUNTIME-07 site and Worker send identical predicate instructions and Schema", async t => {
+  const calls = mockSite(t, [decision, { assertions: [claim] }, { event_candidates: [event] }]);
+  const site = await new GeminiProvider().analyzeRawPost(input, allowDispatch);
+  const worker = await cycle(() => Response.json(signed({ assertions: [claim] })));
+  assert.deepEqual(worker.assertionsRequest, { system: calls[1].system, schema: calls[1].schema });
+  assert.match(calls[1].system, /predicate could_join and modality possible/);
+  assert.deepEqual(worker.final.results[0].analysis.assertions, site.value.assertions);
+  assert.equal(site.value.assertions[0].modality, "possible");
+  assert.equal(site.value.assertions[0].predicate, "could_join");
+});

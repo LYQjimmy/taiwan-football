@@ -53,7 +53,8 @@ function assertion(value: unknown, gemini: boolean): SourceAssertionProposal {
   return {
     assertion_type: string(row.assertion_type, "assertion_type", 100),
     subject_text: string(row.subject_text, "subject_text", 200),
-    predicate: string(row.predicate, "predicate", 100),
+    // Old stored assertions can use legacy labels. New model output must match exactly.
+    predicate: gemini ? enumValue(row.predicate, "predicate", values.predicate) : string(row.predicate, "predicate", 100),
     object_text: gemini && row.object_text === "" ? null : nullableString(row.object_text, "object_text"),
     modality: enumValue(row.modality, "modality", values.modality),
     evidence_excerpt: string(row.evidence_excerpt, "evidence_excerpt", 500),

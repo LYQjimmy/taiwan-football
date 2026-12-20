@@ -2899,9 +2899,11 @@ test("runtime Miniflare D1 keeps invalid signed assertions in review without sto
 for (const route of ["site", "sidecar"]) for (const mode of [
   "no_fee", "uncited_fee", "cited_fee", "subcategory", "contract_length", "from_club",
   "unsupported_frame", "bad_title", "bad_summary", "foreign_id",
+  "unknown_predicate", "ambiguous_predicate", "mixed_predicates", "event_predicate_conflict",
   "stream", "malformed", "purge", "purge_after_assertions", "revised", "expired", "revoked",
 ]) {
-  test("RUNTIME-03/04/05/06 Miniflare D1 full " + route + " " + mode, async t => {
+  const suite = mode.includes("predicate") ? "RUNTIME-07" : "RUNTIME-03/04/05/06";
+  test(suite + " Miniflare D1 full " + route + " " + mode, async t => {
     const database = await runtimeDatabase(t);
     const cutAt = { purge: "decision", purge_after_assertions: "assertions",
       revised: "decision", expired: "decision", revoked: "assertions" }[mode];
@@ -2968,7 +2970,8 @@ for (const route of ["site", "sidecar"]) for (const mode of [
       if (fields.ok) value = { ok: true };
       else if (fields.decision) value = { decision: "keep", reason_codes: ["transfer_report"] };
       else if (fields.assertions) value = { assertions: [{ assertion_type: "transfer", subject_text: "Player A",
-        predicate: mode === "unsupported_frame" ? "completed_transfer" : "could_join",
+        predicate: ({ unsupported_frame: "completed_transfer", unknown_predicate: "synthetic-canary",
+          ambiguous_predicate: "unsupported" })[mode] ?? "could_join",
         object_text: "Club B", modality: "possible", evidence_excerpt: caption, confidence: 0.9 }] };
       else if (fields.event_candidates) value = { event_candidates: [{ category: "transfer",
         subcategory: mode === "subcategory" ? "private-canary" : null,
@@ -2987,6 +2990,11 @@ for (const route of ["site", "sidecar"]) for (const mode of [
       }
       // Deliberately deliver the out-of-schema reply too. A mock assertion thrown
       // inside fetch would be caught as a network failure by the adapter.
+      if (mode === "event_predicate_conflict" && fields.event_candidates) value.event_candidates[0].transfer_status = "agreement";
+      if (mode === "mixed_predicates") {
+        if (fields.assertions) value.assertions.push({ ...value.assertions[0], predicate: "completed_transfer" });
+        if (fields.event_candidates) value.event_candidates[0].assertion_indexes = [0, 1];
+      }
       schemaResults.push(ajv.validate(schema, value));
       return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [
         { thought: true, text: "thought-canary" }, { text: JSON.stringify(value), thoughtSignature: "synthetic-canary" },
@@ -3046,11 +3054,13 @@ for (const route of ["site", "sidecar"]) for (const mode of [
     }
     const publish = mode === "no_fee";
     const expected = ["decision", "assertions", "event_candidates"];
+    if (mode === "unknown_predicate") expected.pop();
     if (route === "sidecar") expected.unshift("ok");
     const articleField = { bad_title: "title", bad_summary: "summary", foreign_id: "used_assertion_ids" }[mode];
     if (publish || articleField) expected.push("title");
     assert.deepEqual(calls, expected);
-    assert.deepEqual(schemaResults, expected.map(k => !(k === "event_candidates" && mode === "subcategory")));
+    assert.deepEqual(schemaResults, expected.map(k => !(k === "event_candidates" && mode === "subcategory") &&
+      !(k === "assertions" && mode === "unknown_predicate")));
     assert.equal(summary.succeeded, Number(publish));
     const run = await database.prepare("SELECT status,input_tokens,output_tokens,error_class,retry_count FROM processing_runs").first();
     assert.equal(run.retry_count, 0);
@@ -3071,7 +3081,19 @@ for (const route of ["site", "sidecar"]) for (const mode of [
         assert.equal(await database.prepare("SELECT count(*) AS n FROM " + table).first("n"), 0);
       }
     }
-    if (mode === "from_club" || mode === "unsupported_frame") {
+    if (mode === "unknown_predicate") {
+      assert.equal(run.error_class, "schema_invalid:http_200" + (route === "site" ? ":business_rule:predicate" : ""));
+      if (route === "sidecar") {
+        assert.equal(summary.processing[0].stage, "assertions");
+        assert.equal(summary.processing[0].output_field, "predicate");
+        assert.equal(summary.processing[0].output_failure, "business_rule");
+      }
+      assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM source_assertions").first("n"), 0);
+    }
+    if (mode === "ambiguous_predicate") {
+      assert.equal(await database.prepare("SELECT assertion_status FROM source_assertions WHERE predicate='unsupported'").first("assertion_status"), "needs_review");
+    }
+    if (["from_club", "unsupported_frame", "mixed_predicates", "event_predicate_conflict"].includes(mode)) {
       const field = mode === "from_club" ? "from_club" : "assertions";
       assert.equal(run.error_class, "publication_hold:" + field);
       if (mode === "from_club") assert.equal(await database.prepare("SELECT from_club_text FROM news_events").first("from_club_text"), "Club C");
@@ -3088,15 +3110,18 @@ for (const route of ["site", "sidecar"]) for (const mode of [
     assert.deepEqual([run.input_tokens, run.output_tokens], [4 * billed, 5 * billed]);
     if (publish) {
       assert.deepEqual(await database.prepare("SELECT pipeline_version,prompt_version,schema_version FROM processing_runs").first(),
-        { pipeline_version: "news-v1.5", prompt_version: "news-understanding-v2", schema_version: "news-understanding-v2" });
+        { pipeline_version: "news-v1.5", prompt_version: "news-understanding-v3", schema_version: "news-understanding-v3" });
       assert.deepEqual(await database.prepare("SELECT prompt_version,schema_version FROM article_revisions").first(),
         { prompt_version: "news-article-evidence-v3", schema_version: "news-public-snapshot-v2" });
-      await write("UPDATE processing_runs SET prompt_version='news-understanding-v1',schema_version='news-understanding-v1'");
-      const repeat = await (await sitePipeline()).processPendingNews({ database, provider: {
-        async analyzeRawPost() { assert.fail("historical replay"); },
-      } });
-      assert.equal(repeat.attempted, 0);
-      assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM processing_runs WHERE status='succeeded' AND prompt_version='news-understanding-v1'").first("n"), 1);
+      for (const version of ["news-understanding-v1", "news-understanding-v2"]) {
+        await write("UPDATE processing_runs SET prompt_version=?,schema_version=?", version, version);
+        const repeat = await (await sitePipeline()).processPendingNews({ database, provider: {
+          async analyzeRawPost() { assert.fail("historical replay"); },
+        } });
+        assert.equal(repeat.attempted, 0);
+        assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM processing_runs WHERE status='succeeded' AND prompt_version=? AND schema_version=?")
+          .bind(version, version).first("n"), 1);
+      }
     }
     if (mode === "uncited_fee") {
       if (route === "site") assert.equal(run.error_class, "schema_invalid:http_200:evidence_mismatch:transfer_fee.wording");
@@ -3119,7 +3144,9 @@ for (const route of ["site", "sidecar"]) for (const mode of [
       assert.deepEqual(evidence.results[0], { evidence_excerpt: caption, title: "Player A 可能加盟 Club B。", summary: "Player A 可能加盟 Club B。" });
       assert.equal(await database.prepare("SELECT subcategory FROM news_events").first("subcategory"), null);
     }
-    assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM news_articles").first("n"), Number(publish));
+    for (const table of ["news_articles", "article_revisions", "article_evidence"]) {
+      assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM " + table).first("n"), Number(publish));
+    }
     assert.doesNotMatch(JSON.stringify([run, summary, evidence.results]), /canary|€20m/);
     assert.deepEqual((await database.prepare("PRAGMA foreign_key_check").all()).results, []);
   });

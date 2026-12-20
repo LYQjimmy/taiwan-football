@@ -1,5 +1,6 @@
 import { currentObservation, granted } from "./observation-sql";
 import { publicClub, unsafeNewsData } from "./rules";
+import type { NewsEnum } from "./vocabulary";
 import type { NewsField } from "./validation";
 import type { AssertionForArticle, EventCandidateProposal } from "./types";
 
@@ -44,7 +45,7 @@ export class PublicationHold extends Error {
 // is also the exact span that can be attributed to this assertion in a revision.
 type Facts = Pick<EventCandidateProposal, "transfer_status" | "transfer_outcome" | "bid_status" | "agreement_scope">;
 type Identity = Pick<EventCandidateProposal, "category" | "players" | "to_club" | "competitions">;
-type Frame = readonly [RegExp, string, Partial<Facts>?];
+type Frame = readonly [RegExp, string, Partial<Facts> | Exclude<NewsEnum<"predicate">, "unsupported">];
 const transferFrames: Frame[] = [
   [/^@p negotiates with @c$/iu, "@p 與 @c 正在談判。", { transfer_status: "negotiations" }],
   [/^@p (?:has )?(?:completed (?:the|his|her) (?:transfer|move) to|joined|signed for) @c$/iu, "@p 已完成轉會，加盟 @c。", { transfer_outcome: "completed" }],
@@ -58,11 +59,11 @@ const transferFrames: Frame[] = [
   [/^@c (?:has withdrawn|withdrew) its (?:bid|offer) for @p$/iu, "@c 已撤回對 @p 的報價。", { transfer_status: "bid", bid_status: "withdrawn" }],
 ];
 const personnelFrames: Frame[] = [
-  [/^@c (?:has |have )?appointed @p as (?:their |its )?(?:head coach|manager)$/iu, "@c 已任命 @p 為主教練。"],
-  [/^@p (?:has )?resigned as (?:head coach|manager) of @c$/iu, "@p 已辭去 @c 主教練職務。"],
+  [/^@c (?:has |have )?appointed @p as (?:their |its )?(?:head coach|manager)$/iu, "@c 已任命 @p 為主教練。", "appointed"],
+  [/^@p (?:has )?resigned as (?:head coach|manager) of @c$/iu, "@p 已辭去 @c 主教練職務。", "resigned"],
 ];
 const majorNewsFrames: Frame[] = [
-  [/^@c (?:has |have )?won (?:the )?@t$/iu, "@c 已贏得 @t 冠軍。"],
+  [/^@c (?:has |have )?won (?:the )?@t$/iu, "@c 已贏得 @t 冠軍。", "won"],
 ];
 // A model must not absorb a qualifier, a direction or an entire clause into
 // an entity name and thereby manufacture a match for a stronger frame.
@@ -155,7 +156,9 @@ export function supportedClaim(event: Identity, assertion: QuotedAssertion, capt
     const frames = event.category === "transfer" ? transferFrames : event.category === "personnel" ? personnelFrames : majorNewsFrames;
     const match = reported.has(assertion.modality) ? frames.find(([pattern]) => pattern.test(frame)) : undefined;
     let template = match?.[1];
-    let facts = match?.[2] ?? {};
+    const relation = match?.[2];
+    if (typeof relation === "string" && assertion.predicate !== relation) continue;
+    let facts: Partial<Facts> = typeof relation === "object" ? relation : {};
     if (event.category === "transfer" && player && club) {
       // A coordinated subject can independently support either named player.
       if (/^(?:@p|@p and [\p{Lu}][\p{L} '.-]*|[\p{Lu}][\p{L} '.-]* and @p) could join @c$/u.test(frame)) {

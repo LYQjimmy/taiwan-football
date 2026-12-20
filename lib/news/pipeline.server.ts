@@ -403,7 +403,16 @@ async function eventEvidence(database: D1Database, eventId: string, event: Event
       draft: { ...a, evidence_excerpt: claim.excerpt, supported_claim: claim.text, current_input: revision_id === revisionId },
     }] : [];
   });
-  const currentClaims = new Set(evidence.filter(a => a.draft.current_input).map(a => a.draft.supported_claim));
+  const current = evidence.filter(a => a.draft.current_input);
+  // A valid claim cannot stand in for a second, incompatible selected assertion.
+  const renderedIds = new Set(current.map(a => a.draft.assertion_id));
+  if (selected.some(a => !renderedIds.has(a.assertion_id))) return [];
+  // Check specific relations against Events. The legacy "pending" label
+  // describes only the outcome, so its progress still comes from the quote.
+  const statuses = current.filter(a => a.draft.predicate.toLowerCase() !== "pending")
+    .map(a => a.facts.transfer_status).filter(Boolean);
+  if (event.transfer_status && statuses.length && !statuses.includes(event.transfer_status)) return [];
+  const currentClaims = new Set(current.map(a => a.draft.supported_claim));
   return evidence.filter(a => currentClaims.has(a.draft.supported_claim));
 }
 

@@ -2,8 +2,8 @@ import type { NewsEnum } from "./vocabulary";
 
 // Processing identity stays stable. Prompt/schema labels apply to newly claimed work only.
 export const NEWS_PIPELINE_VERSION = "news-v1.5";
-export const NEWS_PROMPT_VERSION = "news-understanding-v2";
-export const NEWS_SCHEMA_VERSION = "news-understanding-v2";
+export const NEWS_PROMPT_VERSION = "news-understanding-v3";
+export const NEWS_SCHEMA_VERSION = "news-understanding-v3";
 export const ARTICLE_PROMPT_VERSION = "news-article-evidence-v3";
 
 export type NewsDecision = NewsEnum<"decision">;
