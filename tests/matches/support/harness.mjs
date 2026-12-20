@@ -39,6 +39,11 @@ const MODULE_IDS = {
   quota: "/lib/matches/quota.server.ts",
   quotaConfig: "/lib/matches/quota-config.ts",
   quotaContract: "/lib/matches/quota-contract.ts",
+  catalogCache: "/lib/matches/catalog-cache.ts",
+  drift: "/lib/matches/drift.server.ts",
+  diagnostics: "/lib/matches/diagnostics.server.ts",
+  quotaDashboard: "/lib/matches/quota-dashboard.server.ts",
+  alertRules: "/lib/matches/alert-rules.ts",
   claimRoute: "/app/api/internal/matches-sidecar/quota/claim/route.ts",
 };
 
@@ -51,12 +56,18 @@ export const MIGRATIONS = [
   "drizzle/0003_competition_sync_state.sql",
 ];
 
-// Migrations through the quota ledger. Used by the ledger suite and its
-// fresh-database / `0000-0004` upgrade checks.
+// Migrations through the quota ledger and the 1A-6c candidate payload digest.
+// Used by the ledger suite and its fresh-database / `0000-0004` upgrade checks.
+// The candidate 0007 file is applied here so governed runs can write the new
+// column locally; it is still absent from the production Drizzle journal.
+export const CANDIDATE_PAYLOAD_DIGEST_MIGRATION =
+  "drizzle/0007_fixture_sync_run_payload_digest.sql";
+
 export const LEDGER_MIGRATIONS = [
   ...MIGRATIONS,
   "drizzle/0004_news_public_snapshot.sql",
   "drizzle/0005_match_quota_ledger.sql",
+  CANDIDATE_PAYLOAD_DIGEST_MIGRATION,
 ];
 
 export async function startHarness(moduleNames = ["ingest", "publicServer"]) {
@@ -539,6 +550,7 @@ export async function runSidecar(harness, options = {}) {
     sleep,
     purpose,
     subrequestLimit,
+    catalogCache,
   } = options;
   const mock = installFetchMock(handler ?? providerRouter(overrides));
   const previousClock = globalThis.__SITES_MATCHES_TEST_CLOCK__;
@@ -550,6 +562,7 @@ export async function runSidecar(harness, options = {}) {
     if (sleep !== undefined) runOptions.sleep = sleep;
     if (purpose !== undefined) runOptions.purpose = purpose;
     if (subrequestLimit !== undefined) runOptions.subrequestLimit = subrequestLimit;
+    if (catalogCache !== undefined) runOptions.catalogCache = catalogCache;
     const result = await harness.modules.sidecar.runScheduledMatchSync(
       { ...TEST_ENV, ...env },
       now,

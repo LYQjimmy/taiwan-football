@@ -67,11 +67,10 @@ export async function derivePlanDigest(
  * every field the Ledger records. Plan items are reduced to the canonical
  * pair array; `undefined` and `null` share one representation.
  */
-export function canonicalSettlementPayload(input: {
-  runId: string;
-  envelopes: readonly QuotaSettlementEnvelopeShape[];
-}): string {
-  const envelopes = [...input.envelopes]
+function canonicalEnvelopes(
+  envelopes: readonly QuotaSettlementEnvelopeShape[],
+) {
+  return [...envelopes]
     .sort((left, right) =>
       left.reservationId < right.reservationId
         ? -1
@@ -90,11 +89,16 @@ export function canonicalSettlementPayload(input: {
         : [],
       providerRemainingAfter: envelope.providerRemainingAfter ?? null,
     }));
+}
 
+export function canonicalSettlementPayload(input: {
+  runId: string;
+  envelopes: readonly QuotaSettlementEnvelopeShape[];
+}): string {
   return JSON.stringify({
     version: QUOTA_SETTLEMENT_DIGEST_VERSION,
     runId: input.runId,
-    envelopes,
+    envelopes: canonicalEnvelopes(input.envelopes),
   });
 }
 
@@ -103,6 +107,133 @@ export async function deriveSettlementPayloadDigest(input: {
   envelopes: readonly QuotaSettlementEnvelopeShape[];
 }): Promise<string> {
   return sha256Hex(canonicalSettlementPayload(input));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Whole-payload digest (P0, Phase 1A-6c)                                     */
+/* -------------------------------------------------------------------------- */
+
+export const INGEST_PAYLOAD_DIGEST_VERSION = "matches-sync-payload-v1";
+
+export type IngestDigestTeam = {
+  providerId: string;
+  name: string;
+  logoUrl?: string | null;
+};
+
+export type IngestDigestFixture = {
+  provider: string;
+  providerFixtureId: string;
+  competitionId: string;
+  kickoffAt: string;
+  status: string;
+  round?: string | null;
+  homeTeam: IngestDigestTeam;
+  awayTeam: IngestDigestTeam;
+};
+
+export type IngestDigestResult = {
+  competitionId: string;
+  provider: string;
+  supported: boolean;
+  success: boolean;
+  fixtures: readonly IngestDigestFixture[];
+  errorClass?: string | null;
+};
+
+export type IngestPayloadDigestInput = {
+  runId?: string | null;
+  startedAt: string;
+  completedAt: string;
+  windowFrom: string;
+  windowTo: string;
+  requestCounts: {
+    apiFootball: number;
+    footballData: number;
+  };
+  results: readonly IngestDigestResult[];
+  quota?: readonly QuotaSettlementEnvelopeShape[] | null;
+  tags?: readonly string[] | null;
+};
+
+function canonicalDigestTeam(team: IngestDigestTeam) {
+  return {
+    providerId: team.providerId,
+    name: team.name,
+    logoUrl: team.logoUrl ?? null,
+  };
+}
+
+function canonicalDigestResult(result: IngestDigestResult) {
+  return {
+    competitionId: result.competitionId,
+    provider: result.provider,
+    supported: result.supported,
+    success: result.success,
+    errorClass: result.errorClass ?? null,
+    fixtures: result.fixtures.map((fixture) => ({
+      provider: fixture.provider,
+      providerFixtureId: fixture.providerFixtureId,
+      competitionId: fixture.competitionId,
+      kickoffAt: fixture.kickoffAt,
+      status: fixture.status,
+      round: fixture.round ?? null,
+      homeTeam: canonicalDigestTeam(fixture.homeTeam),
+      awayTeam: canonicalDigestTeam(fixture.awayTeam),
+    })),
+  };
+}
+
+/**
+ * Canonical encoding of the WHOLE Ingest payload (P0). The earlier
+ * settlement digest only covered quota envelopes; two payloads could differ in
+ * fixtures, timestamps, request counts or provider errors while colliding on
+ * the settlement digest. Everything Ingest applies or records is pinned here:
+ *
+ *   * run identity and window instants/dates, request counts;
+ *   * every competition result (provider, supported, success, errorClass);
+ *   * every fixture including both teams, status and round;
+ *   * the canonical quota envelopes and the sorted audit tags.
+ *
+ * Result order and tag order are not semantic (each result is applied by
+ * competition id), so they are sorted for a stable canonical form. Fixtures
+ * inside one result keep their order because Ingest applies them in order and
+ * a reordering can change which duplicate row wins.
+ */
+export function canonicalIngestPayload(input: IngestPayloadDigestInput): string {
+  const results = [...input.results]
+    .sort((left, right) => {
+      if (left.competitionId !== right.competitionId) {
+        return left.competitionId < right.competitionId ? -1 : 1;
+      }
+      if (left.provider !== right.provider) {
+        return left.provider < right.provider ? -1 : 1;
+      }
+      return 0;
+    })
+    .map(canonicalDigestResult);
+
+  return JSON.stringify({
+    version: INGEST_PAYLOAD_DIGEST_VERSION,
+    runId: input.runId ?? null,
+    startedAt: input.startedAt,
+    completedAt: input.completedAt,
+    windowFrom: input.windowFrom,
+    windowTo: input.windowTo,
+    requestCounts: {
+      apiFootball: input.requestCounts.apiFootball,
+      footballData: input.requestCounts.footballData,
+    },
+    results,
+    quota: input.quota ? canonicalEnvelopes(input.quota) : [],
+    tags: input.tags ? [...input.tags].sort() : [],
+  });
+}
+
+export async function deriveIngestPayloadDigest(
+  input: IngestPayloadDigestInput,
+): Promise<string> {
+  return sha256Hex(canonicalIngestPayload(input));
 }
 
 /**

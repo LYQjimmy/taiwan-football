@@ -23,6 +23,16 @@ import type {
   QuotaPurpose,
   QuotaSettlementEnvelopeShape,
 } from "../../lib/matches/quota-contract";
+import {
+  CATALOG_CACHE_KEY,
+  createRuntimeCatalogCacheStore,
+  readCatalogCache,
+  writeCatalogCache,
+} from "../../lib/matches/catalog-cache";
+import type {
+  CatalogCacheStatus,
+  CatalogCacheStore,
+} from "../../lib/matches/catalog-cache";
 
 type QuotaObservation = {
   used: number;
@@ -641,6 +651,9 @@ type GovernedContext = {
   providerRequests: number;
   footballDataRequests: number;
   tags: Set<string>;
+  /** 1A-6c catalog cache outcome and provider requests saved this run. */
+  catalogCache: CatalogCacheStatus;
+  catalogRequestsSaved: number;
 };
 
 type GovernedPlanTask = {
@@ -1163,6 +1176,8 @@ function governedRunResult(
     sitesStatus: posted.status,
     runId: ctx.runId,
     tags: [...ctx.tags],
+    catalogCache: ctx.catalogCache,
+    catalogRequestsSaved: ctx.catalogRequestsSaved,
   };
 }
 
@@ -1362,6 +1377,11 @@ async function runGovernedMatchSync(
   const limit = options.subrequestLimit ?? MAX_SUBREQUESTS;
   const fdUpper = COMPETITIONS.filter((competition) => competition.footballDataCode).length;
 
+  const catalogCacheStore: CatalogCacheStore | null =
+    options.catalogCache !== undefined
+      ? options.catalogCache
+      : createRuntimeCatalogCacheStore();
+
   const ctx: GovernedContext = {
     env,
     clock,
@@ -1380,6 +1400,8 @@ async function runGovernedMatchSync(
     providerRequests: 0,
     footballDataRequests: 0,
     tags: new Set<string>(),
+    catalogCache: catalogCacheStore ? "miss" : "disabled",
+    catalogRequestsSaved: 0,
   };
 
   // Optional `/status`: quota-free, but it is still an HTTP subrequest. Skip it
@@ -1428,34 +1450,63 @@ async function runGovernedMatchSync(
   let catalogAttempted = false;
   let catalogBody: unknown = null;
   let catalogFailure: string | null = null;
+  let catalogFromCache = false;
   try {
-    // The catalog is the first billable provider request; pace it against any
-    // prior request in this process and make the next fixture wait its turn.
-    await waitForPacing(ctx, requestIntervalMs);
-    const result = await governedRequest(
-      ctx,
-      new URL("https://v3.football.api-sports.io/leagues"),
-      { headers: apiFootballHeaders(env) },
-      { tail: CATALOG_TAIL },
-    );
-    catalogAttempted = true;
-    catalogBody = result.body;
-    ctx.providerRequests += 1;
-    const observedAt = clock().toISOString();
-    observeDailyHeaders(ctx, result.response.headers, observedAt);
-    observeMinuteHeaders(ctx, result.response.headers);
+    // 1A-6c daily catalog cache. A hit still keeps the governed claim A and
+    // lease (claim B requires the open catalog envelope of this run), but no
+    // `/leagues` request is sent, so the envelope settles with consumed = 0 and
+    // the intentionally debited unit is returned as unused_returned. A read or
+    // integrity failure is just a miss: the ordinary billable path runs and a
+    // failed fetch is never replaced by stale cache data.
+    if (catalogCacheStore) {
+      const cached = await readCatalogCache(catalogCacheStore, clock());
+      if (cached.status === "hit") {
+        catalogFromCache = true;
+        catalogBody = cached.body;
+        ctx.catalogCache = "hit";
+        ctx.catalogRequestsSaved = 1;
+      } else {
+        ctx.catalogCache = cached.status === "invalid" ? "invalid" : "miss";
+        if (cached.status === "invalid") {
+          // Best-effort eviction of a tampered/expired entry; the refetch
+          // below decides the outcome, never the invalid entry.
+          try {
+            await catalogCacheStore.remove(CATALOG_CACHE_KEY);
+          } catch {
+            // Cache API is best-effort.
+          }
+        }
+      }
+    }
+    if (!catalogFromCache) {
+      // The catalog is the first billable provider request; pace it against any
+      // prior request in this process and make the next fixture wait its turn.
+      await waitForPacing(ctx, requestIntervalMs);
+      const result = await governedRequest(
+        ctx,
+        new URL("https://v3.football.api-sports.io/leagues"),
+        { headers: apiFootballHeaders(env) },
+        { tail: CATALOG_TAIL },
+      );
+      catalogAttempted = true;
+      catalogBody = result.body;
+      ctx.providerRequests += 1;
+      const observedAt = clock().toISOString();
+      observeDailyHeaders(ctx, result.response.headers, observedAt);
+      observeMinuteHeaders(ctx, result.response.headers);
 
-    const failureClass = providerFailureClass(result.response, result.body);
-    if (failureClass) {
-      catalogFailure = failureClass === "provider_quota"
-        ? result.response.status === 429
-          ? "quota_rate_limited"
-          : "quota_provider_exhausted"
-        : failureClass === "provider_auth" || failureClass === "provider_permission"
-          ? failureClass
-          : "catalog_unavailable";
-    } else if (!isRecord(result.body) || !Array.isArray(result.body.response)) {
-      catalogFailure = "catalog_unavailable";
+      const failureClass = providerFailureClass(result.response, result.body);
+      if (failureClass) {
+        catalogFailure = failureClass === "provider_quota"
+          ? result.response.status === 429
+            ? "quota_rate_limited"
+            : "quota_provider_exhausted"
+          : failureClass === "provider_auth" || failureClass === "provider_permission"
+            ? failureClass
+            : "catalog_unavailable";
+      } else if (!isRecord(result.body) || !Array.isArray(result.body.response)) {
+        catalogFailure = "catalog_unavailable";
+      }
     }
   } catch (error) {
     if (error instanceof GovernedStop) {
@@ -1541,6 +1592,12 @@ async function runGovernedMatchSync(
     }
   }
   const { plan, incomplete } = buildGovernedPlan(entries, from, to);
+
+  // Only a complete catalog is cached; a failure or `catalog_incomplete`
+  // response is never written. The write is best-effort and never fails a run.
+  if (!incomplete && catalogCacheStore && !catalogFromCache) {
+    await writeCatalogCache(catalogCacheStore, catalogBody, clock());
+  }
 
   if (incomplete) {
     const reason = "catalog_incomplete";
@@ -1830,6 +1887,8 @@ async function runGovernedFootballDataOnly(
     providerRequests: 0,
     footballDataRequests: 0,
     tags: new Set<string>(["football_data_only"]),
+    catalogCache: "disabled",
+    catalogRequestsSaved: 0,
   };
 
   if (ctx.budget.used + fdUpper + 1 > limit) {
@@ -1906,6 +1965,12 @@ type RunOptions = {
   purpose?: QuotaPurpose;
   /** Test seam for the subrequest ceiling; production is fixed at 50. */
   subrequestLimit?: number;
+  /**
+   * 1A-6c catalog cache adapter. `undefined` uses the runtime Cache API
+   * (`caches.default`) when present; `null` explicitly disables the cache;
+   * tests inject a deterministic in-memory store.
+   */
+  catalogCache?: CatalogCacheStore | null;
 };
 
 function unsuccessfulRun(

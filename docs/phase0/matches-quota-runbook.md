@@ -216,6 +216,10 @@ live lease。
 `quota_reservations`、把舊日 `reserved` 記到新日、以 provider 總量差額批次釋放，
 都不在現階段允許範圍內。任何未經 settlement 的減少都會讓同一單位被重複使用。
 
+保留與洩漏量記錄策略見
+[`matches-quota-reservation-retention.md`](./matches-quota-reservation-retention.md)；
+該文件只提策略，本輪不實作任何刪除或清理。
+
 ---
 
 ## 6. 告警條件

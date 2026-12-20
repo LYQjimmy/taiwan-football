@@ -9,9 +9,12 @@ import {
 } from "./reconcile";
 import type { MatchIdentity } from "./reconcile";
 import { controlledChineseTeamName } from "./team-names";
-import { deriveSettlementPayloadDigest } from "./quota-contract";
 import {
-  inspectQuotaPayloadReplay,
+  deriveIngestPayloadDigest,
+  deriveSettlementPayloadDigest,
+} from "./quota-contract";
+import {
+  inspectIngestRunReplay,
   prepareQuotaSettlement,
 } from "./quota.server";
 import type {
@@ -291,9 +294,14 @@ export async function ingestMatchSync(
   const runId = payload.runId ?? `fixture_sync_${crypto.randomUUID()}`;
   const statements: D1PreparedStatement[] = [];
 
-  let payloadDigest: string | null = null;
-  if (options.governance?.enabled) {
-    if (options.governance.error) {
+  // `runPayloadDigest` pins the WHOLE payload and is stored on the run row
+  // (candidate 0007). `settlementPayloadDigest` pins the canonical quota
+  // envelope set for the reservation rows; the two are deliberately distinct.
+  let runPayloadDigest: string | null = null;
+  let settlementPayloadDigest: string | null = null;
+  const governed = options.governance?.enabled === true;
+  if (governed) {
+    if (options.governance?.error) {
       throw new MatchIngestError(options.governance.error, 400, "quota governance is misconfigured");
     }
     // G-02: once governance is enabled, a payload that contains API-Football
@@ -310,25 +318,44 @@ export async function ingestMatchSync(
     } else if (payload.quota && payload.quota.length > 0 && !payload.runId) {
       throw new MatchIngestError("quota_required", 400, "a quota payload requires a run id");
     }
+
+    // P0: Ingest derives the whole-payload digest itself from the normalized
+    // payload it is about to apply. Every business field is covered, including
+    // both provider paths and the football-data-only run without envelopes.
+    runPayloadDigest = await deriveIngestPayloadDigest({
+      runId,
+      startedAt: payload.startedAt,
+      completedAt: payload.completedAt,
+      windowFrom: payload.windowFrom,
+      windowTo: payload.windowTo,
+      requestCounts: payload.requestCounts,
+      results: payload.results,
+      quota: payload.quota ?? null,
+      tags: payload.tags ?? null,
+    });
     if (payload.quota && payload.quota.length > 0) {
-      // G-05: Ingest derives the canonical digest itself. A caller-supplied
-      // value is never trusted as proof of payload identity.
-      payloadDigest = await deriveSettlementPayloadDigest({
+      // G-05: Ingest derives the canonical settlement digest itself. A
+      // caller-supplied value is never trusted as proof of payload identity.
+      settlementPayloadDigest = await deriveSettlementPayloadDigest({
         runId,
         envelopes: payload.quota,
       });
+    }
 
-      // G-02: the lease is released by the original settlement, so a
-      // lost-response retry must be recognised before `settleQuota` answers
-      // `lease_lost`. Only a run row committed together with exactly these
-      // recorded envelopes is a replay; anything else under the same runId is
-      // a conflict and writes nothing.
+    // G-02/P0: the lease is released by the original settlement, so a
+    // lost-response retry must be recognised before `settleQuota` answers
+    // `lease_lost`. Only a run row committed with exactly this whole-payload
+    // digest (and, when governed quota envelopes exist, with every recorded
+    // envelope reproducing its settlement) is a replay; anything else under
+    // the same runId is a conflict and writes nothing. A historical row with
+    // `payload_digest IS NULL` is never a replay and is never backfilled.
+    if (payload.runId) {
       let replayState: "replay" | "conflict" | "none";
       try {
-        replayState = await inspectQuotaPayloadReplay({
+        replayState = await inspectIngestRunReplay({
           runId,
-          payloadDigest,
-          envelopes: payload.quota,
+          payloadDigest: runPayloadDigest,
+          envelopes: payload.quota ?? [],
           database,
         });
       } catch {
@@ -901,29 +928,61 @@ export async function ingestMatchSync(
   // Run tags are operational evidence; keep them ahead of the 30-entry cap so
   // a `quota_observation_degraded` or `quota_rate_limited` tag is never lost.
   const runSummaryEntries = [...runTags, ...errors].slice(0, 30);
-  statements.push(
-    database.prepare(`
-      INSERT INTO fixture_sync_runs (
-        run_id, started_at, completed_at, status, window_from, window_to,
-        api_football_requests, football_data_requests, competitions_succeeded,
-        competitions_failed, fixtures_received, error_summary, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).bind(
-      runId,
-      payload.startedAt,
-      payload.completedAt,
-      status,
-      payload.windowFrom,
-      payload.windowTo,
-      payload.requestCounts.apiFootball,
-      payload.requestCounts.footballData,
-      competitionSucceeded,
-      competitionNotSucceeded,
-      summary.fixturesReceived,
-      runSummaryEntries.length ? JSON.stringify(runSummaryEntries) : null,
-      now,
-    ),
-  );
+  const runSummaryJson = runSummaryEntries.length ? JSON.stringify(runSummaryEntries) : null;
+  if (runPayloadDigest !== null) {
+    // Governed runs store the whole-payload digest (candidate 0007 column).
+    // Ungoverned legacy runs keep the historical statement byte-for-byte and
+    // never invent a digest, so their rows remain `payload_digest = NULL`.
+    statements.push(
+      database.prepare(`
+        INSERT INTO fixture_sync_runs (
+          run_id, started_at, completed_at, status, window_from, window_to,
+          api_football_requests, football_data_requests, competitions_succeeded,
+          competitions_failed, fixtures_received, error_summary, created_at,
+          payload_digest
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        runId,
+        payload.startedAt,
+        payload.completedAt,
+        status,
+        payload.windowFrom,
+        payload.windowTo,
+        payload.requestCounts.apiFootball,
+        payload.requestCounts.footballData,
+        competitionSucceeded,
+        competitionNotSucceeded,
+        summary.fixturesReceived,
+        runSummaryJson,
+        now,
+        runPayloadDigest,
+      ),
+    );
+  } else {
+    statements.push(
+      database.prepare(`
+        INSERT INTO fixture_sync_runs (
+          run_id, started_at, completed_at, status, window_from, window_to,
+          api_football_requests, football_data_requests, competitions_succeeded,
+          competitions_failed, fixtures_received, error_summary, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        runId,
+        payload.startedAt,
+        payload.completedAt,
+        status,
+        payload.windowFrom,
+        payload.windowTo,
+        payload.requestCounts.apiFootball,
+        payload.requestCounts.footballData,
+        competitionSucceeded,
+        competitionNotSucceeded,
+        summary.fixturesReceived,
+        runSummaryJson,
+        now,
+      ),
+    );
+  }
 
   // Per-competition sync state. Written after the fixture/run statements and
   // guarded atomically per field, so an older or replayed batch can never move
@@ -1010,15 +1069,38 @@ export async function ingestMatchSync(
     );
   }
 
+  // Re-inspect after a write race (a concurrent submission committed the same
+  // run between the early check and our write, or an existing run row was
+  // inserted between preparation and settlement). Returns only the safe state.
+  const inspectCommittedRun = async (): Promise<"replay" | "conflict" | "none"> => {
+    if (!runPayloadDigest || !payload.runId) return "none";
+    try {
+      return await inspectIngestRunReplay({
+        runId,
+        payloadDigest: runPayloadDigest,
+        envelopes: payload.quota ?? [],
+        database,
+      });
+    } catch {
+      return "none";
+    }
+  };
+  const runConflictError = () =>
+    new MatchIngestError(
+      "run_conflict",
+      409,
+      "the run id already belongs to a different payload",
+    );
+
   let settlementPlan: QuotaSettlementBatchPlan | null = null;
-  if (payloadDigest && payload.quota) {
+  if (settlementPayloadDigest && payload.quota) {
     // Read the live clock at the operation, after the fixture statements are
     // prepared but before any write: the lease epoch must still be live at the
     // moment the batch settles, not at request start (G-06).
     const settlementNow = options.now?.() ?? new Date().toISOString();
     const prepared = await prepareQuotaSettlement({
       runId,
-      payloadDigest,
+      payloadDigest: settlementPayloadDigest,
       envelopes: payload.quota,
       database,
       now: settlementNow,
@@ -1036,11 +1118,10 @@ export async function ingestMatchSync(
       .bind(runId)
       .first<{ run_id: string }>();
     if (existingRun) {
-      throw new MatchIngestError(
-        "run_conflict",
-        409,
-        "the run id already belongs to a different payload",
-      );
+      if ((await inspectCommittedRun()) === "replay") {
+        return replaySummary(database, payload, runId);
+      }
+      throw runConflictError();
     }
     settlementPlan = prepared.plan;
   }
@@ -1058,6 +1139,20 @@ export async function ingestMatchSync(
     try {
       finalResults = await runBatchesWithTail(database, statements, tail);
     } catch (error) {
+      // Concurrent submission of the same run: the winner's final batch
+      // committed while ours failed on the run row / settlement. If the
+      // committed row has exactly this whole payload, report the replay; a
+      // different payload is a conflict, never a second write.
+      const raced = await inspectCommittedRun();
+      if (raced === "replay") return replaySummary(database, payload, runId);
+      if (
+        raced === "conflict" &&
+        /UNIQUE constraint failed: fixture_sync_runs\.run_id/.test(
+          error instanceof Error ? error.message : String(error),
+        )
+      ) {
+        throw runConflictError();
+      }
       if (isSettlementError(error)) {
         const diagnosis = await settlementPlan.diagnose();
         throw new MatchIngestError(diagnosis.code, diagnosis.status, diagnosis.message);
@@ -1077,7 +1172,21 @@ export async function ingestMatchSync(
   } else {
     // Ungoverned baseline path: preserve the historical 75-statement chunking
     // exactly (governance is off by default and the ledger is not involved).
-    await runBatches(database, statements);
+    try {
+      await runBatches(database, statements);
+    } catch (error) {
+      const raced = await inspectCommittedRun();
+      if (raced === "replay") return replaySummary(database, payload, runId);
+      if (
+        raced === "conflict" &&
+        /UNIQUE constraint failed: fixture_sync_runs\.run_id/.test(
+          error instanceof Error ? error.message : String(error),
+        )
+      ) {
+        throw runConflictError();
+      }
+      throw error;
+    }
   }
 
   const missingNames = await selectMissingTeamNames(database);

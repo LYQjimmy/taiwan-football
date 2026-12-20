@@ -4,7 +4,9 @@ Phase 1A-1 test foundation for the matches pipeline, extended in Phase 1A-2
 when D-02 and D-05 were fixed, in Phase 1A-2b when D-03 and D-04 were fixed,
 in Phase 1A-3 when D-01, D-06 and D-09 were fixed, in Phase 1A-4 when
 D-07 was fixed, in Phase 1A-4b when D-08 was fixed, and in Phase 1A-5 when
-D-10 was fixed. Phase 1A-6b-2 added the acceptance suite.
+D-10 was fixed. Phase 1A-6b-2 added the acceptance suite; Phase 1A-6c
+added payload digest, catalog cache, drift detection, run diagnostics, the
+read-only quota dashboard, alert rules and the reservation retention strategy.
 
 Three runtimes are used, and they prove different things:
 
@@ -246,6 +248,61 @@ reservation handling are documented in
 The Q-01–Q-74 matrix assertion in `quota-ledger.test.mjs` now requires every
 case to have a titled test: ledger cases in that file, the declared integration
 cases in `quota-pipeline.test.mjs`. A silently missing case fails the matrix.
+
+## Phase 1A-6c coverage
+
+All cases below are green offline tests using the `node:sqlite` shim, the
+mock provider router and injected clocks. They are not production acceptance.
+
+* `behavior/migration-payload-digest.test.mjs` — candidate `0007` stays out of
+  the official migration journal until the news `0006` migration merges; fresh
+  and upgraded databases preserve historical `payload_digest = NULL`, and
+  re-running is rejected.
+* `behavior/payload-digest.test.mjs` — P0-01–P0-07: Ingest computes a full
+  canonical payload digest covering every business field, persists it on the
+  run row, replays exactly, rejects changed payloads / `run_conflict` and
+  `NULL` history without backfill, tolerates concurrent commits, and covers
+  both API-Football-governed and football-data-only/legacy paths.
+* `behavior/catalog-cache.test.mjs` — CACHE-01–CACHE-08: valid-until expiry
+  (UTC day end), digest tamper and future/cross-day rejection, best-effort
+  runtime cache, hit skipping `/leagues` while still running claim, budget,
+  lease and settlement guards, lease/request savings, and failures or
+  incomplete catalog never masked by cached data.
+* `behavior/drift-detection.test.mjs` — DRIFT-01–DRIFT-04: guarded-tail partial
+  writes detected from fixtures newer than `last_data_received_at` (or missing
+  state), normal partial syncs advance data without drift, the rule never
+  compares against `last_succeeded_at`, equal timestamps are not drift, and
+  detection is read-only.
+* `behavior/run-diagnostics.test.mjs` — DIAG-01–DIAG-02: recorded run statuses
+  and safe failure stages/reasons, the D-B evidence-only blind spot
+  (`guarded_tail` / `partial_commit`) with or without open reservations,
+  read-only bounded queries, malformed summaries tolerated, and no raw
+  `error_summary`, provider text, tokens or digests exposed.
+* `behavior/quota-dashboard.test.mjs` — DASH-01–DASH-02: conservative
+  `used + reserved + external_upper` totals, available quota, purpose splits,
+  open/expired reservations and abandoned holds; every query is a SELECT and
+  table snapshots are unchanged before/after, including with a live/expired
+  lease; secrets are never returned.
+* `behavior/alert-rules.test.mjs` — ALERT-01–ALERT-08: runbook §6 thresholds
+  (immediate lease/quota failures, 2 consecutive Sites/ingest failures, 3
+  consecutive degraded statuses, sustained hold without a live lease, usage
+  above 80%, ledger integrity flags, drift beyond interval + grace, public
+  `lastSyncedAt` stale for 2 schedules), deduplication of repeated runs/active
+  alerts, recovery with a single `resolved` notification, recurrence, and safe
+  evidence fields.
+* Retention strategy:
+  [`docs/phase0/matches-quota-reservation-retention.md`](../../docs/phase0/matches-quota-reservation-retention.md)
+  documents the no-deletion retention tiers and leak-record fields; no cleanup,
+  refund or release is implemented.
+
+Remaining 1A-6c limits: `drizzle/0007_fixture_sync_run_payload_digest.sql` is a
+candidate migration with its Drizzle schema field, and the official
+`drizzle/meta` journal/snapshot still must be regenerated only after the news
+`0006` migration merges; historical `payload_digest IS NULL` is never a valid
+replay and is not backfilled. These modules add no table, binding, route,
+cron or deployment change; alert rules are a pure state machine and the
+dashboard/diagnostics/drift modules are read-only. Production D1 migration and
+deployment remain unauthorized.
 
 ## How a defect counts as reproduced
 
