@@ -8,6 +8,12 @@
 // Also covered: lost-response replay, changed business field conflict,
 // concurrent submission, historical `payload_digest IS NULL` (never a replay,
 // never backfilled), and the ungoverned legacy path staying NULL.
+//
+// R1 (independent review): parallel conflicting payloads fence before any
+// chunk writes on both the governed and football-data-only paths; the same
+// quota envelope with a different business payload is never a replay; and
+// canonical result/tag ordering drives the digest, actual writes and
+// `error_summary` truncation identically.
 import assert from "node:assert/strict";
 import test, { after, before } from "node:test";
 import {
@@ -144,6 +150,141 @@ async function governedQuotaFixture(database, { runId, ownerToken, reservationId
       tags: ["quota_observation_degraded"],
     }),
   );
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function withTimeout(promise, message) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), 5000);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Deterministic interleaving seam. The first statement that matches the query
+ * predicate (or the first batch that matches the batch predicate) pauses one
+ * submission, so the test can commit the racing submission in a chosen order.
+ * Returning `false` from `beforeBatch` keeps the hook installed.
+ */
+function installPause(database, { query, batch } = {}) {
+  const paused = deferred();
+  const release = deferred();
+  let armed = true;
+  async function trigger() {
+    if (!armed) return;
+    armed = false;
+    paused.resolve();
+    await release.promise;
+  }
+  if (query) {
+    database.d1.beforeQuery = async (sql, bound) => {
+      if (armed && query(sql, bound ?? [])) await trigger();
+    };
+  }
+  if (batch) {
+    database.d1.beforeBatch = async (list) => {
+      if (armed && batch(list)) await trigger();
+      return false;
+    };
+  }
+  return {
+    paused: withTimeout(paused.promise, "pause hook did not fire"),
+    release: () => release.resolve(),
+    clear: () => {
+      database.d1.beforeQuery = null;
+      database.d1.beforeBatch = null;
+    },
+  };
+}
+
+function manyApiFixturesPayload({ runId, quota, count, startId = 7000 }) {
+  return normalized({
+    startedAt: "2026-08-17T00:00:00.000Z",
+    completedAt: "2026-08-17T00:01:00.000Z",
+    windowFrom: "2026-08-17",
+    windowTo: "2026-09-28",
+    requestCounts: { apiFootball: 1, footballData: 0 },
+    runId,
+    quota,
+    tags: ["bulk_fixtures"],
+    results: [
+      {
+        competitionId: "cmp_premier_league",
+        provider: "api_football",
+        supported: true,
+        success: true,
+        fixtures: Array.from({ length: count }, (_, index) => {
+          const id = startId + index;
+          return {
+            provider: "api_football",
+            providerFixtureId: String(id),
+            competitionId: "cmp_premier_league",
+            kickoffAt: new Date(Date.UTC(2026, 7, 20, 15) + index * 3_600_000).toISOString(),
+            status: "scheduled",
+            round: "Regular Season - 1",
+            homeTeam: { providerId: `h${id}`, name: `Bulk Home ${id}`, logoUrl: null },
+            awayTeam: { providerId: `a${id}`, name: `Bulk Away ${id}`, logoUrl: null },
+          };
+        }),
+      },
+    ],
+  });
+}
+
+function manyFootballDataFixturesPayload(runId, count, startId = 7500) {
+  return normalized({
+    startedAt: "2026-08-17T00:00:00.000Z",
+    completedAt: "2026-08-17T00:01:00.000Z",
+    windowFrom: "2026-08-17",
+    windowTo: "2026-09-28",
+    requestCounts: { apiFootball: 0, footballData: 1 },
+    runId,
+    tags: ["fd_bulk_fixtures"],
+    results: [
+      {
+        competitionId: "cmp_premier_league",
+        provider: "football_data",
+        supported: true,
+        success: true,
+        fixtures: Array.from({ length: count }, (_, index) => {
+          const id = startId + index;
+          return {
+            provider: "football_data",
+            providerFixtureId: String(id),
+            competitionId: "cmp_premier_league",
+            kickoffAt: new Date(Date.UTC(2026, 7, 20, 15) + index * 3_600_000).toISOString(),
+            status: "scheduled",
+            round: "Matchday 1",
+            homeTeam: { providerId: `h${id}`, name: `FD Home ${id}`, logoUrl: null },
+            awayTeam: { providerId: `a${id}`, name: `FD Away ${id}`, logoUrl: null },
+          };
+        }),
+      },
+    ],
+  });
+}
+
+function runLeaseRows(database, runId) {
+  return database.sqlite
+    .prepare("SELECT * FROM pipeline_leases WHERE lease_name = ?")
+    .all(`matches-ingest-run:${runId}`);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -516,4 +657,516 @@ test("P0-07: the ungoverned legacy path writes no digest and keeps its original 
       .all();
     assert.ok(rows.every((row) => row.payload_digest === null));
   }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* R1 — parallel conflict fencing, replay validation and canonical writes     */
+/* -------------------------------------------------------------------------- */
+
+test("R1-01: a larger governed payload racing on one run id conflicts before writing any fixture chunk", async () => {
+  await withDatabase(async (database) => {
+    const runId = "run_r1_governed_bulk";
+    const payloadA = await governedQuotaFixture(database, {
+      runId,
+      ownerToken: "owner_r1_bulk_a",
+      reservationId: "qr_r1_bulk_a",
+    });
+    const payloadB = manyApiFixturesPayload({
+      runId,
+      quota: payloadA.quota,
+      count: 60,
+    });
+    assert.notEqual(await digestOf(payloadA), await digestOf(payloadB));
+    const ledgerBefore = database.sqlite
+      .prepare("SELECT used, reserved FROM quota_ledger WHERE provider = 'api_football' AND quota_day = '2026-08-17'")
+      .get();
+
+    const pause = installPause(database, {
+      query: (sql, bound) =>
+        sql.includes("INSERT INTO pipeline_leases") &&
+        sql.includes("ON CONFLICT(lease_name)") &&
+        bound[0] === `matches-ingest-run:${runId}`,
+      batch: (list) =>
+        list.some((item) => item.sql.includes("INSERT INTO fixtures")) &&
+        !list.some((item) => item.sql.includes("INSERT INTO fixture_sync_runs")),
+    });
+    const bPromise = harness.modules.ingest.ingestMatchSync(payloadB, {
+      governance: governance(),
+      now: () => "2026-08-17T00:01:00.000Z",
+    });
+    let conflictError = null;
+    try {
+      await pause.paused;
+      const resultA = await harness.modules.ingest.ingestMatchSync(payloadA, {
+        governance: governance(),
+        now: () => "2026-08-17T00:01:00.000Z",
+      });
+      assert.equal(resultA.replayed, undefined);
+      pause.release();
+      await bPromise.catch((error) => {
+        conflictError = error;
+      });
+    } finally {
+      pause.release();
+      pause.clear();
+    }
+
+    // The conflicting submission wrote no fixture, run, state or ledger row.
+    assert.equal(countRows(database.sqlite, "fixtures"), 1);
+    assert.equal(conflictError?.code, "run_conflict");
+    assert.equal(conflictError?.status, 409);
+    assert.equal(
+      database.sqlite
+        .prepare("SELECT api_football_fixture_id FROM fixtures")
+        .get().api_football_fixture_id,
+      "9901",
+    );
+    assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 1);
+    assert.equal(
+      runRow(database, runId).payload_digest,
+      await digestOf(payloadA),
+    );
+    const state = database.sqlite
+      .prepare("SELECT last_attempt_status FROM competition_sync_state WHERE competition_id = 'cmp_premier_league'")
+      .get();
+    assert.equal(state.last_attempt_status, "succeeded");
+
+    const reservations = database.sqlite
+      .prepare("SELECT reservation_id, state, consumed, run_id FROM quota_reservations ORDER BY reservation_id")
+      .all();
+    assert.equal(reservations.length, 1);
+    assert.equal(reservations[0].reservation_id, "qr_r1_bulk_a");
+    assert.equal(reservations[0].state, "settled");
+    assert.equal(reservations[0].run_id, runId);
+
+    const ledgerAfter = database.sqlite
+      .prepare("SELECT used, reserved FROM quota_ledger WHERE provider = 'api_football' AND quota_day = '2026-08-17'")
+      .get();
+    assert.equal(ledgerAfter.used, ledgerBefore.used + 1);
+    assert.equal(ledgerAfter.reserved, ledgerBefore.reserved - 1);
+    assert.equal(runLeaseRows(database, runId).length, 0);
+  }, LEDGER_MIGRATIONS);
+});
+
+test("R1-02: a larger football-data-only payload racing on one run id conflicts before writing any chunk", async () => {
+  await withDatabase(async (database) => {
+    const runId = "run_r1_fd_bulk";
+    const payloadA = footballDataOnlyPayload(runId);
+    const payloadB = manyFootballDataFixturesPayload(runId, 60);
+    assert.notEqual(await digestOf(payloadA), await digestOf(payloadB));
+
+    const pause = installPause(database, {
+      query: (sql, bound) =>
+        sql.includes("INSERT INTO pipeline_leases") &&
+        sql.includes("ON CONFLICT(lease_name)") &&
+        bound[0] === `matches-ingest-run:${runId}`,
+      batch: (list) =>
+        list.some((item) => item.sql.includes("INSERT INTO fixtures")) &&
+        !list.some((item) => item.sql.includes("INSERT INTO fixture_sync_runs")),
+    });
+    const bPromise = harness.modules.ingest.ingestMatchSync(payloadB, {
+      governance: governance(),
+      now: () => "2026-08-17T00:01:00.000Z",
+    });
+    let conflictError = null;
+    try {
+      await pause.paused;
+      const resultA = await harness.modules.ingest.ingestMatchSync(payloadA, {
+        governance: governance(),
+        now: () => "2026-08-17T00:01:00.000Z",
+      });
+      assert.equal(resultA.replayed, undefined);
+      pause.release();
+      await bPromise.catch((error) => {
+        conflictError = error;
+      });
+    } finally {
+      pause.release();
+      pause.clear();
+    }
+
+    assert.equal(countRows(database.sqlite, "fixtures"), 1);
+    assert.equal(conflictError?.code, "run_conflict");
+    assert.equal(conflictError?.status, 409);
+    assert.equal(
+      database.sqlite
+        .prepare("SELECT football_data_match_id FROM fixtures")
+        .get().football_data_match_id,
+      "5501",
+    );
+    assert.equal(
+      countRows(database.sqlite, "fixture_sync_runs"),
+      1,
+    );
+    assert.equal(runRow(database, runId).payload_digest, await digestOf(payloadA));
+    assert.equal(
+      database.sqlite
+        .prepare("SELECT last_attempt_status FROM competition_sync_state WHERE competition_id = 'cmp_premier_league'")
+        .get().last_attempt_status,
+      "succeeded",
+    );
+    assert.equal(runLeaseRows(database, runId).length, 0);
+  }, LEDGER_MIGRATIONS);
+});
+
+test("R1-03: same quota envelope with a different business payload racing on one run id is a conflict, never a replay", async () => {
+  await withDatabase(async (database) => {
+    const runId = "run_r1_same_envelope";
+    const payloadA = await governedQuotaFixture(database, {
+      runId,
+      ownerToken: "owner_r1_same_env",
+      reservationId: "qr_r1_same_env",
+    });
+    const payloadB = normalized(
+      structuredClone({
+        ...payloadA,
+        results: payloadA.results.map((result) => ({
+          ...result,
+          fixtures: result.fixtures.map((fixture) => ({
+            ...fixture,
+            round: "Regular Season - 2",
+          })),
+        })),
+      }),
+    );
+    assert.notEqual(await digestOf(payloadA), await digestOf(payloadB));
+    assert.equal(
+      await harness.modules.quotaContract.deriveSettlementPayloadDigest({
+        runId,
+        envelopes: payloadA.quota,
+      }),
+      await harness.modules.quotaContract.deriveSettlementPayloadDigest({
+        runId,
+        envelopes: payloadB.quota,
+      }),
+    );
+
+    const pause = installPause(database, {
+      query: (sql, bound) =>
+        (sql.includes("INSERT INTO pipeline_leases") &&
+          sql.includes("ON CONFLICT(lease_name)") &&
+          bound[0] === `matches-ingest-run:${runId}`) ||
+        // Pre-fix fallback: pause after the live quota lease was read and
+        // before the settled reservation rows are read, so the winner can
+        // commit in that window.
+        (sql.includes("FROM quota_reservations") &&
+          sql.includes("WHERE reservation_id IN")),
+    });
+    const bPromise = harness.modules.ingest.ingestMatchSync(payloadB, {
+      governance: governance(),
+      now: () => "2026-08-17T00:01:00.000Z",
+    });
+    try {
+      await pause.paused;
+      const resultA = await harness.modules.ingest.ingestMatchSync(payloadA, {
+        governance: governance(),
+        now: () => "2026-08-17T00:01:00.000Z",
+      });
+      assert.equal(resultA.replayed, undefined);
+      pause.release();
+      await assert.rejects(
+        bPromise,
+        (error) => error.code === "run_conflict" && error.status === 409,
+      );
+    } finally {
+      pause.release();
+      pause.clear();
+    }
+
+    assert.equal(
+      database.sqlite
+        .prepare("SELECT round FROM fixtures WHERE api_football_fixture_id = '9901'")
+        .get().round,
+      "Regular Season - 1",
+    );
+    assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 1);
+    assert.equal(runRow(database, runId).payload_digest, await digestOf(payloadA));
+    const reservations = reservationRows(database);
+    assert.equal(reservations.length, 1);
+    assert.equal(reservations[0].reservation_id, "qr_r1_same_env");
+    assert.equal(reservations[0].state, "settled");
+    const ledger = database.sqlite
+      .prepare("SELECT used, reserved FROM quota_ledger WHERE provider = 'api_football' AND quota_day = '2026-08-17'")
+      .get();
+    assert.equal(ledger.used, 1);
+    assert.equal(ledger.reserved, 0);
+    assert.equal(runLeaseRows(database, runId).length, 0);
+  }, LEDGER_MIGRATIONS);
+});
+
+test("R1-04: a historical payload_digest IS NULL is never a replay even when its envelopes are settled", async () => {
+  await withDatabase(async (database) => {
+    const runId = "run_r1_hist_null_settled";
+    const grant = await claim(
+      harness.modules,
+      database,
+      "2026-08-17",
+      "owner_r1_hist_null",
+      "catalog",
+      { reservationId: "qr_r1_hist_null" },
+    );
+    const envelope = {
+      reservationId: grant.reservationId,
+      ownerToken: "owner_r1_hist_null",
+      quotaDay: "2026-08-17",
+      consumed: 1,
+      providerRemainingAfter: 90,
+    };
+    const settlementDigest = await harness.modules.quotaContract
+      .deriveSettlementPayloadDigest({ runId, envelopes: [envelope] });
+    const settled = await harness.modules.quota.settleQuota({
+      runId,
+      payloadDigest: settlementDigest,
+      envelopes: [envelope],
+      database: database.d1,
+      now: "2026-08-17T00:01:00.000Z",
+    });
+    assert.equal(settled.ok, true);
+    database.sqlite.prepare(`
+      INSERT INTO fixture_sync_runs (
+        run_id, started_at, completed_at, status, window_from, window_to,
+        api_football_requests, football_data_requests, competitions_succeeded,
+        competitions_failed, fixtures_received, error_summary, created_at,
+        payload_digest
+      ) VALUES (?, ?, ?, 'succeeded', ?, ?, 1, 0, 1, 12, 0, NULL, ?, NULL)
+    `).run(
+      runId,
+      "2026-08-17T00:00:00.000Z",
+      "2026-08-17T00:01:00.000Z",
+      "2026-08-17",
+      "2026-09-28",
+      "2026-08-17T00:01:00.000Z",
+    );
+    const payload = normalized(
+      basePayload({
+        runId,
+        quota: [envelope],
+        tags: ["quota_observation_degraded"],
+      }),
+    );
+    assert.equal(
+      await harness.modules.quota.inspectIngestRunReplay({
+        runId,
+        payloadDigest: await digestOf(payload),
+        envelopes: [envelope],
+        database: database.d1,
+      }),
+      "conflict",
+    );
+    await assert.rejects(
+      harness.modules.ingest.ingestMatchSync(payload, {
+        governance: governance(),
+        now: () => "2026-08-17T00:02:00.000Z",
+      }),
+      (error) => error.code === "run_conflict" && error.status === 409,
+    );
+    const row = database.sqlite
+      .prepare("SELECT payload_digest, status FROM fixture_sync_runs WHERE run_id = ?")
+      .get(runId);
+    assert.equal(row.payload_digest, null);
+    assert.equal(row.status, "succeeded");
+    assert.equal(countRows(database.sqlite, "fixtures"), 0);
+    assert.equal(reservationRows(database)[0].state, "settled");
+    assert.equal(runLeaseRows(database, runId).length, 0);
+  }, LEDGER_MIGRATIONS);
+});
+
+test("R1-05: canonical result and tag ordering drives error_summary and sync-state truncation identically", async () => {
+  function canonicalErrorPayload(runId, reverse) {
+    const errors = Array.from({ length: 35 }, (_, index) => ({
+      competitionId: "cmp_premier_league",
+      provider: "football_data",
+      supported: true,
+      success: false,
+      errorClass: `class_${String(index).padStart(2, "0")}`,
+      fixtures: [],
+    }));
+    const tags = ["z_tag", "a_tag", "m_tag"];
+    if (reverse) {
+      errors.reverse();
+      tags.reverse();
+    }
+    return normalized({
+      startedAt: "2026-08-17T00:00:00.000Z",
+      completedAt: "2026-08-17T00:01:00.000Z",
+      windowFrom: "2026-08-17",
+      windowTo: "2026-09-28",
+      requestCounts: { apiFootball: 0, footballData: 1 },
+      results: errors,
+      tags,
+      runId,
+    });
+  }
+  const forward = canonicalErrorPayload("run_r1_canonical_forward", false);
+  const reversed = canonicalErrorPayload("run_r1_canonical_reversed", true);
+  assert.equal(
+    await digestOf({ ...forward, runId: "run_r1_canonical_same" }),
+    await digestOf({ ...reversed, runId: "run_r1_canonical_same" }),
+    "reordering results within one competition/provider must not change the digest",
+  );
+
+  async function capture(payload, runId) {
+    return withDatabase(async (database) => {
+      const result = await harness.modules.ingest.ingestMatchSync(payload, {
+        governance: governance(),
+        now: () => "2026-08-17T00:01:00.000Z",
+      });
+      assert.equal(result.replayed, undefined);
+      return {
+        run: database.sqlite
+          .prepare("SELECT status, competitions_succeeded, competitions_failed, fixtures_received, error_summary FROM fixture_sync_runs WHERE run_id = ?")
+          .get(runId),
+        state: database.sqlite
+          .prepare("SELECT competition_id, last_attempted_at, last_succeeded_at, last_data_received_at, last_attempt_status, last_error_summary, updated_at FROM competition_sync_state WHERE competition_id = 'cmp_premier_league'")
+          .get(),
+      };
+    }, LEDGER_MIGRATIONS);
+  }
+
+  const forwardCapture = await capture(forward, "run_r1_canonical_forward");
+  const reversedCapture = await capture(reversed, "run_r1_canonical_reversed");
+  assert.deepEqual(forwardCapture.run, reversedCapture.run);
+  assert.deepEqual(forwardCapture.state, reversedCapture.state);
+  const summary = JSON.parse(forwardCapture.run.error_summary);
+  assert.equal(summary.length, 30);
+  assert.deepEqual(summary.slice(0, 3), ["a_tag", "m_tag", "z_tag"]);
+  assert.equal(summary[3], "cmp_premier_league:football_data:class_00");
+  assert.equal(summary[29], "cmp_premier_league:football_data:class_26");
+});
+
+test("R1-06: canonical result order also drives written fixtures, teams and sync state identically", async () => {
+  function orderedSuccessPayload(runId, reverse, quota) {
+    const results = [
+      {
+        competitionId: "cmp_laliga",
+        provider: "api_football",
+        supported: true,
+        success: true,
+        fixtures: [
+          {
+            provider: "api_football",
+            providerFixtureId: "9942",
+            competitionId: "cmp_laliga",
+            kickoffAt: "2026-08-20T19:00:00.000Z",
+            status: "scheduled",
+            round: "La Liga Round 1",
+            homeTeam: { providerId: "20", name: "Liga Home 20", logoUrl: null },
+            awayTeam: { providerId: "21", name: "Liga Away 21", logoUrl: null },
+          },
+        ],
+      },
+      {
+        competitionId: "cmp_premier_league",
+        provider: "api_football",
+        supported: true,
+        success: true,
+        fixtures: [
+          {
+            provider: "api_football",
+            providerFixtureId: "9942",
+            competitionId: "cmp_premier_league",
+            kickoffAt: "2026-08-20T20:00:00.000Z",
+            status: "scheduled",
+            round: "Premier Round 2",
+            homeTeam: { providerId: "20", name: "Premier Home 20", logoUrl: null },
+            awayTeam: { providerId: "21", name: "Premier Away 21", logoUrl: null },
+          },
+        ],
+      },
+    ];
+    if (reverse) results.reverse();
+    return normalized({
+      startedAt: "2026-08-17T00:00:00.000Z",
+      completedAt: "2026-08-17T00:01:00.000Z",
+      windowFrom: "2026-08-17",
+      windowTo: "2026-09-28",
+      requestCounts: { apiFootball: 2, footballData: 0 },
+      quota,
+      runId,
+      tags: ["z_tag", "a_tag"],
+      results,
+    });
+  }
+
+  const sampleEnvelope = {
+    reservationId: "qr_r1_write",
+    ownerToken: "owner_r1_write",
+    quotaDay: "2026-08-17",
+    consumed: 1,
+    providerRemainingAfter: 90,
+  };
+  const forward = orderedSuccessPayload("run_r1_write_forward", false, [sampleEnvelope]);
+  const reversed = orderedSuccessPayload("run_r1_write_reversed", true, [sampleEnvelope]);
+  assert.equal(
+    await digestOf({ ...forward, runId: "run_r1_write_digest" }),
+    await digestOf({ ...reversed, runId: "run_r1_write_digest" }),
+  );
+
+  async function capture(reverse, runId) {
+    return withDatabase(async (database) => {
+      const grant = await claim(
+        harness.modules,
+        database,
+        "2026-08-17",
+        "owner_r1_write",
+        "catalog",
+        { reservationId: "qr_r1_write" },
+      );
+      const payload = orderedSuccessPayload(runId, reverse, [
+        {
+          reservationId: grant.reservationId,
+          ownerToken: "owner_r1_write",
+          quotaDay: "2026-08-17",
+          consumed: 1,
+          providerRemainingAfter: 90,
+        },
+      ]);
+      const result = await harness.modules.ingest.ingestMatchSync(payload, {
+        governance: governance(),
+        now: () => "2026-08-17T00:01:00.000Z",
+      });
+      assert.equal(result.replayed, undefined);
+      return {
+        fixtures: database.sqlite
+          .prepare(`
+            SELECT f.api_football_fixture_id, f.competition_id, f.kickoff_at,
+              f.status, f.round, ht.name AS home_name, at.name AS away_name
+            FROM fixtures f
+            JOIN teams ht ON ht.team_id = f.home_team_id
+            JOIN teams at ON at.team_id = f.away_team_id
+            ORDER BY f.api_football_fixture_id
+          `)
+          .all(),
+        teams: database.sqlite
+          .prepare("SELECT name, canonical_key, football_data_id FROM teams ORDER BY name")
+          .all(),
+        states: database.sqlite
+          .prepare(`
+            SELECT competition_id, last_attempted_at, last_succeeded_at,
+              last_data_received_at, last_attempt_status, last_error_summary,
+              updated_at
+            FROM competition_sync_state
+            ORDER BY competition_id
+          `)
+          .all(),
+        run: database.sqlite
+          .prepare("SELECT status, competitions_succeeded, competitions_failed, fixtures_received, error_summary FROM fixture_sync_runs WHERE run_id = ?")
+          .get(runId),
+      };
+    }, LEDGER_MIGRATIONS);
+  }
+
+  const forwardCapture = await capture(false, "run_r1_write_forward");
+  const reversedCapture = await capture(true, "run_r1_write_reversed");
+  assert.equal(forwardCapture.fixtures.length, 1);
+  assert.deepEqual(forwardCapture.fixtures, reversedCapture.fixtures);
+  assert.deepEqual(forwardCapture.teams, reversedCapture.teams);
+  assert.deepEqual(forwardCapture.states, reversedCapture.states);
+  assert.deepEqual(forwardCapture.run, reversedCapture.run);
+  // The canonical total order processes cmp_laliga before cmp_premier_league.
+  // Both submissions create the duplicate provider id in that order and apply
+  // the same last schedule update, regardless of the caller's result order.
+  assert.equal(forwardCapture.fixtures[0].competition_id, "cmp_laliga");
+  assert.equal(forwardCapture.fixtures[0].round, "Premier Round 2");
+  assert.deepEqual(JSON.parse(forwardCapture.run.error_summary), ["a_tag", "z_tag"]);
 });

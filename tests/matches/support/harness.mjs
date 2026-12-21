@@ -120,24 +120,32 @@ function returnsRows(sql) {
   );
 }
 
-function statement(sqlite, sql, bound) {
+function statement(sqlite, sql, bound, d1) {
   const prepared = sqlite.prepare(sql);
   const rowReturning = returnsRows(sql);
+  async function runBeforeQuery() {
+    if (typeof d1?.beforeQuery === "function") {
+      await d1.beforeQuery(sql, bound);
+    }
+  }
   return {
     // Exposed so a test hook can target a specific statement in a batch.
     sql,
     bind(...values) {
-      return statement(sqlite, sql, values.map(toSqliteValue));
+      return statement(sqlite, sql, values.map(toSqliteValue), d1);
     },
     async all() {
+      await runBeforeQuery();
       return { success: true, results: prepared.all(...bound), meta: {} };
     },
     async first(column) {
+      await runBeforeQuery();
       const row = prepared.get(...bound);
       if (!row) return null;
       return column ? (row[column] ?? null) : row;
     },
     async run() {
+      await runBeforeQuery();
       // D1 returns `results` for row-returning statements (SELECT and
       // INSERT/UPDATE ... RETURNING) even through `run()`. Mirror that so the
       // ledger's guarded statements are observable in battle order.
@@ -179,16 +187,17 @@ export async function createTestDatabase(migrations = MIGRATIONS) {
     // the hook installed to scan later statements, otherwise it fires once.
     beforeBatch: null,
     beforeStatement: null,
+    beforeQuery: null,
     prepare(sql) {
-      return statement(sqlite, sql, []);
+      return statement(sqlite, sql, [], d1);
     },
     // Real D1 batches are atomic; mirror that so partial ingest failures are
     // observable in the same way they would be in production.
     async batch(list) {
       if (typeof d1.beforeBatch === "function") {
         const hook = d1.beforeBatch;
-        d1.beforeBatch = null;
-        await hook();
+        const keep = await hook(list);
+        if (keep !== false) d1.beforeBatch = null;
       }
       sqlite.exec("BEGIN");
       try {

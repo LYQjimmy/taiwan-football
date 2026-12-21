@@ -215,6 +215,9 @@ read against it. It covers:
 | A6 | A later successful run heals the competition without duplicating fixtures. |
 | A7 | After a prior success, a partial failure leaves newer fixture rows under the old `lastSyncedAt`. |
 | A8 | Counter-example: a normal partial sync commits the tail, so `MAX(fixtures.last_synced_at) = last_data_received_at` and the partial-write drift query stays empty; only the legacy `last_succeeded_at` rule would flag it. |
+| A9 | A larger governed payload racing a smaller one on the same `runId` conflicts (`run_conflict`, 409) before any fixture chunk, run, state or ledger change. |
+| A10 | The same quota envelope with a different business payload on the same `runId` is a conflict, never a false replay. |
+| A11 | A historical `payload_digest IS NULL` row is never a replay and is never backfilled. |
 
 The failure injection replaces one statement inside a real D1 batch with invalid
 SQL, so the rollback is workerd's own, not the harness's. Tests assert
@@ -262,7 +265,14 @@ mock provider router and injected clocks. They are not production acceptance.
   canonical payload digest covering every business field, persists it on the
   run row, replays exactly, rejects changed payloads / `run_conflict` and
   `NULL` history without backfill, tolerates concurrent commits, and covers
-  both API-Football-governed and football-data-only/legacy paths.
+  both API-Football-governed and football-data-only/legacy paths. R1-01–R1-06
+  (independent review): a per-run lease in `pipeline_leases` fences parallel
+  different payloads on one `runId` before any chunk writes on both governed
+  and football-data-only paths, a same-envelope different-business payload is
+  a conflict rather than a false replay, historical `payload_digest IS NULL`
+  stays a conflict, and canonical result/tag ordering drives the digest,
+  actual fixture/team/sync-state writes and `error_summary` truncation
+  identically. Every replay exit re-checks the whole-payload digest.
 * `behavior/catalog-cache.test.mjs` — CACHE-01–CACHE-08: valid-until expiry
   (UTC day end), digest tamper and future/cross-day rejection, best-effort
   runtime cache, hit skipping `/leagues` while still running claim, budget,

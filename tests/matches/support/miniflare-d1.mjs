@@ -59,16 +59,25 @@ class InstrumentedStatement {
     return this.params.length ? prepared.bind(...this.params) : prepared;
   }
 
+  async beforeQuery() {
+    if (typeof this.database.beforeQuery === "function") {
+      await this.database.beforeQuery(this.sql, this.params);
+    }
+  }
+
   async first(column) {
+    await this.beforeQuery();
     const statement = this.raw();
     return column === undefined ? statement.first() : statement.first(column);
   }
 
   async all() {
+    await this.beforeQuery();
     return this.raw().all();
   }
 
   async run() {
+    await this.beforeQuery();
     return this.raw().run();
   }
 }
@@ -83,6 +92,7 @@ function instrument(raw) {
     // each statement inside the batch; returning `false` keeps it installed.
     beforeBatch: null,
     beforeStatement: null,
+    beforeQuery: null,
     runtime: "miniflare-d1",
 
     prepare(sql) {

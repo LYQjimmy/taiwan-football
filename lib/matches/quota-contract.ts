@@ -185,6 +185,38 @@ function canonicalDigestResult(result: IngestDigestResult) {
 }
 
 /**
+ * Total order for the canonical payload. Result order is not semantic, so
+ * every result is ordered by its canonical content, not only by
+ * (competitionId, provider). Two inputs that differ only in result order would
+ * otherwise share a digest while still producing different `error_summary`
+ * truncation. Ingest applies the same ordering to both fixture writes and
+ * summary/error recording.
+ */
+export function canonicalIngestResults<T extends IngestDigestResult>(
+  results: readonly T[],
+): T[] {
+  const keyed = results.map((result) => ({
+    result,
+    key: JSON.stringify(canonicalDigestResult(result)),
+  }));
+  keyed.sort((left, right) => {
+    if (left.result.competitionId !== right.result.competitionId) {
+      return left.result.competitionId < right.result.competitionId ? -1 : 1;
+    }
+    if (left.result.provider !== right.result.provider) {
+      return left.result.provider < right.result.provider ? -1 : 1;
+    }
+    if (left.key !== right.key) return left.key < right.key ? -1 : 1;
+    return 0;
+  });
+  return keyed.map(({ result }) => result);
+}
+
+export function canonicalIngestTags(tags: readonly string[]): string[] {
+  return [...tags].sort();
+}
+
+/**
  * Canonical encoding of the WHOLE Ingest payload (P0). The earlier
  * settlement digest only covered quota envelopes; two payloads could differ in
  * fixtures, timestamps, request counts or provider errors while colliding on
@@ -201,17 +233,7 @@ function canonicalDigestResult(result: IngestDigestResult) {
  * a reordering can change which duplicate row wins.
  */
 export function canonicalIngestPayload(input: IngestPayloadDigestInput): string {
-  const results = [...input.results]
-    .sort((left, right) => {
-      if (left.competitionId !== right.competitionId) {
-        return left.competitionId < right.competitionId ? -1 : 1;
-      }
-      if (left.provider !== right.provider) {
-        return left.provider < right.provider ? -1 : 1;
-      }
-      return 0;
-    })
-    .map(canonicalDigestResult);
+  const results = canonicalIngestResults(input.results).map(canonicalDigestResult);
 
   return JSON.stringify({
     version: INGEST_PAYLOAD_DIGEST_VERSION,
@@ -226,7 +248,7 @@ export function canonicalIngestPayload(input: IngestPayloadDigestInput): string 
     },
     results,
     quota: input.quota ? canonicalEnvelopes(input.quota) : [],
-    tags: input.tags ? [...input.tags].sort() : [],
+    tags: input.tags ? canonicalIngestTags(input.tags) : [],
   });
 }
 

@@ -15,6 +15,9 @@
 //   A6  recovery after a partial write
 //   A7  stale "last synced" presentation after a partial failure
 //   A8  counter-example: a normal partial sync is not a partial write (DOC-01)
+//   A9  parallel different payloads on one run id: conflict writes nothing
+//   A10 same quota envelope with different business payload: no false replay
+//   A11 historical payload_digest NULL is never a replay and is not backfilled
 //
 // Nothing here enables governance in production, calls a provider, or changes a
 // migration. Governance is enabled only through the runtime env of the test.
@@ -34,6 +37,8 @@ import {
   apiFootballTeam,
   fakeClock,
   governedRouter,
+  normalizedFixture,
+  normalizedTeam,
   runSidecar,
   startHarness,
   withEnv,
@@ -756,6 +761,390 @@ test("A8: a normal partial sync keeps fixtures and last_data_received_at in step
     assert.equal(page.lastSyncedAt, null);
     assert.equal(page.lastDataReceivedAt, out.payload.completedAt);
     assert.equal(await database.count("fixture_sync_runs"), 1);
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* R1 helpers — deterministic interleaving and governed direct ingest         */
+/* -------------------------------------------------------------------------- */
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function withTimeout(promise, message) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), 5000);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function installMiniflarePause(database, { query, batch } = {}) {
+  const paused = deferred();
+  const release = deferred();
+  let armed = true;
+  async function trigger() {
+    if (!armed) return;
+    armed = false;
+    paused.resolve();
+    await release.promise;
+  }
+  if (query) {
+    database.d1.beforeQuery = async (sql, bound) => {
+      if (armed && query(sql, bound ?? [])) await trigger();
+    };
+  }
+  if (batch) {
+    database.d1.beforeBatch = async (list) => {
+      if (armed && batch(list)) await trigger();
+      return false;
+    };
+  }
+  return {
+    paused: withTimeout(paused.promise, "acceptance pause hook did not fire"),
+    release: () => release.resolve(),
+    clear: () => {
+      database.d1.beforeQuery = null;
+      database.d1.beforeBatch = null;
+    },
+  };
+}
+
+function acceptGovernance() {
+  return harness.modules.quotaConfig.resolveQuotaGovernanceSettings(GOVERNANCE_ENV);
+}
+
+function acceptDigest(payload) {
+  return harness.modules.quotaContract.deriveIngestPayloadDigest({
+    runId: payload.runId ?? null,
+    startedAt: payload.startedAt,
+    completedAt: payload.completedAt,
+    windowFrom: payload.windowFrom,
+    windowTo: payload.windowTo,
+    requestCounts: payload.requestCounts,
+    results: payload.results,
+    quota: payload.quota ?? null,
+    tags: payload.tags ?? null,
+  });
+}
+
+async function acceptClaim(database, { ownerToken, reservationId }) {
+  const policy = harness.modules.quota.resolveQuotaPolicy({
+    provider: "api_football",
+    limitTotal: 100,
+    caps: { schedule: 100, retry: 0, manual: 0 },
+  });
+  const result = await harness.modules.quota.claimQuota({
+    provider: "api_football",
+    purpose: "schedule",
+    phase: "catalog",
+    ownerToken,
+    quotaDay: "2026-08-17",
+    requested: 1,
+    policy,
+    now: "2026-08-17T00:00:00.000Z",
+    database: database.d1,
+    reservationId,
+  });
+  assert.equal(result.granted, true, `claim was refused: ${result.reason}`);
+  return {
+    reservationId: result.reservationId,
+    ownerToken,
+    quotaDay: "2026-08-17",
+    consumed: 1,
+    providerRemainingAfter: 90,
+  };
+}
+
+function acceptApiFixture({ id, provider = "api_football", round = "Regular Season - 1", offset = 0 }) {
+  return normalizedFixture({
+    provider,
+    providerFixtureId: String(id),
+    competitionId: "cmp_premier_league",
+    kickoffAt: new Date(Date.UTC(2026, 7, 20, 15) + offset * 3_600_000).toISOString(),
+    status: "scheduled",
+    round,
+    home: normalizedTeam({ providerId: `h${id}`, name: `Accept Home ${id}` }),
+    away: normalizedTeam({ providerId: `a${id}`, name: `Accept Away ${id}` }),
+  });
+}
+
+function acceptGovernedPayload({
+  runId,
+  quota,
+  results,
+  provider = "api_football",
+  tags = ["acceptance_r1"],
+}) {
+  return harness.modules.normalize.parseMatchSyncPayload({
+    startedAt: "2026-08-17T00:00:00.000Z",
+    completedAt: "2026-08-17T00:01:00.000Z",
+    windowFrom: "2026-08-17",
+    windowTo: "2026-09-28",
+    requestCounts: provider === "api_football"
+      ? { apiFootball: 1, footballData: 0 }
+      : { apiFootball: 0, footballData: 1 },
+    runId,
+    quota,
+    tags,
+    results,
+  });
+}
+
+function acceptResults(provider, fixtures) {
+  return [{
+    competitionId: "cmp_premier_league",
+    provider,
+    supported: true,
+    success: true,
+    fixtures,
+  }];
+}
+
+/* -------------------------------------------------------------------------- */
+/* A9 — parallel different payloads on one run id                             */
+/* -------------------------------------------------------------------------- */
+
+test("A9: a larger payload racing a smaller one on the same run id conflicts on real D1 and writes nothing", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const governance = acceptGovernance();
+    const runId = "run_accept_r1_bulk";
+    const envelope = await acceptClaim(database, {
+      ownerToken: "owner_accept_bulk",
+      reservationId: "qr_accept_bulk",
+    });
+    const payloadA = acceptGovernedPayload({
+      runId,
+      quota: [envelope],
+      results: acceptResults("api_football", [
+        acceptApiFixture({ id: 8801 }),
+      ]),
+    });
+    const payloadB = acceptGovernedPayload({
+      runId,
+      quota: [envelope],
+      results: acceptResults(
+        "api_football",
+        Array.from({ length: 60 }, (_, index) =>
+          acceptApiFixture({ id: 8900 + index, offset: index })
+        ),
+      ),
+    });
+
+    const pause = installMiniflarePause(database, {
+      query: (sql, bound) =>
+        sql.includes("INSERT INTO pipeline_leases") &&
+        sql.includes("ON CONFLICT(lease_name)") &&
+        bound[0] === `matches-ingest-run:${runId}`,
+      batch: (list) =>
+        list.some((item) => item.sql.includes("INSERT INTO fixtures")) &&
+        !list.some((item) => item.sql.includes("INSERT INTO fixture_sync_runs")),
+    });
+    const bPromise = harness.modules.ingest.ingestMatchSync(payloadB, {
+      governance,
+      now: () => "2026-08-17T00:01:00.000Z",
+    });
+    let conflictError = null;
+    try {
+      await pause.paused;
+      const resultA = await harness.modules.ingest.ingestMatchSync(payloadA, {
+        governance,
+        now: () => "2026-08-17T00:01:00.000Z",
+      });
+      assert.equal(resultA.replayed, undefined);
+      pause.release();
+      await bPromise.catch((error) => {
+        conflictError = error;
+      });
+    } finally {
+      pause.release();
+      pause.clear();
+    }
+
+    assert.equal(await database.count("fixtures"), 1);
+    assert.equal(
+      (await database.get("SELECT api_football_fixture_id FROM fixtures")).api_football_fixture_id,
+      "8801",
+    );
+    assert.equal(conflictError?.code, "run_conflict");
+    assert.equal(conflictError?.status, 409);
+    assert.equal(await database.count("fixture_sync_runs"), 1);
+    assert.equal(
+      (await runRow(database, runId)).payload_digest,
+      await acceptDigest(payloadA),
+    );
+    assert.equal(
+      (await competitionState(database, "cmp_premier_league")).last_attempt_status,
+      "succeeded",
+    );
+    const reservations = await database.all(
+      "SELECT state, consumed, run_id FROM quota_reservations",
+    );
+    assert.equal(reservations.length, 1);
+    assert.equal(reservations[0].state, "settled");
+    assert.equal(reservations[0].run_id, runId);
+    const ledger = await ledgerRow(database, "2026-08-17");
+    assert.equal(ledger.used, 1);
+    assert.equal(ledger.reserved, 0);
+    assert.equal(
+      (await database.all(
+        "SELECT lease_name FROM pipeline_leases WHERE lease_name = ?",
+        `matches-ingest-run:${runId}`,
+      )).length,
+      0,
+    );
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* A10 — same envelope, different business payload                            */
+/* -------------------------------------------------------------------------- */
+
+test("A10: same quota envelope with a different business payload racing on one run id is a conflict, never a replay", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const governance = acceptGovernance();
+    const runId = "run_accept_same_envelope";
+    const envelope = await acceptClaim(database, {
+      ownerToken: "owner_accept_same",
+      reservationId: "qr_accept_same",
+    });
+    const payloadA = acceptGovernedPayload({
+      runId,
+      quota: [envelope],
+      results: acceptResults("api_football", [
+        acceptApiFixture({ id: 8811, round: "Regular Season - 1" }),
+      ]),
+    });
+    const payloadB = acceptGovernedPayload({
+      runId,
+      quota: [envelope],
+      results: acceptResults("api_football", [
+        acceptApiFixture({ id: 8811, round: "Regular Season - 2" }),
+      ]),
+    });
+    assert.notEqual(await acceptDigest(payloadA), await acceptDigest(payloadB));
+
+    const pause = installMiniflarePause(database, {
+      query: (sql, bound) =>
+        (sql.includes("INSERT INTO pipeline_leases") &&
+          sql.includes("ON CONFLICT(lease_name)") &&
+          bound[0] === `matches-ingest-run:${runId}`) ||
+        (sql.includes("FROM quota_reservations") &&
+          sql.includes("WHERE reservation_id IN")),
+    });
+    const bPromise = harness.modules.ingest.ingestMatchSync(payloadB, {
+      governance,
+      now: () => "2026-08-17T00:01:00.000Z",
+    });
+    try {
+      await pause.paused;
+      const resultA = await harness.modules.ingest.ingestMatchSync(payloadA, {
+        governance,
+        now: () => "2026-08-17T00:01:00.000Z",
+      });
+      assert.equal(resultA.replayed, undefined);
+      pause.release();
+      await assert.rejects(
+        bPromise,
+        (error) => error.code === "run_conflict" && error.status === 409,
+      );
+    } finally {
+      pause.release();
+      pause.clear();
+    }
+
+    assert.equal(
+      (await database.get(
+        "SELECT round FROM fixtures WHERE api_football_fixture_id = ?",
+        "8811",
+      )).round,
+      "Regular Season - 1",
+    );
+    assert.equal(await database.count("fixture_sync_runs"), 1);
+    assert.equal(
+      (await runRow(database, runId)).payload_digest,
+      await acceptDigest(payloadA),
+    );
+    const reservations = await database.all(
+      "SELECT state, run_id FROM quota_reservations",
+    );
+    assert.equal(reservations.length, 1);
+    assert.equal(reservations[0].state, "settled");
+    const ledger = await ledgerRow(database, "2026-08-17");
+    assert.equal(ledger.used, 1);
+    assert.equal(ledger.reserved, 0);
+    assert.equal(
+      (await database.all(
+        "SELECT lease_name FROM pipeline_leases WHERE lease_name = ?",
+        `matches-ingest-run:${runId}`,
+      )).length,
+      0,
+    );
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* A11 — historical payload_digest NULL is never a replay                     */
+/* -------------------------------------------------------------------------- */
+
+test("A11: a historical payload_digest NULL row rejects the same governed run id and is never backfilled", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const governance = acceptGovernance();
+    const runId = "run_accept_hist_null";
+    await database.run(
+      `INSERT INTO fixture_sync_runs (
+        run_id, started_at, completed_at, status, window_from, window_to,
+        api_football_requests, football_data_requests, competitions_succeeded,
+        competitions_failed, fixtures_received, error_summary, created_at,
+        payload_digest
+      ) VALUES (?, ?, ?, 'succeeded', ?, ?, 1, 0, 1, 12, 0, NULL, ?, NULL)`,
+      runId,
+      "2026-08-16T00:00:00.000Z",
+      "2026-08-16T00:01:00.000Z",
+      "2026-08-16",
+      "2026-09-27",
+      "2026-08-16T00:01:00.000Z",
+    );
+    const payload = acceptGovernedPayload({
+      runId,
+      quota: undefined,
+      provider: "football_data",
+      results: acceptResults("football_data", []),
+      tags: undefined,
+    });
+    await assert.rejects(
+      harness.modules.ingest.ingestMatchSync(payload, {
+        governance,
+        now: () => "2026-08-16T00:02:00.000Z",
+      }),
+      (error) => error.code === "run_conflict" && error.status === 409,
+    );
+    const row = await runRow(database, runId);
+    assert.equal(row.payload_digest, null);
+    assert.equal(row.status, "succeeded");
+    assert.equal(await database.count("fixture_sync_runs"), 1);
+    assert.equal(await database.count("fixtures"), 0);
+    assert.equal(
+      (await database.all(
+        "SELECT lease_name FROM pipeline_leases WHERE lease_name = ?",
+        `matches-ingest-run:${runId}`,
+      )).length,
+      0,
+    );
   }, LEDGER_MIGRATIONS);
 });
 
