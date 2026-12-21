@@ -156,6 +156,7 @@ export function supportedClaim(event: Identity, assertion: QuotedAssertion, capt
     const frames = event.category === "transfer" ? transferFrames : event.category === "personnel" ? personnelFrames : majorNewsFrames;
     const match = reported.has(assertion.modality) ? frames.find(([pattern]) => pattern.test(frame)) : undefined;
     let template = match?.[1];
+    let bidRound: number | null = null;
     const relation = match?.[2];
     if (typeof relation === "string" && assertion.predicate !== relation) continue;
     let facts: Partial<Facts> = typeof relation === "object" ? relation : {};
@@ -169,8 +170,10 @@ export function supportedClaim(event: Identity, assertion: QuotedAssertion, capt
       const bid = /^@c['’]s (?:(first|second|third|fourth|reported) )?(?:bid|offer) for @p was (accepted|rejected)$/iu.exec(frame);
       if (bid && reported.has(assertion.modality)) {
         facts = { transfer_status: "bid", bid_status: bid[2].toLowerCase() === "accepted" ? "accepted" : "rejected" };
-        const rounds: Record<string, string> = { first: "第一輪", second: "第二輪", third: "第三輪", fourth: "第四輪" };
-        template = "@c 對 @p 的" + (rounds[(bid[1] ?? "").toLowerCase()] ?? "") + "報價已被" + (bid[2].toLowerCase() === "accepted" ? "接受。" : "拒絕。");
+        const ordinal = ["first", "second", "third", "fourth"].indexOf(bid[1]?.toLowerCase());
+        const label = ["第一輪", "第二輪", "第三輪", "第四輪"][ordinal] ?? "";
+        if (ordinal >= 0) bidRound = ordinal + 1;
+        template = "@c 對 @p 的" + label + "報價已被" + (bid[2].toLowerCase() === "accepted" ? "接受。" : "拒絕。");
       }
       if (template && frame === "@p agreed personal terms with @c" && excerpt.includes(parts[index + 1]) &&
         /^the (?:opening|first) bid was rejected[.!]?$/iu.test(parts[index + 1] ?? "")) {
@@ -179,11 +182,11 @@ export function supportedClaim(event: Identity, assertion: QuotedAssertion, capt
         const start = excerpt.indexOf(sentence);
         const end = excerpt.indexOf(next, start + sentence.length);
         if (start < 0 || end < 0 || !matchesPredicate(assertion.predicate, { ...facts, bid_status: "rejected" })) return null;
-        return { facts: { ...facts, bid_status: "rejected" as const }, text: player + " 與 " + club + " 已就個人條件達成協議，首輪報價遭拒。", excerpt: excerpt.slice(start, end + next.length) };
+        return { bidRound: 1, facts: { ...facts, bid_status: "rejected" as const }, text: player + " 與 " + club + " 已就個人條件達成協議，首輪報價遭拒。", excerpt: excerpt.slice(start, end + next.length) };
       }
     }
     if (event.category === "transfer" && !matchesPredicate(assertion.predicate, facts)) continue;
-    if (template) return { facts, text: template.replace(/@[pct]/gu, token => names.get(token)!), excerpt: sentence };
+    if (template) return { facts, bidRound, text: template.replace(/@[pct]/gu, token => names.get(token)!), excerpt: sentence };
   }
   return null;
 }

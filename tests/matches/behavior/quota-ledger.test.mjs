@@ -121,6 +121,7 @@ async function fixturesClaim(database, overrides = {}) {
 }
 
 async function settle(database, envelopes, overrides = {}) {
+  database.d1.clock = () => new Date(overrides.now ?? at("00:05"));
   return quota.settleQuota({
     runId: "run-1",
     payloadDigest: "digest-1",

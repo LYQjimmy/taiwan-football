@@ -2896,21 +2896,39 @@ test("runtime Miniflare D1 keeps invalid signed assertions in review without sto
   assert.deepEqual((await db.prepare("PRAGMA foreign_key_check").all()).results, []);
 });
 
+// The writer deliberately quotes just one result. A conflicting pair must
+// stop before this choice, regardless of the sentence or citation order.
+const bidCases = {
+  accepted_first: ["first", "accepted", "first", "rejected"],
+  rejected_first: ["first", "rejected", "first", "accepted"],
+  unknown_round: ["", "accepted", "second", "rejected"],
+  later_round: ["first", "rejected", "second", "accepted", true],
+  other_player: ["first", "accepted", "first", "rejected", true],
+  other_club: ["first", "accepted", "first", "rejected", true],
+};
 for (const route of ["site", "sidecar"]) for (const mode of [
+  ...Object.keys(bidCases),
   "no_fee", "uncited_fee", "cited_fee", "subcategory", "contract_length", "from_club",
   "unsupported_frame", "bad_title", "bad_summary", "foreign_id",
   "unknown_predicate", "ambiguous_predicate", "mixed_predicates", "event_predicate_conflict",
   "stream", "malformed", "purge", "purge_after_assertions", "revised", "expired", "revoked",
 ]) {
-  const suite = mode.includes("predicate") ? "RUNTIME-07" : "RUNTIME-03/04/05/06";
+  const bidCase = bidCases[mode];
+  const suite = bidCase ? "P1-01" : mode.includes("predicate") ? "RUNTIME-07" : "RUNTIME-03/04/05/06";
   test(suite + " Miniflare D1 full " + route + " " + mode, async t => {
     const database = await runtimeDatabase(t);
     const cutAt = { purge: "decision", purge_after_assertions: "assertions",
       revised: "decision", expired: "decision", revoked: "assertions" }[mode];
     let interrupted = false;
     const write = (sql, ...params) => database.prepare(sql).bind(...params).run();
-    const sentence = "Player A could join Club B.";
-    const caption = sentence + ({
+    const [roundA, resultA, roundB, resultB, validBid = false] = bidCase ?? [];
+    const differentEvent = mode === "other_player" || mode === "other_club";
+    const clubB = mode === "other_club" ? "Club C" : "Club B";
+    const playerB = mode === "other_player" ? "Player D" : "Player A";
+    const sentence = bidCase ? `Club B's ${roundA ? roundA + " " : ""}bid for Player A was ${resultA}.`
+      : "Player A could join Club B.";
+    const second = `${clubB}'s ${roundB} bid for ${playerB} was ${resultB}.`;
+    const caption = bidCase ? sentence + " " + second : sentence + ({
       cited_fee: " The fee is €20m.", contract_length: " The contract is for two years.",
       from_club: " Player A is currently at Club C.",
     }[mode] ?? "");
@@ -2981,7 +2999,8 @@ for (const route of ["site", "sidecar"]) for (const mode of [
         official_basis: null, transfer_fee: fee, contract_length: mode === "contract_length" ? "two years" : null,
         event_proposition: sentence, assertion_indexes: [0] }] };
       else {
-        const [citation] = JSON.parse(body.contents[0].parts[0].text).assertions;
+        const choices = JSON.parse(body.contents[0].parts[0].text).assertions;
+        const citation = bidCase ? choices.find(a => a.supported_claim.includes(resultA === "rejected" && !validBid ? "拒絕" : "接受")) : choices[0];
         value = {
           title: mode === "bad_title" ? "private-canary" : citation.supported_claim,
           summary: mode === "bad_summary" ? "private-canary" : citation.supported_claim,
@@ -2991,6 +3010,17 @@ for (const route of ["site", "sidecar"]) for (const mode of [
       // Deliberately deliver the out-of-schema reply too. A mock assertion thrown
       // inside fetch would be caught as a network failure by the adapter.
       if (mode === "event_predicate_conflict" && fields.event_candidates) value.event_candidates[0].transfer_status = "agreement";
+      if (bidCase && fields.assertions) {
+        const base = { ...value.assertions[0], modality: "reported" };
+        value.assertions = [
+          { ...base, predicate: resultA, evidence_excerpt: sentence },
+          { ...base, predicate: resultB, evidence_excerpt: second, subject_text: playerB, object_text: clubB },
+        ];
+      }
+      if (bidCase && fields.event_candidates) Object.assign(value.event_candidates[0], {
+        transfer_status: "bid", bid_status: mode === "later_round" ? resultB : resultA,
+        assertion_indexes: differentEvent ? [0] : [0, 1],
+      });
       if (mode === "mixed_predicates") {
         if (fields.assertions) value.assertions.push({ ...value.assertions[0], predicate: "completed_transfer" });
         if (fields.event_candidates) value.event_candidates[0].assertion_indexes = [0, 1];
@@ -3052,7 +3082,7 @@ for (const route of ["site", "sidecar"]) for (const mode of [
       }
       return;
     }
-    const publish = mode === "no_fee";
+    const publish = mode === "no_fee" || validBid;
     const expected = ["decision", "assertions", "event_candidates"];
     if (mode === "unknown_predicate") expected.pop();
     if (route === "sidecar") expected.unshift("ok");
@@ -3093,7 +3123,7 @@ for (const route of ["site", "sidecar"]) for (const mode of [
     if (mode === "ambiguous_predicate") {
       assert.equal(await database.prepare("SELECT assertion_status FROM source_assertions WHERE predicate='unsupported'").first("assertion_status"), "needs_review");
     }
-    if (["from_club", "unsupported_frame", "mixed_predicates", "event_predicate_conflict"].includes(mode)) {
+    if ((bidCase && !validBid) || ["from_club", "unsupported_frame", "mixed_predicates", "event_predicate_conflict"].includes(mode)) {
       const field = mode === "from_club" ? "from_club" : "assertions";
       assert.equal(run.error_class, "publication_hold:" + field);
       if (mode === "from_club") assert.equal(await database.prepare("SELECT from_club_text FROM news_events").first("from_club_text"), "Club C");
@@ -3140,7 +3170,16 @@ for (const route of ["site", "sidecar"]) for (const mode of [
       JOIN article_revisions r ON r.article_revision_id=e.article_revision_id
       JOIN news_articles a ON a.article_id=r.article_id WHERE a.article_status='published'`).all();
     assert.equal(evidence.results.length, Number(publish));
-    if (publish) {
+    if (bidCase) {
+      const pub = await siteModule("lib/news/public.server.ts");
+      const visible = (await pub.listPublishedNews({}, database)).articles;
+      assert.equal(visible.length, Number(validBid));
+      if (validBid) {
+        assert.ok(await pub.getPublishedNewsArticle(visible[0].id, database));
+        assert.equal(evidence.results[0].evidence_excerpt, mode === "later_round" ? second : sentence);
+        assert.match(evidence.results[0].title, /接受/);
+      }
+    } else if (publish) {
       assert.deepEqual(evidence.results[0], { evidence_excerpt: caption, title: "Player A 可能加盟 Club B。", summary: "Player A 可能加盟 Club B。" });
       assert.equal(await database.prepare("SELECT subcategory FROM news_events").first("subcategory"), null);
     }

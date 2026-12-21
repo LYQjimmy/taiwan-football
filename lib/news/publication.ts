@@ -112,6 +112,23 @@ export function differingFinalBids(current: ExistingEvent["bid_status"], incomin
   return current !== incoming && finalBids.has(current ?? "") && finalBids.has(incoming ?? "");
 }
 
+// Each claim here was rendered against the same player and club. Compare
+// only explicit rounds from the matched sentences, never their input order.
+export function compatibleBidDecisions(event: EventCandidateProposal, claims: readonly {
+  facts: Partial<Pick<EventCandidateProposal, "bid_status">>;
+  bidRound: number | null;
+}[]) {
+  const decisions = claims.filter(c => finalBids.has(c.facts.bid_status ?? ""));
+  if (new Set(decisions.map(c => c.facts.bid_status)).size < 2) return true;
+  const rounds = new Map<number, EventCandidateProposal["bid_status"]>();
+  for (const { bidRound, facts } of decisions) {
+    if (bidRound === null || !facts.bid_status) return false;
+    if (rounds.has(bidRound) && rounds.get(bidRound) !== facts.bid_status) return false;
+    rounds.set(bidRound, facts.bid_status);
+  }
+  return rounds.get(Math.max(...rounds.keys())) === event.bid_status;
+}
+
 // A status label is not evidence. Require a contextualized statement about
 // these parties. A supported result can still have an unknown round.
 // Match the action to a bid, including "the bid for Player A was accepted".

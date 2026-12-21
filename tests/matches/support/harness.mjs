@@ -109,6 +109,15 @@ function returnsRows(sql) {
   );
 }
 
+// Supply the same synthetic UTC instant to SQLite as to the test routes.
+// Only the clock source changes. The production SQL comparisons, triggers,
+// constraint failures and rollback still execute on the database engine.
+export function withSqlClock(sql, clock) {
+  if (!clock) return sql;
+  return sql.replaceAll("strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+    `strftime('%Y-%m-%dT%H:%M:%fZ', '${clock().toISOString()}')`);
+}
+
 function statement(sqlite, sql, bound) {
   const prepared = sqlite.prepare(sql);
   const rowReturning = returnsRows(sql);
@@ -169,7 +178,7 @@ export async function createTestDatabase(migrations = MIGRATIONS) {
     beforeBatch: null,
     beforeStatement: null,
     prepare(sql) {
-      return statement(sqlite, sql, []);
+      return statement(sqlite, withSqlClock(sql, d1.clock ?? globalThis.__SITES_MATCHES_TEST_CLOCK__), []);
     },
     // Real D1 batches are atomic; mirror that so partial ingest failures are
     // observable in the same way they would be in production.

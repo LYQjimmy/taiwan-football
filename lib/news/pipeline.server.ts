@@ -7,7 +7,7 @@ import {
 import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, type CitationOrigin } from "./public-snapshot";
 import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, PublicationHold, qualifiedExcerpt, renderingBlocker, supportedClaim } from "./article-evidence";
 
-import { PENDING_ARTICLE, PUBLIC_EVENT, UNDISPUTED, retainedProgress, assessPublication, differingFinalBids, type ExistingEvent } from "./publication";
+import { PENDING_ARTICLE, PUBLIC_EVENT, UNDISPUTED, retainedProgress, assessPublication, compatibleBidDecisions, differingFinalBids, type ExistingEvent } from "./publication";
 import type { NewsField } from "./validation";
 import { getD1 } from "../../db";
 import { addUsage } from "../ai/gemini-contract";
@@ -399,7 +399,7 @@ async function eventEvidence(database: D1Database, eventId: string, event: Event
     if (revision_id === revisionId && !approvedIds.has(a.assertion_id)) return [];
     const claim = supportedClaim({ ...event, to_club: publicClub(event) }, a, caption_raw);
     return claim ? [{
-      origin, facts: claim.facts,
+      origin, facts: claim.facts, bidRound: claim.bidRound,
       draft: { ...a, evidence_excerpt: claim.excerpt, supported_claim: claim.text, current_input: revision_id === revisionId },
     }] : [];
   });
@@ -407,6 +407,7 @@ async function eventEvidence(database: D1Database, eventId: string, event: Event
   // A valid claim cannot stand in for a second, incompatible selected assertion.
   const renderedIds = new Set(current.map(a => a.draft.assertion_id));
   if (selected.some(a => !renderedIds.has(a.assertion_id))) return [];
+  if (!compatibleBidDecisions(event, current)) return [];
   // Check specific relations against Events. The legacy "pending" label
   // describes only the outcome, so its progress still comes from the quote.
   const statuses = current.filter(a => a.draft.predicate.toLowerCase() !== "pending")
@@ -877,7 +878,7 @@ export async function recheckEdition(db:D1Database,eventId:string,decision?:Deci
     const available=(rows.results??[]).flatMap(({caption_raw,origin_json,...a})=>{
       const claim=supportedClaim(identity,a,caption_raw);
       if (!claim || !needed.includes(claim.text)) return [];
-      return [{origin:JSON.parse(origin_json) as CitationOrigin,facts:claim.facts,draft:{...a,
+      return [{origin:JSON.parse(origin_json) as CitationOrigin,facts:claim.facts,bidRound:claim.bidRound,draft:{...a,
         evidence_excerpt:claim.excerpt,supported_claim:claim.text,current_input:true}}];
     });
     const prior=new Set<string>(JSON.parse(e.used_assertion_ids_json));
