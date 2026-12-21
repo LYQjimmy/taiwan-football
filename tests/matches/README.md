@@ -1,25 +1,38 @@
-# Matches offline behaviour tests
+# Matches offline tests and acceptance evidence
 
 Phase 1A-1 test foundation for the matches pipeline, extended in Phase 1A-2
 when D-02 and D-05 were fixed, in Phase 1A-2b when D-03 and D-04 were fixed,
 in Phase 1A-3 when D-01, D-06 and D-09 were fixed, in Phase 1A-4 when
 D-07 was fixed, in Phase 1A-4b when D-08 was fixed, and in Phase 1A-5 when
-D-10 was fixed. Everything here runs
-offline: Vite's SSR module
-runner loads the real TypeScript modules, `node:sqlite` backs a minimal D1 shim
-through the same `__SITES_D1_TEST_DATABASE__` hook that `db/index.ts` already
-exposes, and `fetch` is replaced with an in-process router. No provider, Sites,
-Cloudflare or database request ever leaves the machine.
+D-10 was fixed. Phase 1A-6b-2 added the acceptance suite.
+
+Three runtimes are used, and they prove different things:
+
+| Layer | Engine | Proof | Not proof |
+| --- | --- | --- | --- |
+| `behavior/*.test.mjs` | `node:sqlite` D1 shim through `__SITES_D1_TEST_DATABASE__` | product logic, SQL guards, route contracts, quota arithmetic | workerd/D1 transaction, batch-atomicity or trigger semantics |
+| `acceptance/*.test.mjs` | real Miniflare/workerd D1 binding | real D1 batch/transaction, constraint and trigger behaviour on the shipped migration files | the deployed compatibility date and the Cloudflare production account |
+| production Cloudflare D1 | deployed engine + account | nothing until a staging/authorized run | — |
+
+Everything here is offline: Vite's SSR module runner loads the real TypeScript
+modules and `fetch` is replaced with an in-process router. The acceptance suite
+starts a local Miniflare instance, so no provider, Sites, Cloudflare or remote
+database request ever leaves the machine. Production Cloudflare acceptance is
+**not** covered by any test in this directory; see the runbook and the
+deployment checklist in the design document.
 
 Audit reference: [`docs/phase0/matches-audit.md`](../../docs/phase0/matches-audit.md).
+Operations reference: [`docs/phase0/matches-quota-runbook.md`](../../docs/phase0/matches-quota-runbook.md).
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
 | `support/harness.mjs` | Vite module loader, D1 shim, migrations, `fetch` mock, payload builders. |
+| `support/miniflare-d1.mjs` | Real Miniflare/workerd D1 runtime + migrations for the acceptance suite. |
 | `support/server-only-stub.mjs` | Alias for Next.js' `server-only` marker so worker modules load in plain Node. |
 | `behavior/*.test.mjs` | Green tests. These describe behaviour the product already has and run in CI. |
+| `acceptance/*.test.mjs` | Green tests on a real Miniflare D1 runtime. Also part of `scripts/check-local.mjs`. |
 | `defects/*.test.mjs` | Known defects that are still open. Each file asserts the **correct** behaviour, so it is expected to be **red**. |
 | `tools/*.test.mjs` | Tests for the reproduction tooling itself (green, runs in CI). |
 
@@ -170,6 +183,7 @@ No migration is implemented here.
 
 ```sh
 npm run test:matches:behavior   # green expectations, also part of scripts/check-local.mjs
+npm run test:matches:acceptance # real Miniflare D1 acceptance, also part of check-local
 npm run test:matches:tooling    # classifier unit tests, also part of scripts/check-local.mjs
 npm run test:matches:defects    # red expectations; currently an explicit empty list
 ```
@@ -180,6 +194,58 @@ When a new defect is found, add its case to
 `scripts/lib/matches-defect-cases.mjs` and its file to `tests/matches/defects/`;
 a single case can then be run with `node --test <file>` or
 `node scripts/check-matches-defects.mjs D-XX`.
+
+## Real Miniflare D1 acceptance
+
+`behavior/*` runs on the `node:sqlite` shim. That proves the logic, not the
+engine. `acceptance/miniflare-d1-acceptance.test.mjs` starts a real Miniflare
+instance, binds a real D1 database, applies the real `drizzle/0000`–`0005`
+files, and runs the real sidecar bundle, Claim route, Ingest route and public
+read against it. It covers:
+
+| Case | What it proves on workerd D1 |
+| --- | --- |
+| A1 | Normal governed sync commits fixtures, run, sync state and both settlements. |
+| A2 | A 00:00 UTC crossing stops before the next fixture and settles on the old day. |
+| A3 | Exact replay is idempotent; a changed payload under the same run id is `run_conflict`. |
+| A4 | An expired lease aborts the guarded tail; run/state/settlement roll back together. |
+| A5 | Fixtures committed in an earlier chunk survive a failed tail; the page shows them with no `lastSyncedAt`. |
+| A6 | A later successful run heals the competition without duplicating fixtures. |
+| A7 | After a prior success, a partial failure leaves newer fixture rows under the old `lastSyncedAt`. |
+| A8 | Counter-example: a normal partial sync commits the tail, so `MAX(fixtures.last_synced_at) = last_data_received_at` and the partial-write drift query stays empty; only the legacy `last_succeeded_at` rule would flag it. |
+
+The failure injection replaces one statement inside a real D1 batch with invalid
+SQL, so the rollback is workerd's own, not the harness's. Tests assert
+`meta.served_by === "miniflare.db"` to prove the engine identity.
+
+Two caveats:
+
+* The bundled workerd supports compatibility date `2026-05-22`, while the
+  deployment config uses a newer date. D1 prepare/batch/exec, constraint and
+  trigger semantics are the same, but this is not the deployed engine version.
+* The acceptance suite is offline evidence only. It does not call a provider,
+  settle production quota, or prove production deployment readiness. A real
+  Cloudflare D1 run on an authorized staging account, with the deployed
+  compatibility date and remote migrations applied, is a separate step and is
+  not automated here.
+
+A4 also asserts the run summary: an expired lease must surface as
+`status: "failed"`, `reason: "lease_lost"`, `sitesStatus: 409`, never as
+`succeeded` (D-A). A5 asserts `status: "failed"`, `reason: "ingest_failed"`,
+`sitesStatus: 500`. The D-A regression cases in `quota-pipeline.test.mjs`
+cover `lease_lost`, `run_conflict`, an HTTP 503, a network error, and the
+football-data-only path. A5 and A8 together separate the two similar-looking
+states: an Ingest refusal means the guarded tail did not commit, but fixture
+chunks before the tail may already have; a normal `partial` run commits the tail
+and keeps `MAX(fixtures.last_synced_at)` equal to `last_data_received_at`.
+
+Partial-write identification, timestamp semantics, recovery and abnormal
+reservation handling are documented in
+[`docs/phase0/matches-quota-runbook.md`](../../docs/phase0/matches-quota-runbook.md).
+
+The Q-01–Q-74 matrix assertion in `quota-ledger.test.mjs` now requires every
+case to have a titled test: ledger cases in that file, the declared integration
+cases in `quota-pipeline.test.mjs`. A silently missing case fails the matrix.
 
 ## How a defect counts as reproduced
 
