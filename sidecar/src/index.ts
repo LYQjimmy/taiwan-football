@@ -13,7 +13,7 @@ import {
   GEMINI_NEWS_MODEL,
 } from "../../lib/ai/gemini-contract";
 import { classifyGeminiHttpError, safeGoogleCode, safeGoogleStatus, type GeminiErrorClass } from "../../lib/ai/gemini-error";
-import { PublicationHold, supportedClaim } from "../../lib/news/article-evidence";
+import { conflictingRevisionBid, PublicationHold, supportedClaim } from "../../lib/news/article-evidence";
 import { buildEventKey, enforceAnalysisInvariants, publicClub, unsafeNewsData } from "../../lib/news/rules";
 import type { AIUsage, DraftEvidence, RawPostAnalysis, RawPostAIInput } from "../../lib/news/types";
 import { parseArticleProposal, type NewsField } from "../../lib/news/validation";
@@ -381,6 +381,8 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
     const articles = [];
     if (enforced.decision === "keep" && enforced.assertions.length > 0) {
       stage = "article";
+      const bidHold = conflictingRevisionBid(enforced, input.caption);
+      if (bidHold) throw new PublicationHold(bidHold);
       const snapshot = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
         method: "POST", body: JSON.stringify({
           protocol: 2, action: "evidence", lease_token: leaseToken, observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced

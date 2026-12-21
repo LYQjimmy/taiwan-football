@@ -5,7 +5,7 @@ import {
   versions, evidenceState, type Claim, type Lease,
 } from "./write-fence.server";
 import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, type CitationOrigin } from "./public-snapshot";
-import { citedFacts, claimBinding, eligibleEvidence, evidenceRelations, PublicationHold, qualifiedExcerpt, renderingBlocker, supportedClaim } from "./article-evidence";
+import { citedFacts, claimBinding, conflictingRevisionBid, eligibleEvidence, evidenceRelations, PublicationHold, qualifiedExcerpt, renderingBlocker, supportedClaim } from "./article-evidence";
 
 import { PENDING_ARTICLE, PUBLIC_EVENT, UNDISPUTED, retainedProgress, assessPublication, compatibleBidDecisions, differingFinalBids, type ExistingEvent } from "./publication";
 import type { NewsField } from "./validation";
@@ -596,27 +596,34 @@ async function planArticle(database: D1Database, writes: D1PreparedStatement[], 
 
 async function stageRevision(database: D1Database, row: PendingRevision, proposal: ReturnType<typeof enforceAnalysisInvariants>, claim: Claim) {
   const writes: D1PreparedStatement[] = [];
-  let review = proposal.decision === "needs_review";
   const drafts = [];
-  const keys = proposal.event_candidates.map(e => buildEventKey(e, row.source_published_at));
+  // Check all candidates before the first draft, including split keys. Keep
+  // disputed input for review under the normal task guards, without linking
+  // any of its assertions to an event or modifying an existing publication.
+  const bidHold = conflictingRevisionBid(proposal, row.caption_raw ?? "");
+  let review = !!bidHold || proposal.decision === "needs_review";
+  const events = bidHold ? [] : proposal.event_candidates;
+  const keys = events.map(e => buildEventKey(e, row.source_published_at));
   if (new Set(keys).size !== keys.length) throw new AIProviderError("schema_invalid", false);
-  const identities = proposal.event_candidates.map((e, i) => [keys[i],
+  const identities = events.map((e, i) => [keys[i],
     e.category === "transfer" ? transferWindowFor(row.source_published_at) : null]).sort();
   const fence = await stageFence(database, row, claim, JSON.stringify(identities));
-  const assertions = await planAssertions(database, writes, row, claim.runId, proposal);
-  for (const event of proposal.event_candidates) {
+  const assertions = await planAssertions(database, writes, row, claim.runId,
+    bidHold ? { ...proposal, decision: "needs_review" } : proposal);
+  for (const event of events) {
     const staged = await stageEvent(database, writes, row, event, assertions, claim.runId, proposal.decision === "needs_review");
     review ||= staged.blocked;
     if (staged.publish) drafts.push({ staged, event });
   }
   await commit(database, [...taskGuards(database, row, claim), ...fence.check,
     ...writes, fence.pin, ...taskGuards(database, row, claim)]);
-  return { drafts, review };
+  return { drafts, review, bidHold };
 }
 
 export async function sidecarDraftEvidence(database: D1Database, row: PendingRevision, proposal: ReturnType<typeof enforceAnalysisInvariants>, claim: Claim) {
   if (proposal.decision !== "keep" || !deterministicEligibility({ source: row.source, source_post_timestamp: row.source_published_at, caption: row.caption_raw ?? "" }).eligible) return [];
-  const { drafts } = await stageRevision(database, row, proposal, claim);
+  const { drafts, bidHold } = await stageRevision(database, row, proposal, claim);
+  if (bidHold) return [{ event_key: buildEventKey(bidHold, row.source_published_at), assertions: [] }];
   return Promise.all(drafts.map(async ({ event, staged }) => ({
     event_key: buildEventKey(event, row.source_published_at),
     assertions: (await eventEvidence(database, staged.eventId, event, row.revision_id, staged.selected)).map(a => a.draft),
@@ -649,7 +656,8 @@ export async function processRevision(database: D1Database, row: PendingRevision
       summary.rejected += 1;
       return;
     }
-    const { drafts, review } = await stageRevision(database, row, proposal, claim);
+    const { drafts, review, bidHold } = await stageRevision(database, row, proposal, claim);
+    if (bidHold) throw new PublicationHold(bidHold);
     const editions: D1PreparedStatement[] = [];
     // Stage every affected event before a provider failure can interrupt writing.
     for (const { staged, event } of drafts) {

@@ -2898,7 +2898,19 @@ test("runtime Miniflare D1 keeps invalid signed assertions in review without sto
 
 // The writer deliberately quotes just one result. A conflicting pair must
 // stop before this choice, regardless of the sentence or citation order.
+const revisionBidCases = {
+  only_accepted: ["first", "accepted", "first", "rejected"],
+  only_rejected: ["first", "rejected", "first", "accepted"],
+  second_index: ["first", "accepted", "first", "rejected"],
+  reversed_assertions: ["first", "accepted", "first", "rejected"],
+  unknown_unselected: ["first", "accepted", "", "rejected"],
+  split_candidate: ["first", "accepted", "first", "rejected"],
+  split_distinct_key: ["first", "accepted", "first", "rejected"],
+  valid_before_conflict: ["first", "accepted", "first", "rejected"],
+  latest_only: ["first", "rejected", "second", "accepted", true],
+};
 const bidCases = {
+  ...revisionBidCases,
   accepted_first: ["first", "accepted", "first", "rejected"],
   rejected_first: ["first", "rejected", "first", "accepted"],
   unknown_round: ["", "accepted", "second", "rejected"],
@@ -2914,7 +2926,8 @@ for (const route of ["site", "sidecar"]) for (const mode of [
   "stream", "malformed", "purge", "purge_after_assertions", "revised", "expired", "revoked",
 ]) {
   const bidCase = bidCases[mode];
-  const suite = bidCase ? "P1-01" : mode.includes("predicate") ? "RUNTIME-07" : "RUNTIME-03/04/05/06";
+  const revisionBid = Object.hasOwn(revisionBidCases, mode);
+  const suite = revisionBid ? "P1-01-R2" : bidCase ? "P1-01" : mode.includes("predicate") ? "RUNTIME-07" : "RUNTIME-03/04/05/06";
   test(suite + " Miniflare D1 full " + route + " " + mode, async t => {
     const database = await runtimeDatabase(t);
     const cutAt = { purge: "decision", purge_after_assertions: "assertions",
@@ -2927,8 +2940,14 @@ for (const route of ["site", "sidecar"]) for (const mode of [
     const playerB = mode === "other_player" ? "Player D" : "Player A";
     const sentence = bidCase ? `Club B's ${roundA ? roundA + " " : ""}bid for Player A was ${resultA}.`
       : "Player A could join Club B.";
-    const second = `${clubB}'s ${roundB} bid for ${playerB} was ${resultB}.`;
-    const caption = bidCase ? sentence + " " + second : sentence + ({
+    const second = `${clubB}'s ${roundB ? roundB + " " : ""}bid for ${playerB} was ${resultB}.`;
+    const third = "Club C's first bid for Player D was accepted.";
+    const extra = mode === "valid_before_conflict" ? " " + third :
+      mode === "split_distinct_key" ? " Player A is currently at Club C." : "";
+    const latest = mode === "later_round" || mode === "latest_only";
+    const chooseSecond = mode === "second_index" || mode === "reversed_assertions" || mode === "latest_only";
+    const decision = latest || chooseSecond ? resultB : resultA;
+    const caption = bidCase ? sentence + " " + second + extra : sentence + ({
       cited_fee: " The fee is €20m.", contract_length: " The contract is for two years.",
       from_club: " Player A is currently at Club C.",
     }[mode] ?? "");
@@ -2937,6 +2956,7 @@ for (const route of ["site", "sidecar"]) for (const mode of [
     const fee = !["uncited_fee", "cited_fee"].includes(mode) ? null :
       { precision: "exact", amount: 20, currency: "EUR", base_fee: null, add_ons: null, wording: "€20m" };
     const calls = [];
+    const writerChoices = [];
     const fetcher = async (url, init) => {
       const u = new URL(url);
       const body = init.body && JSON.parse(init.body);
@@ -3000,7 +3020,8 @@ for (const route of ["site", "sidecar"]) for (const mode of [
         event_proposition: sentence, assertion_indexes: [0] }] };
       else {
         const choices = JSON.parse(body.contents[0].parts[0].text).assertions;
-        const citation = bidCase ? choices.find(a => a.supported_claim.includes(resultA === "rejected" && !validBid ? "拒絕" : "接受")) : choices[0];
+        writerChoices.push(choices.map(a => a.supported_claim));
+        const citation = bidCase ? choices.find(a => a.supported_claim.includes(decision === "rejected" ? "拒絕" : "接受")) : choices[0];
         value = {
           title: mode === "bad_title" ? "private-canary" : citation.supported_claim,
           summary: mode === "bad_summary" ? "private-canary" : citation.supported_claim,
@@ -3016,11 +3037,27 @@ for (const route of ["site", "sidecar"]) for (const mode of [
           { ...base, predicate: resultA, evidence_excerpt: sentence },
           { ...base, predicate: resultB, evidence_excerpt: second, subject_text: playerB, object_text: clubB },
         ];
+        if (mode === "reversed_assertions") value.assertions.reverse();
+        if (mode === "valid_before_conflict") value.assertions.push({
+          ...base, predicate: "accepted", evidence_excerpt: third, subject_text: "Player D", object_text: "Club C",
+        });
       }
-      if (bidCase && fields.event_candidates) Object.assign(value.event_candidates[0], {
-        transfer_status: "bid", bid_status: mode === "later_round" ? resultB : resultA,
-        assertion_indexes: differentEvent ? [0] : [0, 1],
-      });
+      if (bidCase && fields.event_candidates) {
+        const event = value.event_candidates[0];
+        Object.assign(event, {
+          transfer_status: "bid", bid_status: decision, event_proposition: chooseSecond ? second : sentence,
+          assertion_indexes: revisionBid ? [mode === "second_index" || mode === "latest_only" ? 1 : 0]
+            : differentEvent ? [0] : [0, 1],
+        });
+        if (mode === "split_candidate" || mode === "split_distinct_key") value.event_candidates.push({
+          ...event, bid_status: resultB, event_proposition: second, assertion_indexes: [1],
+          from_club: mode === "split_distinct_key" ? "Club C" : null,
+        });
+        if (mode === "valid_before_conflict") value.event_candidates.unshift({
+          ...event, players: ["Player D"], clubs: ["Club C"], to_club: "Club C",
+          event_proposition: third, assertion_indexes: [2],
+        });
+      }
       if (mode === "mixed_predicates") {
         if (fields.assertions) value.assertions.push({ ...value.assertions[0], predicate: "completed_transfer" });
         if (fields.event_candidates) value.event_candidates[0].assertion_indexes = [0, 1];
@@ -3082,6 +3119,7 @@ for (const route of ["site", "sidecar"]) for (const mode of [
       }
       return;
     }
+    if (revisionBid && !validBid) assert.deepEqual(writerChoices, [], "no Article dispatch for disputed input");
     const publish = mode === "no_fee" || validBid;
     const expected = ["decision", "assertions", "event_candidates"];
     if (mode === "unknown_predicate") expected.pop();
@@ -3174,9 +3212,19 @@ for (const route of ["site", "sidecar"]) for (const mode of [
       const pub = await siteModule("lib/news/public.server.ts");
       const visible = (await pub.listPublishedNews({}, database)).articles;
       assert.equal(visible.length, Number(validBid));
+      if (revisionBid && !validBid) {
+        const held = await database.prepare("SELECT predicate FROM source_assertions WHERE assertion_status='needs_review' ORDER BY predicate").all();
+        assert.deepEqual(held.results.map(a => a.predicate),
+          mode === "valid_before_conflict" ? ["accepted", "accepted", "rejected"] : ["accepted", "rejected"]);
+        assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM event_sources").first("n"), 0);
+      }
       if (validBid) {
         assert.ok(await pub.getPublishedNewsArticle(visible[0].id, database));
-        assert.equal(evidence.results[0].evidence_excerpt, mode === "later_round" ? second : sentence);
+        assert.equal(evidence.results[0].evidence_excerpt, latest ? second : sentence);
+        if (mode === "latest_only") {
+          assert.deepEqual(writerChoices, [["Club B 對 Player A 的第二輪報價已被接受。"]]);
+          assert.equal(await database.prepare("SELECT COUNT(*) AS n FROM event_sources").first("n"), 1);
+        }
         assert.match(evidence.results[0].title, /接受/);
       }
     } else if (publish) {

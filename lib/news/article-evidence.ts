@@ -2,7 +2,8 @@ import { currentObservation, granted } from "./observation-sql";
 import { publicClub, unsafeNewsData } from "./rules";
 import type { NewsEnum } from "./vocabulary";
 import type { NewsField } from "./validation";
-import type { AssertionForArticle, EventCandidateProposal } from "./types";
+import { compatibleBidDecisions } from "./publication";
+import type { AssertionForArticle, EventCandidateProposal, RawPostAnalysis } from "./types";
 
 // Reused by the drafting snapshot, the final publication batch and public reads.
 export const evidenceRelations = `FROM event_sources es
@@ -189,6 +190,21 @@ export function supportedClaim(event: Identity, assertion: QuotedAssertion, capt
     if (template) return { facts, bidRound, text: template.replace(/@[pct]/gu, token => names.get(token)!), excerpt: sentence };
   }
   return null;
+}
+
+// Check every candidate before the first draft. Matching against the current
+// caption and this candidate's player/club excludes unrelated reports. An
+// unselected assertion can veto publication but never supplies a citation.
+export function conflictingRevisionBid(analysis: RawPostAnalysis, caption: string) {
+  if (analysis.decision !== "keep" || analysis.assertions.length < 2) return;
+  return analysis.event_candidates.find(event => {
+    if (event.category !== "transfer") return false;
+    const decisions = analysis.assertions.flatMap(assertion => {
+      const claim = supportedClaim(event, assertion, caption);
+      return claim?.facts.bid_status ? [claim] : [];
+    });
+    return !compatibleBidDecisions(event, decisions);
+  });
 }
 
 // A fact must come from the same matched frame as the cited sentence.
