@@ -87,17 +87,11 @@ export type IngestMatchSyncOptions = {
 type BatchGuard = () => D1PreparedStatement;
 
 type IngestRunLease = {
+  runId: string;
   leaseName: string;
   ownerToken: string;
   acquiredAt: string;
   expiresAt: string;
-  /**
-   * P1-03: a controlled failure after at least one committed head chunk keeps
-   * the row as a durable run-id/digest binding. The row is expired (no live
-   * owner) so the same digest can resume immediately, while another digest is
-   * rejected. A successful run clears this flag and deletes the row.
-   */
-  keepOnFailure?: boolean;
 };
 
 type RunLeaseRow = {
@@ -153,10 +147,11 @@ function errorMessage(error: unknown): string {
 
 async function acquireRunLeaseRow(
   database: D1Database,
-  leaseName: string,
+  runId: string,
   ownerToken: string,
   now: string,
 ): Promise<IngestRunLease | null> {
+  const leaseName = runLeaseName(runId);
   const expiresAt = addLeaseMilliseconds(now, DEFAULT_LEASE_TTL_MS);
   const row = await database.prepare(`
     INSERT INTO pipeline_leases (lease_name, owner_token, acquired_at, expires_at)
@@ -185,6 +180,7 @@ async function acquireRunLeaseRow(
   ).first<RunLeaseRow>();
   if (!row || row.owner_token !== ownerToken) return null;
   return {
+    runId,
     leaseName,
     ownerToken: row.owner_token,
     acquiredAt: row.acquired_at,
@@ -222,6 +218,35 @@ async function retireRunLeaseBinding(
     lease.ownerToken,
     lease.acquiredAt,
   ).run();
+}
+
+/**
+ * P1-03/R3: finalize the lease from durable state, never from a per-request
+ * memory flag. A committed run row means the run is terminal (success, replay
+ * or conflict), so the fence row can be released. Otherwise the run is
+ * unfinished: whether an earlier attempt left partial rows, this attempt
+ * committed a batch whose response was lost, or the database could not be
+ * inspected, keep the expired row as the durable run-id/digest binding. Only
+ * the same digest may take it over; a different digest stays a conflict.
+ */
+async function releaseOrRetainRunLease(
+  database: D1Database,
+  lease: IngestRunLease,
+): Promise<void> {
+  let runCommitted = false;
+  try {
+    const row = await database.prepare(
+      "SELECT 1 AS ok FROM fixture_sync_runs WHERE run_id = ?",
+    ).bind(lease.runId).first<{ ok: number }>();
+    runCommitted = row != null;
+  } catch {
+    runCommitted = false;
+  }
+  if (runCommitted) {
+    await releaseRunLease(database, lease);
+  } else {
+    await retireRunLeaseBinding(database, lease);
+  }
 }
 
 function runLeaseAssertionStatement(
@@ -287,14 +312,12 @@ async function runBatches(
   database: D1Database,
   statements: D1PreparedStatement[],
   guard?: BatchGuard,
-  onCommit?: () => void,
 ) {
   const guardCount = guard ? 1 : 0;
   const chunkSize = 75 - guardCount;
   for (let index = 0; index < statements.length; index += chunkSize) {
     const batch = statements.slice(index, index + chunkSize);
     await database.batch(guard ? [guard(), ...batch] : batch);
-    onCommit?.();
   }
 }
 
@@ -312,7 +335,6 @@ async function runBatchesWithTail(
   head: D1PreparedStatement[],
   tail: D1PreparedStatement[],
   guard?: BatchGuard,
-  onCommit?: () => void,
 ): Promise<{
   finalResults: D1Result<Record<string, unknown>>[];
   tailOffset: number;
@@ -320,12 +342,11 @@ async function runBatchesWithTail(
   const guardCount = guard ? 1 : 0;
   assertTailFits(tail.length + guardCount);
   if (tail.length === 0) {
-    await runBatches(database, head, guard, onCommit);
+    await runBatches(database, head, guard);
     return { finalResults: [], tailOffset: 0 };
   }
   if (head.length === 0) {
     const finalResults = await database.batch(guard ? [guard(), ...tail] : tail);
-    onCommit?.();
     return { finalResults, tailOffset: guardCount };
   }
   const chunk = 75 - tail.length - guardCount;
@@ -340,7 +361,6 @@ async function runBatchesWithTail(
   while (head.length - index > chunk) {
     const batch = head.slice(index, index + chunk);
     await database.batch(guard ? [guard(), ...batch] : batch);
-    onCommit?.();
     index += chunk;
   }
   const remainingHead = head.slice(index);
@@ -348,7 +368,6 @@ async function runBatchesWithTail(
   const finalResults = await database.batch(
     guard ? [guard(), ...finalBatch] : finalBatch,
   );
-  onCommit?.();
   return { finalResults, tailOffset: remainingHead.length + guardCount };
 }
 
@@ -498,11 +517,7 @@ export async function ingestMatchSync(
   } finally {
     const runLease = leaseRef.current;
     if (runLease) {
-      if (runLease.keepOnFailure) {
-        await retireRunLeaseBinding(database, runLease);
-      } else {
-        await releaseRunLease(database, runLease);
-      }
+      await releaseOrRetainRunLease(database, runLease);
     }
   }
 }
@@ -640,7 +655,7 @@ async function ingestMatchSyncWithLease(
         try {
           acquired = await acquireRunLeaseRow(
             database,
-            leaseName,
+            runId,
             runDigest,
             runLeaseNow(options),
           );
@@ -714,15 +729,6 @@ async function ingestMatchSyncWithLease(
   const batchGuard: BatchGuard | undefined = runLease
     ? () => runLeaseAssertionStatement(database, runLease as IngestRunLease, runLeaseNow(options))
     : undefined;
-  // P1-03: only a batch that actually committed can have left partial rows
-  // behind. Keep the binding on failure; clear it once the run row committed
-  // successfully (the row itself is then the durable replay/conflict record).
-  const observeCommittedBatch = () => {
-    if (runLease) runLease.keepOnFailure = true;
-  };
-  const markRunCommitted = () => {
-    if (runLease) runLease.keepOnFailure = false;
-  };
 
   for (const competition of COMPETITIONS) {
     statements.push(
@@ -1523,7 +1529,6 @@ async function ingestMatchSyncWithLease(
         statements,
         tail,
         batchGuard,
-        observeCommittedBatch,
       );
     } catch (error) {
       // Per-run ownership assertion failure: classify before it can be
@@ -1550,7 +1555,6 @@ async function ingestMatchSyncWithLease(
       }
       throw error;
     }
-    markRunCommitted();
     const settlement: QuotaSettlementResult = settlementPlan.interpret(
       finalResults.finalResults.slice(
         finalResults.tailOffset + bookkeepingTailLength,
@@ -1573,7 +1577,6 @@ async function ingestMatchSyncWithLease(
         statements,
         tail,
         batchGuard,
-        observeCommittedBatch,
       );
     } catch (error) {
       const leaseFailure = await classifyRunLeaseFailure(error);
@@ -1590,7 +1593,6 @@ async function ingestMatchSyncWithLease(
       }
       throw error;
     }
-    markRunCommitted();
   } else {
     // Ungoverned baseline path: preserve the historical 75-statement chunking
     // exactly (governance is off by default and the ledger is not involved).

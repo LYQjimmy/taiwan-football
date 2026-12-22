@@ -220,6 +220,8 @@ read against it. It covers:
 | A11 | A historical `payload_digest IS NULL` row is never a replay and is never backfilled. |
 | A12 | A partial governed run keeps a run-id/digest binding after a failed tail; a different payload is `run_conflict`, the same digest resumes and completes. |
 | A13 | A governed football-data-only tail failure rolls back the run row and all sync state together; the failed tail is not a replay and the same digest retries safely. |
+| A14 | Repeated same-digest retry failure before the first batch keeps the partial binding; another digest is `run_conflict` and the same digest completes. |
+| A15 | A committed batch whose acknowledgement is lost keeps the partial binding on real D1; another digest is refused and the same digest completes. |
 
 The failure injection replaces one statement inside a real D1 batch with invalid
 SQL, so the rollback is workerd's own, not the harness's. Tests assert
@@ -281,7 +283,12 @@ mock provider router and injected clocks. They are not production acceptance.
   digest can safely resume; stale owners stay fenced out; and a governed
   football-data-only run commits its run row and complete sync state in one
   atomic tail, so a tail failure is never reported as a replay and a legal
-  retry converges. Ungoverned legacy chunking is unchanged.
+  retry converges. R3-01/R3-02: lease finalization derives from durable state
+  (whether a committed run row exists), so a same-digest retry that fails
+  before its first batch, or commits a batch whose acknowledgement is lost,
+  preserves the unfinished run-id/digest binding; repeated failures cannot
+  erase it, another digest stays `run_conflict`, stale owners remain fenced,
+  and the same digest safely completes. Ungoverned legacy chunking is unchanged.
 * `behavior/catalog-cache.test.mjs` — CACHE-01–CACHE-08: valid-until expiry
   (UTC day end), digest tamper and future/cross-day rejection, best-effort
   runtime cache, hit skipping `/leagues` while still running claim, budget,
