@@ -33,6 +33,23 @@ cleanup cron、migration、SQL 腳本或維運工具；`quota_reservations` 的�
 > 策略重點：retention 是「保留多久／誰有權清理」，不是 quota recovery。
 > 哪怕未來刪除舊列，也不得因此把額度退回或記到新的一天。
 
+### 2.1 未完成 run 的 digest binding 保留策略
+
+除了 `quota_reservations` 外，受治理 Ingest 在 `pipeline_leases` 的
+`matches-ingest-run:<runId>` 列保存該次 run 的整包 payload digest binding
+（`owner_token` 為 digest）。只要 `fixture_sync_runs` 尚未有該 `run_id` 的
+committed run row，該列就不是可隨意清除的一般過期 lease：程式會把它保留為
+durable binding，並將 `expires_at` 設為 `1970-01-01T00:00:00.000Z`。之後只有
+相同 digest 可以 takeover 並收斂，不同 digest 一律 `run_conflict`／409；
+重複失敗或 acknowledgement 遺失也不得抹除原有 binding。
+
+**禁止自動刪除尚未安全處理的 binding。** 任何 cleanup cron、排程、一次性
+SQL、維運腳本或人工操作，都不得以「清理過期 lease」為由刪除該列、改寫其
+`owner_token`／`acquired_at`，或把它復活成一般可用 lease。只有正常 Ingest
+流程在正式 run row committed 後可釋放；若未來需要人工介入，必須先確認沒有
+未處理的 partial fixtures／run row／reservation，取得明確人類授權、留存稽核
+紀錄與可驗證備份，且仍不得藉此修改 ledger 或提前釋放額度。
+
 ## 3. 洩漏量記錄（供後續 1A-6d 評估輸入）
 
 每次評估留存下列欄位；它們是觀測值，不是清理指令：
@@ -75,6 +92,8 @@ cleanup cron、migration、SQL 腳本或維運工具；`quota_reservations` 的�
 * 不得在讀取 dashboard、diagnostics 或 alert 時順便清理、退款或更新列。
 * 不得把舊日 `reserved` 歸零、轉移或補記到新日。
 * 不得用 provider 總量差額批次釋放。
+* 不得自動刪除或改寫尚未安全處理的 `matches-ingest-run:<runId>` digest
+  binding（§2.1）。
 * 不得把本文件當成已獲授權的刪除計畫。
 
 ## 6. 關聯測試與文件
@@ -88,7 +107,15 @@ cleanup cron、migration、SQL 腳本或維運工具；`quota_reservations` 的�
 * `tests/matches/behavior/drift-detection.test.mjs`、
   `tests/matches/behavior/run-diagnostics.test.mjs` — D-B 盲點、正常 partial
   反例與安全診斷輸出。
+* `tests/matches/behavior/payload-digest.test.mjs` — 未完成 run 的 digest
+  binding 保留、同 digest 收斂與異 digest conflict；
+  `tests/matches/behavior/migration-payload-digest.test.mjs` 與
+  `tests/matches/acceptance/miniflare-d1-acceptance.test.mjs` A16 — 官方
+  migration 0006→0007 升級保留既有資料、歷史 `payload_digest = NULL` 及
+  ledger／trigger。
+* Migration 0007 部署順序、回滾限制與 production readiness 區分見
+  [`matches-quota-runbook.md`](./matches-quota-runbook.md) §9。
 * 設計：[`matches-quota-governance-design.md`](./matches-quota-governance-design.md)
   §7.4（no automatic recycling）／§9.4。
 * 手冊：[`matches-quota-runbook.md`](./matches-quota-runbook.md) §5（異常
-  reservation）、§6（告警條件）、§7（禁止事項）。
+  reservation）、§5.1（binding 保留）、§6（告警條件）、§7（禁止事項）。

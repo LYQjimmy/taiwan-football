@@ -536,7 +536,7 @@ async function ingestMatchSyncWithLease(
   let runLease: IngestRunLease | null = null;
 
   // `runPayloadDigest` pins the WHOLE payload and is stored on the run row
-  // (candidate 0007). `settlementPayloadDigest` pins the canonical quota
+  // (migration 0007). `settlementPayloadDigest` pins the canonical quota
   // envelope set for the reservation rows; the two are deliberately distinct.
   let runPayloadDigest: string | null = null;
   let settlementPayloadDigest: string | null = null;
@@ -1282,7 +1282,7 @@ async function ingestMatchSyncWithLease(
   const runSummaryEntries = [...runTags, ...errors].slice(0, 30);
   const runSummaryJson = runSummaryEntries.length ? JSON.stringify(runSummaryEntries) : null;
   if (runPayloadDigest !== null) {
-    // Governed runs store the whole-payload digest (candidate 0007 column).
+    // Governed runs store the whole-payload digest (migration 0007 column).
     // Ungoverned legacy runs keep the historical statement byte-for-byte and
     // never invent a digest, so their rows remain `payload_digest = NULL`.
     statements.push(

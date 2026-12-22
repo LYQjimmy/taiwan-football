@@ -56,24 +56,25 @@ export const MIGRATIONS = [
   "drizzle/0003_competition_sync_state.sql",
 ];
 
-// Migrations through the quota ledger and the 1A-6c candidate payload digest.
-// Used by the ledger suite and its fresh-database / `0000-0004` upgrade checks.
-// The candidate 0007 file is applied here so governed runs can write the new
-// column locally; it is still absent from the production Drizzle journal.
-export const CANDIDATE_PAYLOAD_DIGEST_MIGRATION =
-  "drizzle/0007_fixture_sync_run_payload_digest.sql";
-
-// Historical ledger baseline tracked by the production Drizzle journal.
+// Historical ledger baseline through 0005. Kept as a separate constant so the
+// upgrade tests can populate a pre-0006 database.
 export const BASELINE_LEDGER_MIGRATIONS = [
   ...MIGRATIONS,
   "drizzle/0004_news_public_snapshot.sql",
   "drizzle/0005_match_quota_ledger.sql",
 ];
 
-// Applied only by the local test harness; 0007 stays out of _journal.json.
+// Official migrations 0006 and 0007, in journal order.
+export const NEWS_OBSERVATION_MIGRATION =
+  "drizzle/0006_news_observations.sql";
+export const PAYLOAD_DIGEST_MIGRATION =
+  "drizzle/0007_fixture_sync_run_payload_digest.sql";
+
+// Full official D1 chain through migration 0007.
 export const LEDGER_MIGRATIONS = [
   ...BASELINE_LEDGER_MIGRATIONS,
-  CANDIDATE_PAYLOAD_DIGEST_MIGRATION,
+  NEWS_OBSERVATION_MIGRATION,
+  PAYLOAD_DIGEST_MIGRATION,
 ];
 
 export async function startHarness(moduleNames = ["ingest", "publicServer"]) {

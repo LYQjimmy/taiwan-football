@@ -31,8 +31,11 @@ import { readFile } from "node:fs/promises";
 import test, { after, before } from "node:test";
 
 import {
+  BASELINE_LEDGER_MIGRATIONS,
   GOVERNANCE_ENV,
   LEDGER_MIGRATIONS,
+  NEWS_OBSERVATION_MIGRATION,
+  PAYLOAD_DIGEST_MIGRATION,
   TEST_ENV,
   apiFootballFixture,
   apiFootballFixtures,
@@ -1637,6 +1640,8 @@ test("A15: a committed first batch whose acknowledgement is lost keeps the bindi
 });
 
 test("A9: upgrading a populated 0005 D1 to 0006 preserves the ledger and its settlement trigger", async () => {
+  // Keep the historical upgrade baseline: governed ingest needs payload_digest
+  // to populate the pre-0006 ledger, then 0006 is applied to that data.
   await withMiniflareDatabase(async (database) => {
     const sync = (time) => runPipeline(database, {
       clock: fakeClock(new Date(time)),
@@ -1682,7 +1687,311 @@ test("A9: upgrading a populated 0005 D1 to 0006 preserves the ledger and its set
     assert.ok(rows.every(row => row.state === "settled" && row.ledger_applied_at !== null));
     assert.equal(await database.count("fixtures"), 1);
     assert.deepEqual(await database.all("PRAGMA foreign_key_check"), []);
-  }, LEDGER_MIGRATIONS);
+  }, [...BASELINE_LEDGER_MIGRATIONS, PAYLOAD_DIGEST_MIGRATION]);
+});
+
+test("A16: upgrading a populated 0006 D1 to 0007 preserves news, matches, ledger, trigger and historical NULL payload_digest", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const sync = (time) => runPipeline(database, {
+      clock: fakeClock(new Date(time)),
+      requestIntervalMs: 0,
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => ({ body: apiFootballFixtures([oneFixture()]) }),
+      },
+    });
+    const day = "2026-06-15";
+    const historicalRunId = "run_upgrade_06";
+    // Seed a populated 0006 database directly. Governed product code that
+    // writes payload_digest is deployed only after 0007 exists, so this test
+    // proves the schema upgrade itself without applying 0007 early.
+    await database.run(`
+      INSERT INTO teams (team_id, canonical_key, name) VALUES (?, ?, ?)
+    `, "team_upgrade_home", "upgrade home", "Upgrade Home");
+    await database.run(`
+      INSERT INTO teams (team_id, canonical_key, name) VALUES (?, ?, ?)
+    `, "team_upgrade_away", "upgrade away", "Upgrade Away");
+    await database.run(`
+      INSERT INTO fixtures (
+        fixture_id, api_football_fixture_id, competition_id, home_team_id,
+        away_team_id, kickoff_at, status, round, primary_provider, last_synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+      "fixture_upgrade_06",
+      "legacy_fixture_06",
+      "cmp_premier_league",
+      "team_upgrade_home",
+      "team_upgrade_away",
+      "2026-09-10T18:00:00.000Z",
+      "scheduled",
+      "Regular Season - 1",
+      "api_football",
+      "2026-08-01T00:01:00.000Z",
+    );
+    await database.run(`
+      INSERT INTO competition_sync_state (
+        competition_id, last_attempted_at, last_succeeded_at,
+        last_data_received_at, last_attempt_status, last_error_summary, updated_at
+      ) VALUES (?, ?, ?, ?, 'succeeded', NULL, ?)
+    `,
+      "cmp_premier_league",
+      "2026-08-01T00:01:00.000Z",
+      "2026-08-01T00:01:00.000Z",
+      "2026-08-01T00:01:00.000Z",
+      "2026-08-01T00:01:00.000Z",
+    );
+    await database.run(`
+      INSERT INTO fixture_sync_runs (
+        run_id, started_at, completed_at, status, window_from, window_to,
+        api_football_requests, football_data_requests, competitions_succeeded,
+        competitions_failed, fixtures_received, error_summary, created_at
+      ) VALUES (?, ?, ?, 'succeeded', ?, ?, 1, 0, 1, 0, 1, NULL, ?)
+    `,
+      historicalRunId,
+      "2026-08-01T00:00:00.000Z",
+      "2026-08-01T00:01:00.000Z",
+      "2026-08-01",
+      "2026-09-12",
+      "2026-08-01T00:01:00.000Z",
+    );
+    await database.run(`
+      INSERT INTO quota_ledger (
+        provider, quota_day, enforcement, limit_total, used, reserved,
+        used_schedule, updated_at
+      ) VALUES ('api_football', ?, 'daily', 100, 1, 0, 1, ?)
+    `, day, "2026-08-01T00:01:00.000Z");
+    await database.run(`
+      INSERT INTO quota_reservations (
+        reservation_id, provider, quota_day, purpose, phase, owner_token,
+        lease_epoch, requested, request_digest, settlement_digest, consumed,
+        provider_remaining_after, state, debited, ledger_applied_at, run_id,
+        created_at, expires_at, settled_at
+      ) VALUES (?, 'api_football', ?, 'schedule', 'catalog', ?, ?, 1, ?, ?, 1, 99,
+        'settled', 1, ?, ?, ?, ?, ?)
+    `,
+      "qr_upgrade_06",
+      day,
+      "upgrade_owner",
+      "upgrade_epoch",
+      "upgrade_request",
+      "upgrade_settlement",
+      "2026-08-01T00:01:00.000Z",
+      historicalRunId,
+      "2026-08-01T00:00:00.000Z",
+      "2026-08-01T00:01:00.000Z",
+      "2026-08-01T00:01:00.000Z",
+    );
+
+    const ledger = await ledgerRow(database, day);
+    assert.equal(ledger.used, 1);
+    const reservations = () => database.all("SELECT * FROM quota_reservations ORDER BY reservation_id");
+    const settled = await reservations();
+    assert.equal(settled.length, 1);
+    const trigger = () => database.get(
+      "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='quota_reservations_apply_settlement'",
+    );
+    const originalTrigger = await trigger();
+    assert.ok(originalTrigger?.sql);
+    const historicalRun = await runRow(database, historicalRunId);
+    assert.equal(historicalRun.status, "succeeded");
+    assert.equal("payload_digest" in historicalRun, false, "0006 has no payload_digest column yet");
+
+    // Populate the news schema created by 0006 so the upgrade has data in
+    // every affected area, not just matches and quota ledger rows.
+    await database.run(`
+      INSERT INTO raw_posts (
+        raw_post_id, source, source_post_id, caption_raw, media_type,
+        source_permalink, source_published_at, first_seen_at, last_seen_at,
+        processed, content_hash, current_revision_id, created_at
+      ) VALUES (?, '433', ?, ?, 'IMAGE', ?, ?, ?, ?, 1, ?, ?, ?)
+    `,
+      "post_upgrade_06",
+      "upgrade-post-06",
+      "Player A could join Club B.",
+      "https://www.instagram.com/p/upgrade-post-06/",
+      "2026-08-01T00:00:00.000Z",
+      "2026-08-01T00:01:00.000Z",
+      "2026-08-01T00:01:00.000Z",
+      "hash_upgrade_06",
+      "rev_upgrade_06",
+      "2026-08-01T00:01:00.000Z",
+    );
+    await database.run(`
+      INSERT INTO raw_post_revisions (
+        revision_id, raw_post_id, revision_number, content_hash, caption_raw,
+        media_type, source_permalink, source_published_at, observed_at
+      ) VALUES (?, ?, 1, ?, ?, 'IMAGE', ?, ?, ?)
+    `,
+      "rev_upgrade_06",
+      "post_upgrade_06",
+      "hash_upgrade_06",
+      "Player A could join Club B.",
+      "https://www.instagram.com/p/upgrade-post-06/",
+      "2026-08-01T00:00:00.000Z",
+      "2026-08-01T00:01:00.000Z",
+    );
+    await database.run(`
+      INSERT INTO raw_post_observations (
+        observation_id, raw_post_id, revision_id, seq, operation_id, kind, observed_at
+      ) VALUES (?, ?, ?, 1, ?, 'baseline', ?)
+    `,
+      "obs_upgrade_06",
+      "post_upgrade_06",
+      "rev_upgrade_06",
+      "op_upgrade_06",
+      "2026-08-01T00:01:00.000Z",
+    );
+    await database.run(
+      "UPDATE raw_posts SET current_observation_id = ? WHERE raw_post_id = ?",
+      "obs_upgrade_06",
+      "post_upgrade_06",
+    );
+    await database.run(`
+      INSERT INTO processing_runs (
+        run_id, raw_post_id, revision_id, input_content_hash, pipeline_version,
+        provider, model, prompt_version, schema_version, status, retry_count,
+        input_observation_id
+      ) VALUES (?, ?, ?, ?, 'news-v1.5', 'mock', 'model', 'p', 's', 'succeeded', 0, ?)
+    `,
+      "run_upgrade_processing_06",
+      "post_upgrade_06",
+      "rev_upgrade_06",
+      "hash_upgrade_06",
+      "obs_upgrade_06",
+    );
+    await database.run(`
+      INSERT INTO source_assertions (
+        assertion_id, raw_post_id, revision_id, source, assertion_type,
+        subject_text, predicate, object_text, modality, evidence_excerpt,
+        confidence, observation_id
+      ) VALUES (?, ?, ?, '433', 'transfer', 'Player A', 'could_join', 'Club B',
+        'possible', ?, 0.9, ?)
+    `,
+      "assert_upgrade_06",
+      "post_upgrade_06",
+      "rev_upgrade_06",
+      "Player A could join Club B.",
+      "obs_upgrade_06",
+    );
+    await database.run(`
+      INSERT INTO assertion_status_history (
+        history_id, assertion_id, previous_status, next_status, reason,
+        processing_run_id, cause_observation_id
+      ) VALUES (?, ?, NULL, 'active', 'seed', ?, ?)
+    `,
+      "hist_upgrade_06",
+      "assert_upgrade_06",
+      "run_upgrade_processing_06",
+      "obs_upgrade_06",
+    );
+    await database.run(`
+      INSERT INTO news_events (
+        event_id, category, event_state, primary_source, event_proposition,
+        event_key, first_source_published_at, last_source_published_at, review_state
+      ) VALUES (?, 'transfer', 'developing', '433', ?, ?, ?, ?, 'auto_approved')
+    `,
+      "event_upgrade_06",
+      "Player A could join Club B.",
+      "event_key_upgrade_06",
+      "2026-08-01T00:00:00.000Z",
+      "2026-08-01T00:00:00.000Z",
+    );
+    await database.run(`
+      INSERT INTO news_articles (
+        article_id, event_id, current_revision_number, article_status, published_at
+      ) VALUES (?, ?, 1, 'published', ?)
+    `,
+      "article_upgrade_06",
+      "event_upgrade_06",
+      "2026-08-01T02:00:00.000Z",
+    );
+    await database.run(`
+      INSERT INTO article_revisions (
+        article_revision_id, article_id, revision_number, title, summary, body,
+        article_status, used_assertion_ids_json, provider, model, prompt_version,
+        schema_version, generated_at, published_at, public_snapshot_json
+      ) VALUES (?, ?, 1, ?, ?, NULL, 'published', ?, 'mock', 'model', 'p', 's',
+        ?, ?, ?)
+    `,
+      "artrev_upgrade_06",
+      "article_upgrade_06",
+      "Player A could join Club B.",
+      "Player A could join Club B.",
+      "[\"assert_upgrade_06\"]",
+      "2026-08-01T02:00:00.000Z",
+      "2026-08-01T02:00:00.000Z",
+      "{\"summary\":\"Player A could join Club B.\"}",
+    );
+    await database.run(`
+      INSERT INTO article_evidence (article_revision_id, assertion_id, supported_claim)
+      VALUES (?, ?, ?)
+    `,
+      "artrev_upgrade_06",
+      "assert_upgrade_06",
+      "Player A could join Club B.",
+    );
+
+    const preservedTables = [
+      "raw_posts",
+      "raw_post_revisions",
+      "raw_post_observations",
+      "processing_runs",
+      "source_assertions",
+      "assertion_status_history",
+      "news_events",
+      "news_articles",
+      "article_revisions",
+      "article_evidence",
+      "fixtures",
+      "teams",
+      "competition_sync_state",
+    ];
+    const snapshot = async () => Object.fromEntries(
+      await Promise.all(preservedTables.map(async (table) => [
+        table,
+        await database.all(`SELECT * FROM ${table} ORDER BY rowid`),
+      ])),
+    );
+    const beforeUpgrade = await snapshot();
+
+    const migration = await readFile(
+      new URL(`../../../${PAYLOAD_DIGEST_MIGRATION}`, import.meta.url),
+      "utf8",
+    );
+    const statements = migration
+      .split("--> statement-breakpoint")
+      .map((sql) => sql.trim())
+      .filter(Boolean);
+    assert.equal(statements.length, 1);
+    await database.raw.prepare(statements[0]).run();
+
+    assert.deepEqual(await snapshot(), beforeUpgrade, "0007 must not rewrite existing data");
+    assert.deepEqual(await ledgerRow(database, day), ledger);
+    assert.deepEqual(await reservations(), settled);
+    assert.deepEqual(await trigger(), originalTrigger);
+    const migratedRun = await runRow(database, historicalRunId);
+    assert.equal(migratedRun.payload_digest, null, "historical payload_digest stays NULL");
+    const { payload_digest: _digest, ...preservedRun } = migratedRun;
+    assert.deepEqual(preservedRun, historicalRun);
+
+    const afterUpgrade = await sync("2026-06-15T10:25:00.000Z");
+    assert.equal(afterUpgrade.result.status, "succeeded");
+    assert.notEqual(afterUpgrade.payload.runId, historicalRunId);
+    const updated = await ledgerRow(database, day);
+    assert.equal(updated.used, 3);
+    assert.equal(updated.used_schedule, 3);
+    assert.equal(updated.reserved, 0);
+    assert.equal(updated.counter_mismatch, 0);
+    const rows = await reservations();
+    assert.equal(rows.length, 3);
+    assert.ok(rows.every(row => row.state === "settled" && row.ledger_applied_at !== null));
+    const newRun = await runRow(database, afterUpgrade.payload.runId);
+    assert.equal(newRun.status, "succeeded");
+    assert.equal(typeof newRun.payload_digest, "string");
+    assert.ok(newRun.payload_digest.length > 0);
+    assert.equal((await runRow(database, historicalRunId)).payload_digest, null);
+    assert.deepEqual(await database.all("PRAGMA foreign_key_check"), []);
+  }, [...BASELINE_LEDGER_MIGRATIONS, NEWS_OBSERVATION_MIGRATION]);
 });
 
 for (const [scenario, elapsed, success] of [

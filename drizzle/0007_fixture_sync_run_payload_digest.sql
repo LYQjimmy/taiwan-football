@@ -1,11 +1,6 @@
--- Phase 1A-6c candidate: whole-payload digest for governed Ingest replay.
+-- Phase 1A-6c: whole-payload digest for governed Ingest replay.
 --
--- CANDIDATE ONLY. This file is intentionally NOT in `drizzle/meta/_journal.json`
--- or any snapshot yet: migration 0006 is allocated to the news module and has
--- not merged, so registering 0007 now would reserve a number ahead of it or
--- overwrite its journal entry. Apply this candidate additively after 0006 has
--- merged, then generate the real journal/snapshot entry.
---
+-- Additive migration 0007, applied in official journal order after 0006.
 -- Additive and nullable: historical run rows keep `payload_digest = NULL` and
 -- are never treated as a legal replay nor backfilled by a later request.
 ALTER TABLE `fixture_sync_runs` ADD `payload_digest` text;

@@ -261,10 +261,14 @@ cases in `quota-pipeline.test.mjs`. A silently missing case fails the matrix.
 All cases below are green offline tests using the `node:sqlite` shim, the
 mock provider router and injected clocks. They are not production acceptance.
 
-* `behavior/migration-payload-digest.test.mjs` — candidate `0007` stays out of
-  the official migration journal until the news `0006` migration merges; fresh
-  and upgraded databases preserve historical `payload_digest = NULL`, and
-  re-running is rejected.
+* `behavior/migration-payload-digest.test.mjs` — official migration `0007` is
+  registered in the Drizzle journal after `0006` with a matching snapshot
+  chain and a single additive nullable column; fresh `0000`–`0007` databases
+  and a populated `0006` database upgraded to `0007` preserve news, matches,
+  ledger rows, the settlement trigger and historical rows, with historical
+  `payload_digest = NULL` never backfilled; the historical `0000`–`0005`
+  baseline also upgrades through `0006` and `0007`; re-running `0007` is
+  refused without changing the table.
 * `behavior/payload-digest.test.mjs` — P0-01–P0-07: Ingest computes a full
   canonical payload digest covering every business field, persists it on the
   run row, replays exactly, rejects changed payloads / `run_conflict` and
@@ -318,17 +322,28 @@ mock provider router and injected clocks. They are not production acceptance.
   evidence fields.
 * Retention strategy:
   [`docs/phase0/matches-quota-reservation-retention.md`](../../docs/phase0/matches-quota-reservation-retention.md)
-  documents the no-deletion retention tiers and leak-record fields; no cleanup,
-  refund or release is implemented.
+  documents the no-deletion retention tiers, leak-record fields and the
+  no-automatic-deletion rule for unfinished-run digest bindings; no cleanup,
+  refund or release is implemented. The runbook documents the binding
+  retention policy, migration `0007` deployment order and rollback limits.
 
-Remaining 1A-6c limits: `drizzle/0007_fixture_sync_run_payload_digest.sql` is a
-candidate migration with its Drizzle schema field, and the official
-`drizzle/meta` journal/snapshot still must be regenerated only after the news
-`0006` migration merges; historical `payload_digest IS NULL` is never a valid
-replay and is not backfilled. These modules add no table, binding, route,
-cron or deployment change; alert rules are a pure state machine and the
-dashboard/diagnostics/drift modules are read-only. Production D1 migration and
-deployment remain unauthorized.
+Remaining 1A-6c limits: `drizzle/0007_fixture_sync_run_payload_digest.sql` is an
+official additive migration in journal/snapshot order after news `0006`, and
+its nullable `payload_digest` column stays `NULL` for ungoverned runs and
+historical rows. A historical `payload_digest IS NULL` is never a valid replay
+and is never backfilled. Governed runs retain an unfinished run's
+`matches-ingest-run:<runId>` lease row as a durable digest binding (expired at
+`1970-01-01T00:00:00.000Z` until the run row commits); only the same digest may
+take it over, and operators must not delete bindings that have not been safely
+resolved. These modules add no table, binding, route, cron or deployment
+change; alert rules are a pure state machine and the dashboard/diagnostics/drift
+modules are read-only. Merging to `development` is not production readiness or
+authorization: production D1 migration (apply `0007` only after official
+`0000`–`0006`, before governed runtime code that writes the column), deployment
+and any rollback remain unauthorized pending explicit human approval, backup
+and verification; dropping the column or deleting retained bindings is not an
+allowed rollback shortcut. See the runbook and retention document for the
+complete operational limits.
 
 ## How a defect counts as reproduced
 
