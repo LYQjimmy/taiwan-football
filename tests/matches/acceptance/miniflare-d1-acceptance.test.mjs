@@ -20,6 +20,7 @@
 // migration. Governance is enabled only through the runtime env of the test.
 
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test, { after, before } from "node:test";
 
 import {
@@ -122,11 +123,16 @@ async function runPipeline(database, options = {}) {
     limit,
     requestIntervalMs,
   } = options;
+  // Keep the native D1 clock for cases without an explicitly injected time.
+  database.d1.clock = options.clock?.clock;
   return withEnv({ ...ROUTE_ENV, ...GOVERNANCE_ENV, ...governanceEnv }, async () => {
     const result = await runSidecar(harness, {
       env: { MATCHES_QUOTA_GOVERNANCE: "enabled", ...sidecarEnv },
       now: now ?? clock.clock(),
-      handler: governedRouter(harness, overrides),
+      handler: options.beforeIngest ? async (url, init) => {
+        if (url.pathname.endsWith("/ingest")) options.beforeIngest();
+        return governedRouter(harness, overrides)(url, init);
+      } : governedRouter(harness, overrides),
       clock: clock.clock,
       sleep: clock.sleep,
       ...(limit === undefined ? {} : { subrequestLimit: limit }),
@@ -759,3 +765,175 @@ test("A8: a normal partial sync keeps fixtures and last_data_received_at in step
   }, LEDGER_MIGRATIONS);
 });
 
+
+test("A9: upgrading a populated 0005 D1 to 0006 preserves the ledger and its settlement trigger", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const sync = (time) => runPipeline(database, {
+      clock: fakeClock(new Date(time)),
+      requestIntervalMs: 0,
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => ({ body: apiFootballFixtures([oneFixture()]) }),
+      },
+    });
+    const before = await sync("2026-06-15T10:00:00.000Z");
+    assert.equal(before.result.status, "succeeded");
+    const day = before.result.windowFrom;
+    const ledger = await ledgerRow(database, day);
+    assert.equal(ledger.used, 2);
+    const reservations = () => database.all("SELECT * FROM quota_reservations ORDER BY reservation_id");
+    const settled = await reservations();
+    assert.equal(settled.length, 2);
+    const trigger = () => database.get(
+      "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='quota_reservations_apply_settlement'",
+    );
+    const original = await trigger();
+    assert.ok(original?.sql);
+    const migration = await readFile(new URL("../../../drizzle/0006_news_observations.sql", import.meta.url), "utf8");
+    const statements = migration.split("--> statement-breakpoint").map(sql => sql.trim()).filter(Boolean);
+    await database.raw.batch(statements.map(sql => database.raw.prepare(sql)));
+
+    assert.equal(await database.count("raw_post_observations"), 0);
+    assert.deepEqual(await ledgerRow(database, day), ledger);
+    assert.deepEqual(await reservations(), settled);
+    assert.deepEqual(await trigger(), original);
+    assert.equal((await runRow(database, before.payload.runId)).status, "succeeded");
+
+    const afterUpgrade = await sync("2026-06-15T10:25:00.000Z");
+    assert.equal(afterUpgrade.result.status, "succeeded");
+    assert.notEqual(afterUpgrade.payload.runId, before.payload.runId);
+    const updated = await ledgerRow(database, day);
+    assert.equal(updated.used, 4);
+    assert.equal(updated.used_schedule, 4);
+    assert.equal(updated.reserved, 0);
+    assert.equal(updated.counter_mismatch, 0);
+    const rows = await reservations();
+    assert.equal(rows.length, 4);
+    assert.ok(rows.every(row => row.state === "settled" && row.ledger_applied_at !== null));
+    assert.equal(await database.count("fixtures"), 1);
+    assert.deepEqual(await database.all("PRAGMA foreign_key_check"), []);
+  }, LEDGER_MIGRATIONS);
+});
+
+for (const [scenario, elapsed, success] of [
+  ["before expiry", 9, true], ["exact expiry", 10, false], ["after expiry", 11, false],
+  ["waiting for tail", 11, false], ["during tail", 11, false],
+  ["last statement", 11, false], ["new owner", 9, false], ["new epoch", 9, false],
+  ["cross UTC day", 9, true], ["expired across UTC day", 11, false],
+]) test("P1-02: 35 fixtures, " + scenario, async () => {
+  await withMiniflareDatabase(async database => {
+    const crossDay = scenario.includes("UTC day");
+    const start = crossDay ? "2026-06-15T23:50:00.000Z" : "2026-06-15T10:00:00.000Z";
+    const clock = fakeClock(new Date(start));
+    const leaseName = harness.modules.quota.QUOTA_LEASE_NAME;
+    const lease = () => database.get("SELECT * FROM pipeline_leases WHERE lease_name=?", leaseName);
+    let headSeen = false, tailSeen = false, advanced = false;
+    const tick = () => {
+      assert.equal(advanced, false);
+      clock.advance(elapsed);
+      advanced = true;
+    };
+    database.d1.beforeBatch = async list => {
+      const tail = list.some(s => /UPDATE quota_reservations\s+SET state = 'settled'/.test(s.sql));
+      if (!tail) {
+        if (!headSeen && list.some(s => s.sql.includes("INSERT INTO fixtures"))) {
+          headSeen = true;
+          assert.equal(Date.parse((await lease()).expires_at) - clock.clock().getTime(), 10);
+          if (!["waiting for tail", "during tail", "last statement"].includes(scenario)) tick();
+        }
+        return false;
+      }
+      tailSeen = true;
+      if (scenario === "waiting for tail") tick();
+      if (scenario === "new owner") await database.run(
+        "UPDATE pipeline_leases SET owner_token='replacement' WHERE lease_name=?", leaseName);
+      if (scenario === "new epoch") await database.run(
+        "UPDATE pipeline_leases SET acquired_at=? WHERE lease_name=?", clock.clock().toISOString(), leaseName);
+      return true;
+    };
+    if (scenario === "during tail" || scenario === "last statement") {
+      let releaseSeen = false;
+      database.d1.beforeStatement = async (_, item) => {
+        if (!tailSeen) return false;
+        if (item.sql.includes("DELETE FROM pipeline_leases")) releaseSeen = true;
+        if (!item.sql.includes("INSERT INTO quota_ledger_assertions")) return false;
+        if (scenario === "last statement" && !releaseSeen) return false;
+        tick();
+        return true;
+      };
+    }
+    const { result } = await runPipeline(database, {
+      clock, requestIntervalMs: 0,
+      beforeIngest: () => clock.advance(20 * 60_000 - 10),
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => ({ body: manyFixtures(35) }),
+      },
+    });
+    assert.ok(headSeen && tailSeen && advanced);
+    assert.equal(result.ok, success);
+    const ledger = await ledgerRow(database, "2026-06-15");
+    assert.equal(ledger.used, success ? 2 : 0);
+    assert.equal(ledger.used_schedule, ledger.used);
+    assert.equal(ledger.reserved, success ? 0 : 2);
+    assert.equal(ledger.counter_mismatch, 0);
+    assert.equal(await database.count("quota_ledger"), 1);
+    assert.equal(await database.count("fixture_sync_runs"), Number(success));
+    const states = await database.count("competition_sync_state");
+    const fixtures = await database.count("fixtures");
+    const rows = await database.all("SELECT * FROM quota_reservations");
+    assert.equal(rows.length, 2);
+    if (success) {
+      assert.equal(result.status, "succeeded");
+      assert.equal(fixtures, 35);
+      assert.ok(states > 0);
+      assert.ok(rows.every(r => r.state === "settled" && r.ledger_applied_at === clock.clock().toISOString()));
+    } else {
+      assert.equal(result.reason, "lease_lost");
+      assert.equal(result.sitesStatus, 409);
+      assert.equal(states, 0);
+      assert.ok(fixtures > 0 && fixtures < 35);
+      assert.ok(rows.every(r => r.state === "reserved" && r.consumed === null &&
+        r.ledger_applied_at === null && r.settled_at === null && r.run_id === null));
+      assert.ok(await lease());
+      if (scenario === "new owner") assert.equal((await lease()).owner_token, "replacement");
+    }
+    assert.deepEqual(await database.all("PRAGMA foreign_key_check"), []);
+  }, LEDGER_MIGRATIONS);
+});
+
+test("P1-02: native D1 clock rejects a stale preflight without SQL clock substitution", async () => {
+  await withMiniflareDatabase(async database => {
+    // Only the application's clock lags. Use the engine's real time for the
+    // entire transaction, including the lease check and failure diagnosis.
+    const { utc } = await database.get("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS utc");
+    const clock = fakeClock(new Date(Date.parse(utc) - 21 * 60_000));
+    let guarded = false;
+    database.d1.beforeBatch = async list => {
+      if (!list.some(s => /UPDATE quota_reservations\s+SET state = 'settled'/.test(s.sql))) return false;
+      assert.equal(database.d1.clock, undefined);
+      const { expires_at } = await database.get("SELECT expires_at FROM pipeline_leases WHERE lease_name=?",
+        harness.modules.quota.QUOTA_LEASE_NAME);
+      assert.ok(expires_at > clock.clock().toISOString() && expires_at < utc);
+      guarded = true;
+      return true;
+    };
+    const { result } = await runPipeline(database, {
+      clock, requestIntervalMs: 0,
+      beforeIngest: () => { database.d1.clock = undefined; },
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => ({ body: manyFixtures(35) }),
+      },
+    });
+    assert.ok(guarded);
+    assert.equal(result.reason, "lease_lost");
+    assert.equal(result.sitesStatus, 409);
+    assert.equal(await database.count("fixture_sync_runs"), 0);
+    assert.equal(await database.count("competition_sync_state"), 0);
+    const ledger = await ledgerRow(database, clock.today());
+    assert.deepEqual([ledger.used, ledger.reserved, ledger.counter_mismatch], [0, 2, 0]);
+    assert.equal(await database.count("quota_reservations WHERE state='reserved' AND ledger_applied_at IS NULL"), 2);
+    assert.deepEqual(await database.all("PRAGMA foreign_key_check"), []);
+  }, LEDGER_MIGRATIONS);
+});

@@ -1,17 +1,18 @@
+import Ajv from "ajv";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import ts from "typescript";
+import { build } from "vite";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 async function importStandalone(relativePath) {
-  const source = await readFile(path.join(root, relativePath), "utf8");
-  const output = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
+  const [bundle] = await build({ configFile: false, logLevel: "silent",
+    build: { write: false, target: "es2022", lib: { entry: path.join(root, relativePath), formats: ["es"] } },
+  });
+  const output = bundle.output.find(item => item.isEntry).code;
   return import(`data:text/javascript;base64,${Buffer.from(output).toString("base64")}`);
 }
 
@@ -129,4 +130,185 @@ test("public requests cannot invoke Meta or Gemini processing", async () => {
   assert.doesNotMatch(worker, /async scheduled|runNewsSync/);
   assert.match(sidecar, /async scheduled/);
   assert.doesNotMatch(sidecar, /async fetch\s*\(/);
+});
+
+const { NEWS_ENUMS } = await importStandalone("lib/news/vocabulary.ts");
+const contract = await importStandalone("lib/ai/gemini-contract.ts");
+const ajv = new Ajv();
+const schemas = Object.fromEntries(["MINIMAL", "ANALYSIS", "ASSERTIONS", "EVENTS", "ARTICLE"]
+  .map(stage => [stage, contract["GEMINI_" + stage + "_SCHEMA"]]));
+const compiled = Object.fromEntries(Object.entries(schemas).map(([k, schema]) => [k, ajv.compile(schema)]));
+
+test("RUNTIME-03 five schemas are closed and keep complex array limits local", () => {
+  function check(schema) {
+    if (schema.properties) {
+      assert.equal(schema.additionalProperties, false);
+      assert.deepEqual(schema.required.toSorted(), Object.keys(schema.properties).toSorted());
+      for (const child of Object.values(schema.properties)) check(child);
+    }
+    if (schema.items) check(schema.items);
+    for (const key of ["uniqueItems", "minLength", "maxLength"]) assert.ok(!(key in schema));
+  }
+  for (const schema of Object.values(schemas)) check(schema);
+  for (const items of [schemas.ASSERTIONS.properties.assertions, schemas.EVENTS.properties.event_candidates]) {
+    assert.ok(!("maxItems" in items || "minItems" in items));
+  }
+  assert.deepEqual(contract.minimalResult({ ok: true }), { ok: true });
+  assert.ok(compiled.MINIMAL({ ok: false }));
+  assert.throws(() => contract.minimalResult({ ok: false }), /schema_invalid/);
+  assert.throws(() => contract.minimalResult({ ok: true, extra: true }), /schema_invalid/);
+  assert.throws(() => validation.parseRawPostAnalysis(analysis({event_candidates: Array(9).fill(event())})), /schema_invalid/);
+  assert.throws(() => validation.parseRawPostAnalysis(analysis({assertions: Array(31).fill(analysis().assertions[0])})), /schema_invalid/);
+  const article = {title: "A", summary: "A", used_assertion_ids: ["x", "x"]};
+  assert.ok(compiled.ARTICLE(article));
+  assert.throws(() => validation.parseArticleProposal(article), /schema_invalid/);
+});
+
+const enumCases = {
+  decision: ["ANALYSIS", schemas.ANALYSIS.properties.decision],
+  predicate: ["ASSERTIONS", schemas.ASSERTIONS.properties.assertions.items.properties.predicate],
+  modality: ["ASSERTIONS", schemas.ASSERTIONS.properties.assertions.items.properties.modality],
+};
+const eventFields = schemas.EVENTS.properties.event_candidates.items.properties;
+for (const key of ["category", "transfer_status", "bid_status", "transfer_outcome", "agreement_scope", "official_basis"]) {
+  enumCases[key] = ["EVENTS", eventFields[key]];
+}
+enumCases.precision = ["EVENTS", eventFields.transfer_fee.properties.precision];
+assert.deepEqual(Object.keys(NEWS_ENUMS).sort(), Object.keys(enumCases).sort());
+
+for (const [key, [stage, schema]] of Object.entries(enumCases)) {
+  test("RUNTIME-03 Ajv and parser agree on exact values and nullability for " + key, () => {
+    const nullable = !["category", "decision", "modality", "predicate", "precision"].includes(key);
+    const choices = NEWS_ENUMS[key];
+    assert.deepEqual(nullable ? schema.anyOf[0].enum : schema.enum, choices);
+    assert.equal(new Set(choices).size, choices.length);
+    const check = (value, valid) => {
+      const row = analysis();
+      if (key === "decision") row.decision = value;
+      else if (key === "modality" || key === "predicate") row.assertions[0][key] = value;
+      else if (key === "precision") row.event_candidates[0].transfer_fee = {
+        precision: value, amount: null, currency: null, base_fee: null, add_ons: null, wording: "fee undisclosed",
+      };
+      else row.event_candidates[0][key] = value;
+      const wire = Object.fromEntries(schemas[stage].required.map(k => [k, row[k]]));
+      assert.equal(compiled[stage](wire), valid);
+      if (key === "predicate") {
+        const parse = () => validation.parseAssertions(row.assertions, "gemini");
+        if (valid) assert.deepEqual(parse(), row.assertions);
+        else assert.throws(parse, e => e.field === "predicate");
+        return;
+      }
+      if (valid) assert.deepEqual(validation.parseRawPostAnalysis(row), row);
+      else assert.throws(() => validation.parseRawPostAnalysis(row), error =>
+        error.field === (key === "precision" ? "transfer_fee.precision" : key) && error.message === "schema_invalid");
+    };
+    for (const choice of choices) check(choice, true);
+    for (const invalid of ["bad-canary", "null", "", " " + choices[0], choices[0].toUpperCase(), 1, false]) check(invalid, false);
+    check(null, nullable);
+  });
+}
+
+test("RUNTIME-05 Events requires a literal null subcategory in both Schema and parser", () => {
+  assert.match(contract.GEMINI_EVENTS_SYSTEM, /subcategory must always be JSON null/i);
+  for (const value of [null, "rumour", "null", "", " ", false, 0, [], {}, undefined]) {
+    const row = analysis();
+    const item = row.event_candidates[0];
+    if (value === undefined) delete item.subcategory;
+    else item.subcategory = value;
+    assert.equal(compiled.EVENTS({ event_candidates: [item] }), value === null);
+    if (value === null) assert.deepEqual(validation.parseRawPostAnalysis(row), row);
+    else assert.throws(() => validation.parseRawPostAnalysis(row), error =>
+      error.field === "subcategory" && error.message === "schema_invalid");
+  }
+});
+
+test("RUNTIME-05 renderer identifies the blocking field without changing the event", async () => {
+  const { renderingBlocker } = await importStandalone("lib/news/article-evidence.ts");
+  const clean = event({ from_club: null, clubs: ["Club B"] });
+  assert.equal(renderingBlocker(clean), null);
+  for (const [field, value] of Object.entries({
+    transfer_fee: { precision: "undisclosed", wording: "fee undisclosed", amount: null,
+      currency: null, base_fee: null, add_ons: null },
+    contract_length: "two years", official_basis: "source_reports_official",
+    subcategory: "legacy", from_club: "Club A", players: ["Player A", "Player B"],
+    competitions: ["League A", "League B"], clubs: ["Club A", "Club B"],
+  })) {
+    const candidate = { ...clean, [field]: value };
+    const before = structuredClone(candidate);
+    assert.equal(renderingBlocker(candidate), field);
+    assert.deepEqual(candidate, before);
+  }
+});
+
+const { supportedClaim } = await importStandalone("lib/news/article-evidence.ts");
+
+test("RUNTIME-07 exact quote with an invented predicate cannot pass Gemini admission", () => {
+  // Synthetic counterexample only. The original provider spelling was not retained.
+  const a = { ...analysis().assertions[0], predicate: "synthetic_relation" };
+  const caption = "Player A could join Club B.";
+  assert.equal(supportedClaim(event(), a, caption), null);
+  assert.equal(compiled.ASSERTIONS({ assertions: [a] }), false);
+  assert.throws(() => validation.parseAssertions([a], "gemini"), e => e.field === "predicate");
+});
+
+test("RUNTIME-07 an exact appointment quote cannot support resignation", () => {
+  const caption = "Club B appointed Player A as head coach.";
+  const a = { ...analysis().assertions[0], predicate: "resigned", modality: "reported", evidence_excerpt: caption };
+  assert.equal(supportedClaim(event({ category: "personnel" }), a, caption), null);
+});
+
+test("RUNTIME-07 every canonical relation matches its quoted frame and respects modality", () => {
+  const cases = [
+    ["could_join", "Player A could join Club B.", "possible"],
+    ["negotiates", "Player A negotiates with Club B."],
+    ["reached_agreement", "Player A and Club B reached an agreement."],
+    ["agreed_personal_terms", "Player A agreed personal terms with Club B.", "agreed"],
+    ["completed_transfer", "Player A joined Club B."],
+    ["collapsed", "Player A's transfer to Club B has collapsed."],
+    ["here_we_go", "Player A to Club B, here we go."],
+    ["preparing", "Club B is preparing a bid for Player A."],
+    ["submitted", "Club B submitted a bid for Player A."],
+    ["withdrawn", "Club B withdrew its bid for Player A."],
+    ["accepted", "Club B's bid for Player A was accepted."],
+    ["rejected", "Club B's bid for Player A was rejected."],
+    ["appointed", "Club B appointed Player A as head coach.", "reported", "personnel"],
+    ["resigned", "Player A resigned as manager of Club B.", "reported", "personnel"],
+    ["won", "Club B won Cup A.", "reported", "major_news"],
+  ];
+  assert.deepEqual([...cases.map(([key]) => key), "unsupported"].sort(), NEWS_ENUMS.predicate.toSorted());
+  for (const [predicate, caption, modality = "reported", category = "transfer"] of cases) {
+    const identity = event({ category, ...(category === "major_news" ? { players: [], competitions: ["Cup A"] } : {}) });
+    const a = { ...analysis().assertions[0], assertion_type: category, predicate, modality, evidence_excerpt: caption,
+      ...(category === "major_news" ? { subject_text: "Club B", object_text: "Cup A" } : {}) };
+    assert.ok(contract.GEMINI_ASSERTIONS_SYSTEM.includes(predicate + " = "), predicate);
+    assert.ok(compiled.ASSERTIONS({ assertions: [a] }), predicate);
+    const [parsed] = validation.parseAssertions([a], "gemini");
+    assert.deepEqual(parsed, a);
+    const result = supportedClaim(identity, parsed, caption);
+    assert.ok(result, predicate);
+    if (predicate === "could_join") {
+      assert.equal(result.text, "Player A 可能加盟 Club B。");
+      assert.equal(result.facts.transfer_status, "rumour");
+    }
+    for (const other of ["unsupported", "invented_relation", category === "transfer" ? "appointed" : "could_join"]) {
+      assert.equal(supportedClaim(identity, { ...a, predicate: other }, caption), null, predicate);
+    }
+    assert.equal(supportedClaim(identity, { ...a, modality: "official" }, caption), null);
+  }
+});
+
+test("RUNTIME-07 legacy transfer predicates remain readable without becoming model choices", () => {
+  for (const [caption, labels] of [
+    ["Player A could join Club B.", ["pending", "rumour", "could join"]],
+    ["Player A negotiates with Club B.", ["negotiations"]],
+    ["Player A and Club B reached an agreement.", ["agreed", "agreement"]],
+    ["Player A agreed personal terms with Club B.", ["personal_terms"]],
+    ["Player A signed for Club B.", ["joined", "signed_for", "completed"]],
+    ["Club B submitted a bid for Player A.", ["bid"]],
+  ]) for (const predicate of labels) {
+    const a = { ...analysis().assertions[0], modality: "reported", predicate, evidence_excerpt: caption };
+    assert.ok(supportedClaim(event(), a, caption), predicate);
+    assert.equal(compiled.ASSERTIONS({ assertions: [a] }), false);
+    assert.throws(() => validation.parseAssertions([a], "gemini"), e => e.field === "predicate");
+  }
 });

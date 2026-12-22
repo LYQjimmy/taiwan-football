@@ -1,24 +1,52 @@
-import { unsafeNewsData } from "./rules";
-import type { AssertionForArticle, EventCandidateProposal } from "./types";
+import { currentObservation, granted } from "./observation-sql";
+import { publicClub, unsafeNewsData } from "./rules";
+import type { NewsEnum } from "./vocabulary";
+import type { NewsField } from "./validation";
+import { compatibleBidDecisions } from "./publication";
+import type { AssertionForArticle, EventCandidateProposal, RawPostAnalysis } from "./types";
 
 // Reused by the drafting snapshot, the final publication batch and public reads.
 export const evidenceRelations = `FROM event_sources es
   JOIN source_assertions s ON s.assertion_id = es.assertion_id AND s.raw_post_id = es.raw_post_id
   JOIN raw_posts p ON p.raw_post_id = s.raw_post_id AND p.source = s.source
   JOIN raw_post_revisions v ON v.raw_post_id = p.raw_post_id AND v.revision_id = s.revision_id
-    AND p.current_revision_id = v.revision_id AND v.content_hash = p.content_hash`;
+    AND p.current_revision_id = v.revision_id AND v.content_hash = p.content_hash
+  ${currentObservation} AND o.observation_id=s.observation_id`;
 
-export const eligibleEvidence = `s.assertion_status = 'active' AND es.source_role IN ('primary','corroborating','pending_revision')
+export const eligibleEvidence = `${granted('p.source')} AND s.assertion_status = 'active' AND es.source_role IN ('primary','corroborating','pending_revision')
   AND p.unavailable_at IS NULL AND v.unavailable_at IS NULL AND s.source IN ('433','fabriziorom')
   AND length(trim(s.evidence_excerpt)) > 0 AND instr(v.caption_raw,s.evidence_excerpt) > 0
   AND (v.source_permalink LIKE 'https://www.instagram.com/%' OR v.source_permalink LIKE 'https://instagram.com/%')`;
 
 
+// Keep the same renderer limits on both paths. A hold describes evidence
+// we cannot render, not an invalid Gemini response. Never alter the event.
+export function renderingBlocker(event: EventCandidateProposal) {
+  if (event.transfer_fee) return "transfer_fee";
+  if (event.contract_length) return "contract_length";
+  if (event.official_basis) return "official_basis";
+  if (event.subcategory) return "subcategory";
+  if (event.from_club) return "from_club";
+  if (event.players.length > 1) return "players";
+  if (event.competitions.length > 1) return "competitions";
+  if (event.clubs.some(club => club !== publicClub(event))) return "clubs";
+  return null;
+}
+
+export class PublicationHold extends Error {
+  readonly reason = "publication_hold";
+  readonly field: NewsField;
+  constructor(event: EventCandidateProposal) {
+    super("publication_hold");
+    this.field = renderingBlocker(event) ?? "assertions";
+  }
+}
+
 // A renderer must recognize the entire assertion in context. Its Chinese output
 // is also the exact span that can be attributed to this assertion in a revision.
 type Facts = Pick<EventCandidateProposal, "transfer_status" | "transfer_outcome" | "bid_status" | "agreement_scope">;
 type Identity = Pick<EventCandidateProposal, "category" | "players" | "to_club" | "competitions">;
-type Frame = readonly [RegExp, string, Partial<Facts>?];
+type Frame = readonly [RegExp, string, Partial<Facts> | Exclude<NewsEnum<"predicate">, "unsupported">];
 const transferFrames: Frame[] = [
   [/^@p negotiates with @c$/iu, "@p 與 @c 正在談判。", { transfer_status: "negotiations" }],
   [/^@p (?:has )?(?:completed (?:the|his|her) (?:transfer|move) to|joined|signed for) @c$/iu, "@p 已完成轉會，加盟 @c。", { transfer_outcome: "completed" }],
@@ -32,11 +60,11 @@ const transferFrames: Frame[] = [
   [/^@c (?:has withdrawn|withdrew) its (?:bid|offer) for @p$/iu, "@c 已撤回對 @p 的報價。", { transfer_status: "bid", bid_status: "withdrawn" }],
 ];
 const personnelFrames: Frame[] = [
-  [/^@c (?:has |have )?appointed @p as (?:their |its )?(?:head coach|manager)$/iu, "@c 已任命 @p 為主教練。"],
-  [/^@p (?:has )?resigned as (?:head coach|manager) of @c$/iu, "@p 已辭去 @c 主教練職務。"],
+  [/^@c (?:has |have )?appointed @p as (?:their |its )?(?:head coach|manager)$/iu, "@c 已任命 @p 為主教練。", "appointed"],
+  [/^@p (?:has )?resigned as (?:head coach|manager) of @c$/iu, "@p 已辭去 @c 主教練職務。", "resigned"],
 ];
 const majorNewsFrames: Frame[] = [
-  [/^@c (?:has |have )?won (?:the )?@t$/iu, "@c 已贏得 @t 冠軍。"],
+  [/^@c (?:has |have )?won (?:the )?@t$/iu, "@c 已贏得 @t 冠軍。", "won"],
 ];
 // A model must not absorb a qualifier, a direction or an entire clause into
 // an entity name and thereby manufacture a match for a stronger frame.
@@ -129,7 +157,10 @@ export function supportedClaim(event: Identity, assertion: QuotedAssertion, capt
     const frames = event.category === "transfer" ? transferFrames : event.category === "personnel" ? personnelFrames : majorNewsFrames;
     const match = reported.has(assertion.modality) ? frames.find(([pattern]) => pattern.test(frame)) : undefined;
     let template = match?.[1];
-    let facts = match?.[2] ?? {};
+    let bidRound: number | null = null;
+    const relation = match?.[2];
+    if (typeof relation === "string" && assertion.predicate !== relation) continue;
+    let facts: Partial<Facts> = typeof relation === "object" ? relation : {};
     if (event.category === "transfer" && player && club) {
       // A coordinated subject can independently support either named player.
       if (/^(?:@p|@p and [\p{Lu}][\p{L} '.-]*|[\p{Lu}][\p{L} '.-]* and @p) could join @c$/u.test(frame)) {
@@ -140,8 +171,10 @@ export function supportedClaim(event: Identity, assertion: QuotedAssertion, capt
       const bid = /^@c['’]s (?:(first|second|third|fourth|reported) )?(?:bid|offer) for @p was (accepted|rejected)$/iu.exec(frame);
       if (bid && reported.has(assertion.modality)) {
         facts = { transfer_status: "bid", bid_status: bid[2].toLowerCase() === "accepted" ? "accepted" : "rejected" };
-        const rounds: Record<string, string> = { first: "第一輪", second: "第二輪", third: "第三輪", fourth: "第四輪" };
-        template = "@c 對 @p 的" + (rounds[(bid[1] ?? "").toLowerCase()] ?? "") + "報價已被" + (bid[2].toLowerCase() === "accepted" ? "接受。" : "拒絕。");
+        const ordinal = ["first", "second", "third", "fourth"].indexOf(bid[1]?.toLowerCase());
+        const label = ["第一輪", "第二輪", "第三輪", "第四輪"][ordinal] ?? "";
+        if (ordinal >= 0) bidRound = ordinal + 1;
+        template = "@c 對 @p 的" + label + "報價已被" + (bid[2].toLowerCase() === "accepted" ? "接受。" : "拒絕。");
       }
       if (template && frame === "@p agreed personal terms with @c" && excerpt.includes(parts[index + 1]) &&
         /^the (?:opening|first) bid was rejected[.!]?$/iu.test(parts[index + 1] ?? "")) {
@@ -150,13 +183,28 @@ export function supportedClaim(event: Identity, assertion: QuotedAssertion, capt
         const start = excerpt.indexOf(sentence);
         const end = excerpt.indexOf(next, start + sentence.length);
         if (start < 0 || end < 0 || !matchesPredicate(assertion.predicate, { ...facts, bid_status: "rejected" })) return null;
-        return { facts: { ...facts, bid_status: "rejected" as const }, text: player + " 與 " + club + " 已就個人條件達成協議，首輪報價遭拒。", excerpt: excerpt.slice(start, end + next.length) };
+        return { bidRound: 1, facts: { ...facts, bid_status: "rejected" as const }, text: player + " 與 " + club + " 已就個人條件達成協議，首輪報價遭拒。", excerpt: excerpt.slice(start, end + next.length) };
       }
     }
     if (event.category === "transfer" && !matchesPredicate(assertion.predicate, facts)) continue;
-    if (template) return { facts, text: template.replace(/@[pct]/gu, token => names.get(token)!), excerpt: sentence };
+    if (template) return { facts, bidRound, text: template.replace(/@[pct]/gu, token => names.get(token)!), excerpt: sentence };
   }
   return null;
+}
+
+// Check every candidate before the first draft. Matching against the current
+// caption and this candidate's player/club excludes unrelated reports. An
+// unselected assertion can veto publication but never supplies a citation.
+export function conflictingRevisionBid(analysis: RawPostAnalysis, caption: string) {
+  if (analysis.decision !== "keep" || analysis.assertions.length < 2) return;
+  return analysis.event_candidates.find(event => {
+    if (event.category !== "transfer") return false;
+    const decisions = analysis.assertions.flatMap(assertion => {
+      const claim = supportedClaim(event, assertion, caption);
+      return claim?.facts.bid_status ? [claim] : [];
+    });
+    return !compatibleBidDecisions(event, decisions);
+  });
 }
 
 // A fact must come from the same matched frame as the cited sentence.

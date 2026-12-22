@@ -2,21 +2,38 @@ import type { AssertionForArticle, EventCandidateProposal } from "./types";
 
 // Use the same predicate before pagination and inside the publication batch.
 // A later keep cannot clear a review or silently resolve a conflicting source.
-export const PUBLIC_EVENT = `e.review_state = 'auto_approved' AND e.merged_into_event_id IS NULL
+export const UNDISPUTED = `e.merged_into_event_id IS NULL
   AND (e.transfer_status IS NULL OR e.transfer_status <> 'official')
   AND NOT EXISTS (
     SELECT 1 FROM event_sources disputed
-    JOIN source_assertions claim ON claim.assertion_id = disputed.assertion_id
+    LEFT JOIN source_assertions claim ON claim.assertion_id = disputed.assertion_id
     WHERE disputed.event_id = e.event_id AND (
-      claim.assertion_status = 'needs_review' OR
-      (disputed.source_role = 'contradicting' AND claim.assertion_status NOT IN ('contradicted','retracted','superseded'))
+      claim.assertion_id IS NULL OR claim.raw_post_id IS NOT disputed.raw_post_id
+      OR claim.assertion_status = 'needs_review'
+      OR disputed.source_role IN ('contradicting','needs_review')
     )
   )`;
 
-// A verified state change awaits its replacement article. Only the same
-// source revision may finish this hold in the publication batch.
+export const PUBLIC_EVENT = `e.review_state = 'auto_approved' AND ${UNDISPUTED}`;
+
+// A reviewed decision applies to this immutable revision only. Never use it
+// as blanket authorization for the next machine-generated edition.
+export const READABLE_EVENT = `${UNDISPUTED} AND (e.review_state='auto_approved' OR EXISTS (
+  SELECT 1 FROM assertion_status_history audit JOIN article_evidence used ON used.assertion_id=audit.assertion_id
+  JOIN source_assertions approved ON approved.assertion_id=used.assertion_id
+  WHERE e.review_state='reviewed:'||audit.history_id AND used.article_revision_id=r.article_revision_id
+    AND audit.cause_observation_id=approved.observation_id AND audit.next_status='active'
+    AND CASE WHEN json_valid(audit.reason) THEN
+      json_extract(audit.reason,'$.decision')='approve'
+      AND json_extract(audit.reason,'$.eventId')=e.event_id
+      AND json_extract(audit.reason,'$.revision')=r.article_revision_id
+      AND length(json_extract(audit.reason,'$.actor'))=64
+      AND length(json_extract(audit.reason,'$.version'))=64
+    ELSE 0 END))`;
+
+// Only an exact, live and cited observation may complete its own hold.
 export const PENDING_ARTICLE = `SELECT 1 FROM event_sources pending
-  JOIN source_assertions held ON held.assertion_id = pending.assertion_id
+  LEFT JOIN source_assertions held ON held.assertion_id = pending.assertion_id AND held.raw_post_id=pending.raw_post_id
   WHERE pending.event_id = e.event_id AND pending.source_role = 'pending_revision'`;
 
 export type ExistingEvent = Pick<EventCandidateProposal,
@@ -93,6 +110,23 @@ const finalBids = new Set(["accepted", "rejected", "withdrawn"]);
 
 export function differingFinalBids(current: ExistingEvent["bid_status"], incoming: EventCandidateProposal["bid_status"]) {
   return current !== incoming && finalBids.has(current ?? "") && finalBids.has(incoming ?? "");
+}
+
+// Each claim here was rendered against the same player and club. Compare
+// only explicit rounds from the matched sentences, never their input order.
+export function compatibleBidDecisions(event: EventCandidateProposal, claims: readonly {
+  facts: Partial<Pick<EventCandidateProposal, "bid_status">>;
+  bidRound: number | null;
+}[]) {
+  const decisions = claims.filter(c => finalBids.has(c.facts.bid_status ?? ""));
+  if (new Set(decisions.map(c => c.facts.bid_status)).size < 2) return true;
+  const rounds = new Map<number, EventCandidateProposal["bid_status"]>();
+  for (const { bidRound, facts } of decisions) {
+    if (bidRound === null || !facts.bid_status) return false;
+    if (rounds.has(bidRound) && rounds.get(bidRound) !== facts.bid_status) return false;
+    rounds.set(bidRound, facts.bid_status);
+  }
+  return rounds.get(Math.max(...rounds.keys())) === event.bid_status;
 }
 
 // A status label is not evidence. Require a contextualized statement about

@@ -1878,6 +1878,10 @@ function validateSettlementEnvelope(
   return { replayed: false };
 }
 
+// Compare canonical UTC millisecond instants at SQL execution time. Never
+// move backwards relative to the trusted preflight clock.
+const settlementTimeSql = "max(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))";
+
 /**
  * The settlement batch is one transaction: an assertion failure rolls back
  * every transition. Re-read the pre-state to return a precise refusal reason.
@@ -1893,7 +1897,7 @@ async function diagnoseSettlementFailure(
     const lease = await database.prepare(`
       SELECT owner_token, acquired_at, expires_at
       FROM pipeline_leases
-      WHERE lease_name = ? AND owner_token = ? AND expires_at > ?
+      WHERE lease_name = ? AND owner_token = ? AND expires_at > ${settlementTimeSql}
     `).bind(QUOTA_LEASE_NAME, owner, now).first<LeaseRow>();
     if (!lease) {
       return settlementFailure(
@@ -2199,7 +2203,7 @@ async function buildQuotaSettlementPlan(
       UPDATE quota_reservations
       SET state = 'settled',
           consumed = ?,
-          settled_at = ?,
+          settled_at = ${settlementTimeSql},
           provider_remaining_after = ?,
           run_id = ?,
           settlement_digest = ?
@@ -2210,7 +2214,7 @@ async function buildQuotaSettlementPlan(
         AND quota_day = ?
         AND lease_epoch = (
           SELECT acquired_at FROM pipeline_leases
-          WHERE lease_name = ? AND owner_token = ? AND expires_at > ?
+          WHERE lease_name = ? AND owner_token = ? AND expires_at > ${settlementTimeSql}
         )
     `).bind(
       envelope.consumed,
@@ -2253,7 +2257,9 @@ async function buildQuotaSettlementPlan(
           AND r.run_id = ?
           AND r.lease_epoch = (
             SELECT acquired_at FROM pipeline_leases
-            WHERE lease_name = ? AND owner_token = ? AND expires_at > ?
+            WHERE lease_name = ? AND owner_token = ?
+              AND acquired_at = ? AND expires_at = ?
+              AND expires_at > ${settlementTimeSql}
           )
       )
     )
@@ -2268,6 +2274,8 @@ async function buildQuotaSettlementPlan(
     input.runId,
     QUOTA_LEASE_NAME,
     owner,
+    liveLease.acquired_at,
+    liveLease.expires_at,
     now,
   ));
 
@@ -2313,6 +2321,14 @@ async function buildQuotaSettlementPlan(
         WHERE owner_token = ? AND state = 'reserved'
       )
   `).bind(QUOTA_LEASE_NAME, owner, owner));
+
+  // Last statement, even after a provisional lease release. The assertion
+  // above pinned the exact epoch and deadline in this same transaction.
+  // A late tail rolls back the release, settlements and run metadata together.
+  statements.push(database.prepare(`
+    INSERT INTO quota_ledger_assertions (id)
+    SELECT 1 WHERE COALESCE(? > ${settlementTimeSql}, 0) = 0
+  `).bind(liveLease.expires_at, now));
 
   function interpret(results: D1Result<Record<string, unknown>>[]): QuotaSettlementResult {
     for (const [reservationId, index] of transitionIndex) {

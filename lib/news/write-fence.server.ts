@@ -1,10 +1,11 @@
 import "server-only";
+import { liveExpiry, modelInput, observationGrant, sqlNow } from "./observation-sql";
 import { NEWS_PIPELINE_VERSION } from "./types";
 import type { PendingRevision } from "./pipeline.server";
 
 export type Lease = { name: string; owner: string };
 export type Claim = { lease: Lease; generation: string; runId: string; retryCount: number };
-export const sqlNow = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+export { sqlNow };
 
 // SQLite's NOT NULL constraint turns a failed pre/postcondition into a
 // statement error. D1 rolls back the batch, including earlier statements.
@@ -23,7 +24,7 @@ export function requireEvidence(db: D1Database, condition: string, ...args: D1Va
 
 export function leaseGuard(db: D1Database, lease: Lease) {
   return requireSQL(db, `EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name=? AND owner_token=?
-    AND expires_at > ${sqlNow})`, lease.name, lease.owner);
+    AND ${liveExpiry()})`, lease.name, lease.owner);
 }
 
 export function staleWrite(error: unknown) {
@@ -54,11 +55,11 @@ export async function leasedWrite(db: D1Database, lease: Lease, statements: D1Pr
 }
 
 export function inputGuard(db: D1Database, row: PendingRevision) {
-  return requireSQL(db, `EXISTS (SELECT 1 FROM raw_posts p JOIN raw_post_revisions r
-    ON r.raw_post_id=p.raw_post_id AND r.revision_id=p.current_revision_id AND p.content_hash=r.content_hash
-    WHERE p.raw_post_id=? AND r.revision_id=? AND r.content_hash=? AND p.source=?
-    AND r.caption_raw IS ? AND r.source_published_at=? AND p.unavailable_at IS NULL AND r.unavailable_at IS NULL)`,
-    row.raw_post_id, row.revision_id, row.content_hash, row.source, row.caption_raw, row.source_published_at);
+  return requireSQL(db, `EXISTS (SELECT 1 FROM raw_posts p ${modelInput}
+    WHERE g.owner_token=? AND o.observation_id=? AND o.seq=?
+    AND p.raw_post_id=? AND r.revision_id=? AND r.content_hash=? AND p.source=?
+    AND r.caption_raw IS ? AND r.source_published_at=?)`,
+    row.grant_id,row.observation_id,row.observation_seq,row.raw_post_id, row.revision_id, row.content_hash, row.source, row.caption_raw, row.source_published_at);
 }
 
 // One short-lived child lease per run. Its owner is a server-side JSON
@@ -67,28 +68,32 @@ export function inputGuard(db: D1Database, row: PendingRevision) {
 export const liveTask = `EXISTS (SELECT 1 FROM pipeline_leases t JOIN pipeline_leases parent
   ON parent.lease_name=json_extract(t.owner_token,'$.route')
   AND parent.owner_token=json_extract(t.owner_token,'$.owner')
-  WHERE t.lease_name='news-task:'||pr.run_id AND t.expires_at > ${sqlNow} AND parent.expires_at > ${sqlNow})`;
+  WHERE t.lease_name='news-task:'||pr.run_id AND ${liveExpiry("t")} AND ${liveExpiry("parent")})`;
 
 export function taskGuards(db: D1Database, row: PendingRevision, claim: Claim) {
   return [leaseGuard(db, claim.lease), inputGuard(db, row),
     requireSQL(db, `EXISTS (SELECT 1 FROM processing_runs pr JOIN pipeline_leases t
       ON t.lease_name='news-task:'||pr.run_id WHERE pr.run_id=? AND pr.raw_post_id=? AND pr.revision_id=?
-      AND pr.input_content_hash=? AND pr.pipeline_version=? AND pr.status='processing'
+      AND pr.input_content_hash=? AND pr.pipeline_version=? AND pr.input_observation_id=?
+      AND json_extract(t.owner_token,'$.obs')=? AND json_extract(t.owner_token,'$.seq')=?
+      AND json_extract(t.owner_token,'$.grant')=? AND pr.status='processing'
       AND json_extract(t.owner_token,'$.route')=? AND json_extract(t.owner_token,'$.owner')=?
-      AND json_extract(t.owner_token,'$.generation')=? AND t.expires_at > ${sqlNow})`,
+      AND json_extract(t.owner_token,'$.generation')=? AND ${liveExpiry("t")})`,
       claim.runId, row.raw_post_id, row.revision_id, row.content_hash, NEWS_PIPELINE_VERSION,
-      claim.lease.name, claim.lease.owner, claim.generation)];
+      row.observation_id,row.observation_id,row.observation_seq,row.grant_id,claim.lease.name, claim.lease.owner, claim.generation)];
 }
 
 // Deterministic version vector, including missing events, nullable windows,
 // links and live evidence. Do not rely on timestamps alone or choose between
 // ambiguous active events. Immutable article revision IDs pin U and snapshot.
-function versions(keys: string) {
+export function versions(keys: string) {
   return `(SELECT json_group_array(json_array(k.value,e.event_id,e.updated_at,e.review_state,
     e.event_state,e.last_source_published_at,e.transfer_status,e.transfer_outcome,e.agreement_scope,e.bid_status,
     a.article_id,a.current_revision_number,a.article_status,a.updated_at,r.article_revision_id,
     (SELECT json_group_array(json_array(es.assertion_id,es.source_role,
-      p.current_revision_id,p.content_hash,p.unavailable_at,v.unavailable_at) ORDER BY es.assertion_id)
+      p.current_revision_id,p.content_hash,p.unavailable_at,v.unavailable_at,p.current_observation_id,s.observation_id,es.raw_post_id,s.revision_id,s.source,${observationGrant},
+      (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-model:'||p.source AND ${liveExpiry()}),
+      (SELECT owner_token FROM pipeline_leases WHERE lease_name='news-grant:'||p.source AND ${liveExpiry()})) ORDER BY es.assertion_id)
       FROM event_sources es JOIN source_assertions s USING(assertion_id)
       JOIN raw_posts p ON p.raw_post_id=s.raw_post_id JOIN raw_post_revisions v ON v.revision_id=s.revision_id
       WHERE es.event_id=e.event_id)) ORDER BY k.key,e.event_id)
@@ -98,7 +103,7 @@ function versions(keys: string) {
     LEFT JOIN article_revisions r ON r.article_id=a.article_id AND r.revision_number=a.current_revision_number)`;
 }
 
-function evidenceState(keys: string) {
+export function evidenceState(keys: string) {
   return `(SELECT json_group_array(json_array(es.event_id,s.assertion_id,s.assertion_status)
     ORDER BY es.event_id,s.assertion_id) FROM json_each(${keys}) k
     JOIN news_events e ON e.event_key=json_extract(k.value,'$[0]')

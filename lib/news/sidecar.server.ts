@@ -1,15 +1,16 @@
 import "server-only";
+import { liveExpiry, modelInput } from "./observation-sql";
 
-import { commit, leaseGuard, liveTask, sqlNow, type Lease } from "./write-fence.server";
+import { commit, leaseGuard, liveTask, type Lease } from "./write-fence.server";
 import { getD1 } from "../../db";
 import { GEMINI_NEWS_MODEL } from "../ai/gemini-contract";
 import { AIProviderError } from "../ai/gemini.server";
 import type { GeminiErrorClass } from "../ai/gemini-error";
 import type { PublicInstagramPost } from "../meta-instagram.server";
-import { upsertRawPosts } from "../raw-posts.server";
 import { buildEventKey, enforceAnalysisInvariants, unsafeAnalysis, unsafeNewsData } from "./rules";
-import { updateSourceHealth } from "./source-health.server";
+import { authorizePage, beginFetch, acceptFetch, releaseFetch, type Segment } from "./fetch.server";
 import {
+  authorizeModel,
   sidecarDraftEvidence,
   markRun,
   prepareSidecarTasks,
@@ -145,32 +146,32 @@ export async function acquireSidecarState(database?: D1Database) {
   const leaseToken = crypto.randomUUID();
   const acquired = await database.prepare(`INSERT INTO pipeline_leases (lease_name, owner_token, expires_at, acquired_at)
     VALUES (?, ?, ?, ?) ON CONFLICT(lease_name) DO UPDATE SET owner_token = excluded.owner_token,
-    expires_at = excluded.expires_at, acquired_at = excluded.acquired_at WHERE pipeline_leases.expires_at <= ${sqlNow}`).bind(
+    expires_at = excluded.expires_at, acquired_at = excluded.acquired_at WHERE NOT ${liveExpiry("pipeline_leases")}`).bind(
     LEASE_NAME, leaseToken, expiresAt, now,
   ).run();
   if (!changed(acquired)) return null;
-  const states = await database.prepare(`SELECT source, watermark_post_id, watermark_published_at, next_cursor,
-    possible_gap FROM source_health WHERE source IN ('fabriziorom','433') ORDER BY source`).all<{
-      source: string; watermark_post_id: string | null; watermark_published_at: string | null; next_cursor: string | null; possible_gap: number;
-    }>();
+  let sources;
+  try {
+    sources = await beginFetch(database,{name:LEASE_NAME,owner:leaseToken},2);
+  } catch {
+    await database.prepare("DELETE FROM pipeline_leases WHERE lease_name=? AND owner_token=?").bind(LEASE_NAME,leaseToken).run();
+    return null;
+  }
   const probe = await database.prepare("SELECT last_success_at FROM pipeline_health WHERE pipeline_name = 'gemini-sidecar-probe'")
     .first<{ last_success_at: string | null }>();
   return {
     lease_token: leaseToken,
     lease_expires_at: expiresAt,
-    sources: ["433", "fabriziorom"].map((source) => {
-      const row = (states.results ?? []).find((item) => item.source === source);
-      return { source, watermark_post_id: row?.watermark_post_id ?? null, watermark_published_at: row?.watermark_published_at ?? null, next_cursor: row?.next_cursor ?? null, possible_gap: Boolean(row?.possible_gap) };
-    }),
+    protocol: 2, sources,
     ai_probe_required: !probe?.last_success_at,
     limits: { max_pages_per_source: 2, max_ai_tasks: 1 },
   };
 }
 
 async function validLease(database: D1Database, token: string): Promise<boolean> {
-  const row = await database.prepare("SELECT owner_token, expires_at FROM pipeline_leases WHERE lease_name = ?")
-    .bind(LEASE_NAME).first<{ owner_token: string; expires_at: string }>();
-  return Boolean(row && row.expires_at > new Date().toISOString() && await equalToken(row.owner_token, token));
+  const row = await database.prepare(`SELECT owner_token FROM pipeline_leases WHERE lease_name = ? AND ${liveExpiry()}`)
+    .bind(LEASE_NAME).first<{ owner_token: string }>();
+  return Boolean(row && await equalToken(row.owner_token, token));
 }
 
 function post(value: unknown, source: "fabriziorom" | "433"): PublicInstagramPost {
@@ -182,43 +183,43 @@ function post(value: unknown, source: "fabriziorom" | "433"): PublicInstagramPos
   return { source, id: requiredString(row.id, 200), caption: nullableString(row.caption, 20_000), media_type: requiredString(row.media_type, 40), permalink, timestamp: timestamp(row.timestamp) };
 }
 
-async function updateSource(database: D1Database, value: unknown, lease: Lease): Promise<number> {
-  const row = object(value);
-  exactKeys(row, ["source", "success", "posts", "next_cursor", "possible_gap", "error_class"]);
-  if (!SOURCES.has(String(row.source)) || typeof row.success !== "boolean" || !Array.isArray(row.posts) || row.posts.length > 48 || typeof row.possible_gap !== "boolean") throw new Error("schema_invalid");
-  const source = row.source as "fabriziorom" | "433";
-  const posts = row.posts.map((item) => post(item, source));
-  const nextCursor = nullableString(row.next_cursor, 2_000);
-  const errorClass = row.error_class === null ? null : requiredString(row.error_class, 64);
-  if ((row.success && errorClass !== null) || (!row.success && !/^meta_(network|timeout|http_4xx|http_5xx|schema)$/.test(errorClass ?? ""))) throw new Error("schema_invalid");
-  if (posts.length) await upsertRawPosts(posts, { database, lease });
-  const attemptedAt = new Date().toISOString();
-  const newest = [...posts].sort((left, right) => right.timestamp.localeCompare(left.timestamp))[0];
-  await updateSourceHealth(database, {
-    source, attemptedAt, success: row.success, errorClass,
-    newestPostId: newest?.id ?? null, newestPublishedAt: newest?.timestamp ?? null,
-    nextCursor, possibleGap: row.possible_gap,
-  }, lease);
-  return posts.length;
+function segment(value: unknown): Segment {
+  const row=object(value);
+  exactKeys(row,["source","fetch_id","success","pages","next_cursor","possible_gap","error_class","watermark_post_id"]);
+  const source=row.source as Segment["source"];
+  if (!SOURCES.has(source) || !Array.isArray(row.pages) || typeof row.success!=="boolean" ||
+      typeof row.possible_gap!=="boolean") throw new Error("schema_invalid");
+  const pages=row.pages.map(item=>{
+    const p=object(item);
+    exactKeys(p,["cursor","next","end","error","posts"]);
+    const error=nullableString(p.error,64);
+    if (error && !/^meta_(network|timeout|http_4xx|http_5xx|schema)$/.test(error)) throw new Error("schema_invalid");
+    if (!Array.isArray(p.posts) || p.posts.length>24 || typeof p.end!=="boolean") throw new Error("schema_invalid");
+    return {cursor:nullableString(p.cursor,2000),next:nullableString(p.next,2000),end:p.end,error,
+      posts:p.posts.map(x=>post(x,source))};
+  });
+  return {source,pages,fetch_id:requiredString(row.fetch_id),success:row.success,error_class:nullableString(row.error_class),
+    next_cursor:nullableString(row.next_cursor,2000),possible_gap:row.possible_gap,watermark_post_id:nullableString(row.watermark_post_id,200)};
 }
 
 export async function prepareSidecarCycle(value: unknown, database?: D1Database) {
   database ??= await getD1();
   const row = object(value);
-  exactKeys(row, ["action", "lease_token", "sources"]);
+  if (row.protocol !== 2) throw new Error("schema_invalid");
+  exactKeys(row, ["protocol", "action", "lease_token", "sources"]);
   if (row.action !== "prepare" || !Array.isArray(row.sources) || row.sources.length !== 2) throw new Error("schema_invalid");
   const leaseToken = requiredString(row.lease_token, 100);
   if (!await validLease(database, leaseToken)) throw new Error("lease_invalid");
   const unique = new Set(row.sources.map((item) => object(item).source));
   if (unique.size !== 2 || !unique.has("433") || !unique.has("fabriziorom")) throw new Error("schema_invalid");
   const lease = { name: LEASE_NAME, owner: leaseToken };
-  let observed = 0;
-  for (const source of row.sources) observed += await updateSource(database, source, lease);
+  const observed = await acceptFetch(database,lease,row.sources.map(segment));
   const prepared = await prepareSidecarTasks({ database, lease, provider: { provider: "gemini", model: GEMINI_NEWS_MODEL }, limit: 1 });
   return {
     observed_posts: observed,
     deterministic_rejections: prepared.rejected,
     tasks: prepared.tasks.map((task) => ({
+      observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash,
       run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, source: task.source,
       source_post_timestamp: task.source_published_at, caption: task.caption_raw ?? "",
     })),
@@ -260,24 +261,58 @@ async function processingTask(database: D1Database, result: Record<string, unkno
   const revisionId = requiredString(result.revision_id, 200);
   const generation = requiredString(result.generation, 100);
   const pending = await database.prepare(`SELECT p.raw_post_id, r.revision_id, r.content_hash, p.source,
+    o.observation_id, o.seq observation_seq, g.owner_token grant_id,
     r.caption_raw, r.source_published_at, pr.retry_count FROM processing_runs pr
     JOIN raw_posts p ON p.raw_post_id=pr.raw_post_id AND p.current_revision_id=pr.revision_id
-    JOIN raw_post_revisions r ON r.revision_id=pr.revision_id AND r.raw_post_id=p.raw_post_id
+    ${modelInput}
     JOIN pipeline_leases task ON task.lease_name='news-task:'||pr.run_id
     WHERE pr.run_id=? AND pr.revision_id=? AND pr.pipeline_version=? AND pr.status='processing'
-    AND pr.input_content_hash=r.content_hash AND p.content_hash=r.content_hash
-    AND p.unavailable_at IS NULL AND r.unavailable_at IS NULL AND ${liveTask}
+    AND pr.input_content_hash=r.content_hash AND ${liveTask}
     AND json_extract(task.owner_token,'$.route')=? AND json_extract(task.owner_token,'$.owner')=?
-    AND json_extract(task.owner_token,'$.generation')=?`).bind(
-    runId, revisionId, NEWS_PIPELINE_VERSION, LEASE_NAME, owner, generation,
+    AND json_extract(task.owner_token,'$.generation')=?
+    AND pr.input_observation_id=o.observation_id AND o.observation_id=? AND o.seq=? AND r.content_hash=?
+    AND json_extract(task.owner_token,'$.grant')=g.owner_token`).bind(
+    runId, revisionId, NEWS_PIPELINE_VERSION, LEASE_NAME, owner, generation, requiredString(result.observation_id),
+    nonNegativeInteger(result.observation_seq),requiredString(result.content_hash),
   ).first<PendingRevision & { retry_count: number }>();
   if (!pending) throw new Error("run_not_claimed");
   return { pending, claim: { runId, retryCount: pending.retry_count, generation, lease: { name: LEASE_NAME, owner } } };
 }
 
+// An authenticated, point-in-time preflight. Return only the decision.
+// The Worker must never reuse a response for another dispatch.
+export async function authorizeDispatch(value: unknown, database: D1Database) {
+  const row = object(value);
+  if (row.protocol !== 2 || row.action !== "authorize") throw new Error("schema_invalid");
+  const owner = requiredString(row.lease_token,100);
+  const base = ["protocol","action","lease_token","stage"];
+  if (row.stage === "meta") {
+    exactKeys(row,[...base,"source","fetch_id"]);
+    const source = requiredString(row.source);
+    if (!SOURCES.has(source)) throw new Error("schema_invalid");
+    await authorizePage(database,{name:LEASE_NAME,owner},source,requiredString(row.fetch_id,100));
+  } else {
+    const stage = requiredString(row.stage);
+    if (!["probe","analysis","assertions","events","article"].includes(stage)) throw new Error("schema_invalid");
+    exactKeys(row,[...base,"run_id","generation","revision_id","observation_id","observation_seq","content_hash",
+      ...(stage === "article" ? ["event_key","assertion_ids"] : [])]);
+    const {pending,claim} = await processingTask(database,row,owner);
+    if (stage === "article") {
+      if (!Array.isArray(row.assertion_ids)) throw new Error("schema_invalid");
+      await authorizeModel(database,pending,claim,{
+        eventKey:requiredString(row.event_key,2000), ids:row.assertion_ids.map(id=>requiredString(id,200)),
+      });
+    } else {
+      await authorizeModel(database,pending,claim);
+    }
+  }
+  return { authorized: true };
+}
+
 export async function prepareArticleEvidence(value: unknown, database: D1Database) {
   const row = object(value);
-  exactKeys(row, ["action", "lease_token", "run_id", "generation", "revision_id", "analysis"]);
+  if (row.protocol !== 2) throw new Error("schema_invalid");
+  exactKeys(row, ["protocol", "action", "lease_token", "run_id", "generation", "revision_id", "observation_id", "observation_seq", "content_hash", "analysis"]);
   const owner = requiredString(row.lease_token, 100);
   if (!await validLease(database, owner)) throw new Error("lease_invalid");
   const { pending, claim } = await processingTask(database, row, owner);
@@ -288,7 +323,8 @@ export async function prepareArticleEvidence(value: unknown, database: D1Databas
 export async function finishSidecarCycle(value: unknown, database?: D1Database) {
   database ??= await getD1();
   const row = object(value);
-  exactKeys(row, ["action", "lease_token", "ai_probe", "results"]);
+  if (row.protocol !== 2) throw new Error("schema_invalid");
+  exactKeys(row, ["protocol", "action", "lease_token", "ai_probe", "results"]);
   if (row.action !== "results" || !Array.isArray(row.results) || row.results.length > 1) throw new Error("schema_invalid");
   const leaseToken = requiredString(row.lease_token, 100);
   if (!await validLease(database, leaseToken)) throw new Error("lease_invalid");
@@ -296,7 +332,7 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
   const summary: ProcessingSummary = { attempted: 0, succeeded: 0, retryable: 0, needsReview: 0, rejected: 0 };
   for (const item of row.results) {
     const result = object(item);
-    exactKeys(result, ["run_id", "generation", "revision_id", "analysis", "articles", "usage", "error"]);
+    exactKeys(result, ["run_id", "generation", "revision_id", "observation_id", "observation_seq", "content_hash", "analysis", "articles", "usage", "error"]);
     const { pending, claim } = await processingTask(database, result, leaseToken);
     if (result.error !== null) {
       const error = safeError(result.error);
@@ -311,7 +347,7 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
         continue;
       }
       await markRun(database, pending, claim, error.retryable ? "retryable" : "needs_review", {
-        errorClass: providerError.persistedClass(), retryCount: error.retryable ? pending.retry_count + 1 : pending.retry_count,
+        ...usage(result.usage), errorClass: providerError.persistedClass(), retryCount: error.retryable ? pending.retry_count + 1 : pending.retry_count,
       });
       if (error.retryable) summary.retryable += 1; else summary.needsReview += 1;
       continue;
@@ -347,6 +383,7 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
     retryable_failures = excluded.retryable_failures, needs_review_count = excluded.needs_review_count,
     updated_at = excluded.updated_at`).bind(now, now, summary.retryable, summary.needsReview, now),
     leaseGuard(database, { name: LEASE_NAME, owner: leaseToken }),
+    releaseFetch(database,{ name: LEASE_NAME, owner: leaseToken }),
     database.prepare("DELETE FROM pipeline_leases WHERE lease_name = ? AND owner_token = ?").bind(LEASE_NAME, leaseToken),
   ]);
   return summary;

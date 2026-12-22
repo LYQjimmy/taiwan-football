@@ -15,7 +15,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Miniflare } from "miniflare";
 
-import { LEDGER_MIGRATIONS, ROOT } from "./harness.mjs";
+import { LEDGER_MIGRATIONS, ROOT, withSqlClock } from "./harness.mjs";
 
 // Miniflare/workerd shipped with this repo supports up to this date. The
 // deployment config uses a newer date; the engine semantics exercised here
@@ -54,7 +54,7 @@ class InstrumentedStatement {
   }
 
   raw() {
-    const sql = this.poisonSql ?? this.sql;
+    const sql = this.poisonSql ?? withSqlClock(this.sql, this.database.clock);
     const prepared = this.database.raw.prepare(sql);
     return this.params.length ? prepared.bind(...this.params) : prepared;
   }

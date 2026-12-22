@@ -1,6 +1,6 @@
 import "server-only";
 
-import { leasedWrite, type Lease } from "./write-fence.server";
+
 import type { InstagramSource } from "../meta-instagram.server";
 
 export type SourceHealthUpdate = {
@@ -14,8 +14,8 @@ export type SourceHealthUpdate = {
   possibleGap: boolean;
 };
 
-export async function updateSourceHealth(database: D1Database, update: SourceHealthUpdate, lease?: Lease): Promise<void> {
-  const statement = database.prepare(`INSERT INTO source_health (
+export function sourceHealth(database: D1Database, update: SourceHealthUpdate) {
+  return database.prepare(`INSERT INTO source_health (
     source, last_attempt_at, last_success_at, last_error_class, consecutive_failures,
     watermark_post_id, watermark_published_at, next_cursor, possible_gap, updated_at
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -33,6 +33,4 @@ export async function updateSourceHealth(database: D1Database, update: SourceHea
     update.newestPostId, update.newestPublishedAt, update.nextCursor,
     update.success ? (update.possibleGap ? 1 : 0) : 1, update.attemptedAt,
   );
-  if (lease) await leasedWrite(database, lease, [statement]);
-  else await statement.run();
 }

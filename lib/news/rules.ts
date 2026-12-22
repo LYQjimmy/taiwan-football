@@ -75,7 +75,7 @@ export function enforceAnalysisInvariants(input: RawPostAIInput, proposal: RawPo
     return unsafeAnalysis();
   }
   const invalidEvidence = proposal.assertions.some(
-    (assertion) => !input.caption.includes(assertion.evidence_excerpt) || assertion.modality === "official",
+    (assertion) => !input.caption.includes(assertion.evidence_excerpt) || assertion.modality === "official" || assertion.predicate === "unsupported",
   );
   const invalidEntities = proposal.event_candidates.some((event) =>
     [...event.players, ...event.clubs, ...event.competitions, event.from_club, event.to_club]

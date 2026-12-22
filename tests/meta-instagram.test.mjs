@@ -170,6 +170,13 @@ test("public news DTO includes only published article fields", async () => {
   database.exec(await readFile(path.join(projectRoot, "drizzle/0004_news_public_snapshot.sql"), "utf8"));
   const after = database.prepare("SELECT * FROM article_revisions").get();
   assert.deepEqual({ ...after }, { ...before, public_snapshot_json: null });
+  for (const {tag} of JSON.parse(await readFile(path.join(projectRoot,"drizzle/meta/_journal.json"),"utf8")).entries.slice(5))
+    database.exec(await readFile(path.join(projectRoot,"drizzle",tag+".sql"),"utf8"));
+  assert.deepEqual((await (await fetchWithD1("/api/news", database)).json()).articles,[]);
+  database.exec(`INSERT INTO raw_post_observations VALUES ('obs','raw1','rev1',1,'op','content','now');
+    UPDATE raw_posts SET current_observation_id='obs';
+    UPDATE source_assertions SET observation_id='obs';
+    INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES ('news-grant:fabriziorom','mock','now','2099-01-01T00:00:00.000Z'), ('news-observation:obs','mock','now','2099-01-01T00:00:00.000Z')`);
   const response = await fetchWithD1("/api/news", database);
   const body = await response.text();
   const payload = JSON.parse(body);
