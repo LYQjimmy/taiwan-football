@@ -63,10 +63,16 @@ export const MIGRATIONS = [
 export const CANDIDATE_PAYLOAD_DIGEST_MIGRATION =
   "drizzle/0007_fixture_sync_run_payload_digest.sql";
 
-export const LEDGER_MIGRATIONS = [
+// Historical ledger baseline tracked by the production Drizzle journal.
+export const BASELINE_LEDGER_MIGRATIONS = [
   ...MIGRATIONS,
   "drizzle/0004_news_public_snapshot.sql",
   "drizzle/0005_match_quota_ledger.sql",
+];
+
+// Applied only by the local test harness; 0007 stays out of _journal.json.
+export const LEDGER_MIGRATIONS = [
+  ...BASELINE_LEDGER_MIGRATIONS,
   CANDIDATE_PAYLOAD_DIGEST_MIGRATION,
 ];
 
@@ -118,6 +124,15 @@ function returnsRows(sql) {
     trimmed.startsWith("WITH") ||
     /\bRETURNING\b/.test(trimmed)
   );
+}
+
+// Supply the same synthetic UTC instant to SQLite as to the test routes.
+// Only the clock source changes. The production SQL comparisons, triggers,
+// constraint failures and rollback still execute on the database engine.
+export function withSqlClock(sql, clock) {
+  if (!clock) return sql;
+  return sql.replaceAll("strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+    `strftime('%Y-%m-%dT%H:%M:%fZ', '${clock().toISOString()}')`);
 }
 
 function statement(sqlite, sql, bound, d1) {
@@ -189,7 +204,12 @@ export async function createTestDatabase(migrations = MIGRATIONS) {
     beforeStatement: null,
     beforeQuery: null,
     prepare(sql) {
-      return statement(sqlite, sql, [], d1);
+      return statement(
+        sqlite,
+        withSqlClock(sql, d1.clock ?? globalThis.__SITES_MATCHES_TEST_CLOCK__),
+        [],
+        d1,
+      );
     },
     // Real D1 batches are atomic; mirror that so partial ingest failures are
     // observable in the same way they would be in production.

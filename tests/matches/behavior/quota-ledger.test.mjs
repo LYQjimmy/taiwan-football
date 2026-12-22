@@ -12,6 +12,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { after, before } from "node:test";
 import {
+  BASELINE_LEDGER_MIGRATIONS,
   LEDGER_MIGRATIONS,
   MIGRATIONS,
   ROOT,
@@ -121,6 +122,7 @@ async function fixturesClaim(database, overrides = {}) {
 }
 
 async function settle(database, envelopes, overrides = {}) {
+  database.d1.clock = () => new Date(overrides.now ?? at("00:05"));
   return quota.settleQuota({
     runId: "run-1",
     payloadDigest: "digest-1",
@@ -1817,12 +1819,24 @@ test("migration metadata and the settlement trigger stay in step", async () => {
   const journal = JSON.parse(
     await readFile(path.join(ROOT, "drizzle/meta/_journal.json"), "utf8"),
   );
-  const last = journal.entries.at(-1);
-  assert.equal(last.tag, "0005_match_quota_ledger");
+  // 0005 ends the historical ledger baseline. The integrated journal then adds 0006.
+  assert.deepEqual(journal.entries.map(entry => entry.idx), [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(journal.entries.slice(0, 6).map(entry => `drizzle/${entry.tag}.sql`), BASELINE_LEDGER_MIGRATIONS);
+  assert.equal(journal.entries.at(-1).tag, "0006_news_observations");
+  assert.equal(journal.entries[5].idx, 5);
+  assert.equal(journal.entries[5].tag, "0005_match_quota_ledger");
 
   const snapshot = JSON.parse(
     await readFile(path.join(ROOT, "drizzle/meta/0005_snapshot.json"), "utf8"),
   );
+  for (const entry of journal.entries.slice(6)) {
+    const file = String(entry.idx).padStart(4, "0") + "_snapshot.json";
+    const next = JSON.parse(await readFile(path.join(ROOT, "drizzle/meta", file), "utf8"));
+    assert.equal(next.prevId, snapshot.id);
+    for (const table of ["quota_ledger", "quota_reservations", "quota_ledger_assertions"]) {
+      assert.deepEqual(next.tables[table], snapshot.tables[table], file + " changed " + table);
+    }
+  }
   // Drizzle metadata models tables, not triggers, so the trigger only lives in
   // the migration file. Both ledger tables and the assertion guard must be in
   // the snapshot, otherwise `drizzle-kit generate` would emit a later migration

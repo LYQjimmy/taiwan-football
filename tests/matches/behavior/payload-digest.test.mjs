@@ -44,6 +44,20 @@ after(async () => {
 const governance = () =>
   harness.modules.quotaConfig.resolveQuotaGovernanceSettings(GOVERNANCE_ENV);
 
+// G-06 compares lease deadlines against D1's clock inside the settlement
+// batch. Time-traveling tests inject the same instant into the D1 shim as they
+// pass to the operation so lease expiry is deterministic.
+async function ingestAt(database, payload, options = {}) {
+  const previous = database.d1.clock;
+  const now = options.now ?? (() => new Date().toISOString());
+  database.d1.clock = () => new Date(now());
+  try {
+    return await harness.modules.ingest.ingestMatchSync(payload, options);
+  } finally {
+    database.d1.clock = previous;
+  }
+}
+
 function basePayload(overrides = {}) {
   return {
     startedAt: "2026-08-17T00:00:00.000Z",
@@ -389,7 +403,7 @@ test("P0-02: governed ingest stores its own whole-payload digest on the run row"
       ownerToken: "owner_digest_store_1",
       reservationId: "qr_digest_store_1",
     });
-    const result = await harness.modules.ingest.ingestMatchSync(payload, {
+    const result = await ingestAt(database, payload, {
       governance: governance(),
       now: () => "2026-08-17T00:01:00.000Z",
     });
@@ -414,7 +428,7 @@ test("P0-03: lost-response replay returns the summary and writes nothing; a chan
       ownerToken: "owner_lost_response_1",
       reservationId: "qr_lost_response_1",
     });
-    const first = await harness.modules.ingest.ingestMatchSync(payload, {
+    const first = await ingestAt(database, payload, {
       governance: governance(),
       now: () => "2026-08-17T00:01:00.000Z",
     });
@@ -427,7 +441,7 @@ test("P0-03: lost-response replay returns the summary and writes nothing; a chan
     const digestBefore = runRow(database, "run_lost_response_01").payload_digest;
 
     // Response lost: the same request is retried.
-    const replay = await harness.modules.ingest.ingestMatchSync(payload, {
+    const replay = await ingestAt(database, payload, {
       governance: governance(),
       now: () => "2026-08-17T00:03:00.000Z",
     });
@@ -453,7 +467,7 @@ test("P0-03: lost-response replay returns the summary and writes nothing; a chan
       }),
     );
     await assert.rejects(
-      harness.modules.ingest.ingestMatchSync(changed, {
+      ingestAt(database, changed, {
         governance: governance(),
         now: () => "2026-08-17T00:04:00.000Z",
       }),
@@ -500,7 +514,7 @@ test("P0-04: a historical run row with payload_digest NULL is a conflict and is 
       runId: "run_historical_null",
     });
     await assert.rejects(
-      harness.modules.ingest.ingestMatchSync(payload, {
+      ingestAt(database, payload, {
         governance: governance(),
         now: () => "2026-08-16T00:02:00.000Z",
       }),
@@ -523,11 +537,11 @@ test("P0-05: concurrent submissions of the same run let one commit and the other
       reservationId: "qr_concurrent_1",
     });
     const outcomes = await Promise.allSettled([
-      harness.modules.ingest.ingestMatchSync(payload, {
+      ingestAt(database, payload, {
         governance: governance(),
         now: () => "2026-08-17T00:01:00.000Z",
       }),
-      harness.modules.ingest.ingestMatchSync(payload, {
+      ingestAt(database, payload, {
         governance: governance(),
         now: () => "2026-08-17T00:01:00.000Z",
       }),
@@ -588,7 +602,7 @@ function footballDataOnlyPayload(runId, overrides = {}) {
 test("P0-06: football-data-only stores the digest and replays / conflicts without quota envelopes", async () => {
   await withDatabase(async (database) => {
     const payload = footballDataOnlyPayload("run_fd_only_01");
-    const first = await harness.modules.ingest.ingestMatchSync(payload, {
+    const first = await ingestAt(database, payload, {
       governance: governance(),
       now: () => "2026-08-17T00:01:00.000Z",
     });
@@ -597,7 +611,7 @@ test("P0-06: football-data-only stores the digest and replays / conflicts withou
     assert.equal(row.payload_digest, await digestOf(payload));
     assert.equal(countRows(database.sqlite, "fixtures"), 1);
 
-    const replay = await harness.modules.ingest.ingestMatchSync(payload, {
+    const replay = await ingestAt(database, payload, {
       governance: governance(),
       now: () => "2026-08-17T00:02:00.000Z",
     });
@@ -607,7 +621,7 @@ test("P0-06: football-data-only stores the digest and replays / conflicts withou
     const changed = footballDataOnlyPayload("run_fd_only_01");
     changed.results[0].fixtures[0].status = "finished";
     await assert.rejects(
-      harness.modules.ingest.ingestMatchSync(changed, {
+      ingestAt(database, changed, {
         governance: governance(),
         now: () => "2026-08-17T00:03:00.000Z",
       }),
@@ -632,7 +646,7 @@ test("P0-07: the ungoverned legacy path writes no digest and keeps its original 
     const withRunId = normalized(
       basePayload({ runId: "run_legacy_no_digest", tags: undefined, quota: undefined }),
     );
-    const first = await harness.modules.ingest.ingestMatchSync(withRunId, {
+    const first = await ingestAt(database, withRunId, {
       now: () => "2026-08-17T00:01:00.000Z",
     });
     const withoutRunId = normalized(
@@ -645,7 +659,7 @@ test("P0-07: the ungoverned legacy path writes no digest and keeps its original 
         requestCounts: { apiFootball: 0, footballData: 0 },
       }),
     );
-    const second = await harness.modules.ingest.ingestMatchSync(withoutRunId, {
+    const second = await ingestAt(database, withoutRunId, {
       now: () => "2026-08-17T00:03:00.000Z",
     });
     assert.equal(first.replayed, undefined);
@@ -690,14 +704,14 @@ test("R1-01: a larger governed payload racing on one run id conflicts before wri
         list.some((item) => item.sql.includes("INSERT INTO fixtures")) &&
         !list.some((item) => item.sql.includes("INSERT INTO fixture_sync_runs")),
     });
-    const bPromise = harness.modules.ingest.ingestMatchSync(payloadB, {
+    const bPromise = ingestAt(database, payloadB, {
       governance: governance(),
       now: () => "2026-08-17T00:01:00.000Z",
     });
     let conflictError = null;
     try {
       await pause.paused;
-      const resultA = await harness.modules.ingest.ingestMatchSync(payloadA, {
+      const resultA = await ingestAt(database, payloadA, {
         governance: governance(),
         now: () => "2026-08-17T00:01:00.000Z",
       });
@@ -764,14 +778,14 @@ test("R1-02: a larger football-data-only payload racing on one run id conflicts 
         list.some((item) => item.sql.includes("INSERT INTO fixtures")) &&
         !list.some((item) => item.sql.includes("INSERT INTO fixture_sync_runs")),
     });
-    const bPromise = harness.modules.ingest.ingestMatchSync(payloadB, {
+    const bPromise = ingestAt(database, payloadB, {
       governance: governance(),
       now: () => "2026-08-17T00:01:00.000Z",
     });
     let conflictError = null;
     try {
       await pause.paused;
-      const resultA = await harness.modules.ingest.ingestMatchSync(payloadA, {
+      const resultA = await ingestAt(database, payloadA, {
         governance: governance(),
         now: () => "2026-08-17T00:01:00.000Z",
       });
@@ -852,13 +866,13 @@ test("R1-03: same quota envelope with a different business payload racing on one
         (sql.includes("FROM quota_reservations") &&
           sql.includes("WHERE reservation_id IN")),
     });
-    const bPromise = harness.modules.ingest.ingestMatchSync(payloadB, {
+    const bPromise = ingestAt(database, payloadB, {
       governance: governance(),
       now: () => "2026-08-17T00:01:00.000Z",
     });
     try {
       await pause.paused;
-      const resultA = await harness.modules.ingest.ingestMatchSync(payloadA, {
+      const resultA = await ingestAt(database, payloadA, {
         governance: governance(),
         now: () => "2026-08-17T00:01:00.000Z",
       });
@@ -914,13 +928,21 @@ test("R1-04: a historical payload_digest IS NULL is never a replay even when its
     };
     const settlementDigest = await harness.modules.quotaContract
       .deriveSettlementPayloadDigest({ runId, envelopes: [envelope] });
-    const settled = await harness.modules.quota.settleQuota({
-      runId,
-      payloadDigest: settlementDigest,
-      envelopes: [envelope],
-      database: database.d1,
-      now: "2026-08-17T00:01:00.000Z",
-    });
+    const settled = await (async () => {
+      const previous = database.d1.clock;
+      database.d1.clock = () => new Date("2026-08-17T00:01:00.000Z");
+      try {
+        return await harness.modules.quota.settleQuota({
+          runId,
+          payloadDigest: settlementDigest,
+          envelopes: [envelope],
+          database: database.d1,
+          now: "2026-08-17T00:01:00.000Z",
+        });
+      } finally {
+        database.d1.clock = previous;
+      }
+    })();
     assert.equal(settled.ok, true);
     database.sqlite.prepare(`
       INSERT INTO fixture_sync_runs (
@@ -954,7 +976,7 @@ test("R1-04: a historical payload_digest IS NULL is never a replay even when its
       "conflict",
     );
     await assert.rejects(
-      harness.modules.ingest.ingestMatchSync(payload, {
+      ingestAt(database, payload, {
         governance: governance(),
         now: () => "2026-08-17T00:02:00.000Z",
       }),
@@ -1007,7 +1029,7 @@ test("R1-05: canonical result and tag ordering drives error_summary and sync-sta
 
   async function capture(payload, runId) {
     return withDatabase(async (database) => {
-      const result = await harness.modules.ingest.ingestMatchSync(payload, {
+      const result = await ingestAt(database, payload, {
         governance: governance(),
         now: () => "2026-08-17T00:01:00.000Z",
       });
@@ -1121,7 +1143,7 @@ test("R1-06: canonical result order also drives written fixtures, teams and sync
           providerRemainingAfter: 90,
         },
       ]);
-      const result = await harness.modules.ingest.ingestMatchSync(payload, {
+      const result = await ingestAt(database, payload, {
         governance: governance(),
         now: () => "2026-08-17T00:01:00.000Z",
       });
@@ -1196,7 +1218,7 @@ test("R2-01 (P1-03): a governed partial commit binds the runId to its digest and
     const payloadA = manyApiFixturesPayload({
       runId,
       quota: [envelope],
-      count: 60,
+      count: 80,
       startId: 9300,
     });
     const payloadB = manyApiFixturesPayload({
@@ -1216,7 +1238,7 @@ test("R2-01 (P1-03): a governed partial commit binds the runId to its digest and
     };
     try {
       await assert.rejects(
-        harness.modules.ingest.ingestMatchSync(payloadA, {
+        ingestAt(database, payloadA, {
           governance: governance(),
           now: () => "2026-08-17T00:01:00.000Z",
         }),
@@ -1227,7 +1249,10 @@ test("R2-01 (P1-03): a governed partial commit binds the runId to its digest and
     }
 
     const partialFixtures = countRows(database.sqlite, "fixtures");
-    assert.ok(partialFixtures > 0 && partialFixtures < 60, "expected a partial fixture chunk");
+    assert.ok(
+      partialFixtures > 0 && partialFixtures < 80,
+      `expected a partial fixture chunk, got ${partialFixtures}`,
+    );
     assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 0);
     assert.equal(countRows(database.sqlite, "competition_sync_state"), 0);
 
@@ -1235,7 +1260,7 @@ test("R2-01 (P1-03): a governed partial commit binds the runId to its digest and
     // business payload. The retained run binding must reject it even after
     // the original attempt failed and its lease is no longer live.
     await assert.rejects(
-      harness.modules.ingest.ingestMatchSync(payloadB, {
+      ingestAt(database, payloadB, {
         governance: governance(),
         now: () => "2026-08-17T00:05:00.000Z",
       }),
@@ -1255,13 +1280,13 @@ test("R2-01 (P1-03): a governed partial commit binds the runId to its digest and
 
     // The original digest is recoverable: a retry is not a replay (no run row
     // committed yet) and safely completes the partial work.
-    const retry = await harness.modules.ingest.ingestMatchSync(payloadA, {
+    const retry = await ingestAt(database, payloadA, {
       governance: governance(),
       now: () => "2026-08-17T00:06:00.000Z",
     });
     assert.equal(retry.replayed, undefined);
     assert.equal(retry.runId, runId);
-    assert.equal(countRows(database.sqlite, "fixtures"), 60);
+    assert.equal(countRows(database.sqlite, "fixtures"), 80);
     assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 1);
     assert.equal(runRow(database, runId).payload_digest, digestA);
     assert.equal(
@@ -1306,7 +1331,7 @@ test("R2-02 (P1-03): an expired partial run lease blocks another payload and iso
       return false;
     };
 
-    const a1Promise = harness.modules.ingest.ingestMatchSync(payloadA, {
+    const a1Promise = ingestAt(database, payloadA, {
       governance: governance(),
       now: () => now,
     });
@@ -1320,7 +1345,7 @@ test("R2-02 (P1-03): an expired partial run lease blocks another payload and iso
       now = "2026-08-17T00:30:00.000Z";
 
       await assert.rejects(
-        harness.modules.ingest.ingestMatchSync(payloadB, {
+        ingestAt(database, payloadB, {
           governance: governance(),
           now: () => now,
         }),
@@ -1333,7 +1358,7 @@ test("R2-02 (P1-03): an expired partial run lease blocks another payload and iso
       assert.equal(binding[0].owner_token, digestA);
 
       // The same payload can take over the expired binding and complete.
-      const recovered = await harness.modules.ingest.ingestMatchSync(payloadA, {
+      const recovered = await ingestAt(database, payloadA, {
         governance: governance(),
         now: () => now,
       });
@@ -1388,7 +1413,7 @@ test("R2-03 (P1-04): a governed football-data-only tail failure rolls back run a
     };
     try {
       await assert.rejects(
-        harness.modules.ingest.ingestMatchSync(payloadA, {
+        ingestAt(database, payloadA, {
           governance: governance(),
           now: () => "2026-08-17T00:01:00.000Z",
         }),
@@ -1415,7 +1440,7 @@ test("R2-03 (P1-04): a governed football-data-only tail failure rolls back run a
     assert.equal(binding[0].owner_token, digestA);
 
     await assert.rejects(
-      harness.modules.ingest.ingestMatchSync(payloadB, {
+      ingestAt(database, payloadB, {
         governance: governance(),
         now: () => "2026-08-17T00:02:00.000Z",
       }),
@@ -1425,7 +1450,7 @@ test("R2-03 (P1-04): a governed football-data-only tail failure rolls back run a
     assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 0);
 
     // The failed tail must not turn the retry into a false replay.
-    const retry = await harness.modules.ingest.ingestMatchSync(payloadA, {
+    const retry = await ingestAt(database, payloadA, {
       governance: governance(),
       now: () => "2026-08-17T00:03:00.000Z",
     });
@@ -1483,7 +1508,7 @@ async function seededPartialRun(database, {
   };
   try {
     await assert.rejects(
-      harness.modules.ingest.ingestMatchSync(payloadA, {
+      ingestAt(database, payloadA, {
         governance: governance(),
         now: () => "2026-08-17T00:01:00.000Z",
       }),
@@ -1493,7 +1518,10 @@ async function seededPartialRun(database, {
     database.d1.beforeStatement = null;
   }
   const partialFixtures = countRows(database.sqlite, "fixtures");
-  assert.ok(partialFixtures > 0 && partialFixtures < count, "expected a partial fixture chunk");
+  assert.ok(
+    partialFixtures > 0 && partialFixtures < count,
+    `expected a partial fixture chunk, got ${partialFixtures} of ${count}`,
+  );
   assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 0);
   const binding = runLeaseRows(database, runId);
   assert.equal(binding.length, 1);
@@ -1530,7 +1558,7 @@ test("R3-01 (P1-03): a same-digest retry that fails before its first batch keeps
       runId,
       ownerToken: "owner_r3_retry",
       reservationId: "qr_r3_retry",
-      count: 60,
+      count: 80,
       startId: 9600,
     });
     const digestA = await digestOf(payloadA);
@@ -1551,7 +1579,7 @@ test("R3-01 (P1-03): a same-digest retry that fails before its first batch keeps
     };
     try {
       await assert.rejects(
-        harness.modules.ingest.ingestMatchSync(payloadA, {
+        ingestAt(database, payloadA, {
           governance: governance(),
           now: () => "2026-08-17T00:02:00.000Z",
         }),
@@ -1570,7 +1598,7 @@ test("R3-01 (P1-03): a same-digest retry that fails before its first batch keeps
 
     // B, with a different digest, must still be refused.
     await assert.rejects(
-      harness.modules.ingest.ingestMatchSync(payloadB, {
+      ingestAt(database, payloadB, {
         governance: governance(),
         now: () => "2026-08-17T00:03:00.000Z",
       }),
@@ -1581,13 +1609,13 @@ test("R3-01 (P1-03): a same-digest retry that fails before its first batch keeps
     assert.equal(runLeaseRows(database, runId)[0].owner_token, digestA);
 
     // The same digest completes, and is not reported as a replay.
-    const completed = await harness.modules.ingest.ingestMatchSync(payloadA, {
+    const completed = await ingestAt(database, payloadA, {
       governance: governance(),
       now: () => "2026-08-17T00:04:00.000Z",
     });
     assert.equal(completed.replayed, undefined);
     assert.equal(completed.runId, runId);
-    assertCompletedBinding(database, runId, digestA, 60);
+    assertCompletedBinding(database, runId, digestA, 80);
   }, LEDGER_MIGRATIONS);
 });
 
@@ -1598,7 +1626,7 @@ test("R3-02 (P1-03): a committed batch whose caller loses the acknowledgement ke
       runId,
       ownerToken: "owner_r3_lost_ack",
       reservationId: "qr_r3_lost_ack",
-      count: 60,
+      count: 80,
       startId: 9900,
     });
     const digestA = await digestOf(payloadA);
@@ -1628,7 +1656,7 @@ test("R3-02 (P1-03): a committed batch whose caller loses the acknowledgement ke
     };
     try {
       await assert.rejects(
-        harness.modules.ingest.ingestMatchSync(payloadA, {
+        ingestAt(database, payloadA, {
           governance: governance(),
           now: () => "2026-08-17T00:02:00.000Z",
         }),
@@ -1646,7 +1674,7 @@ test("R3-02 (P1-03): a committed batch whose caller loses the acknowledgement ke
     assert.equal(retained[0].expires_at, "1970-01-01T00:00:00.000Z");
 
     await assert.rejects(
-      harness.modules.ingest.ingestMatchSync(payloadB, {
+      ingestAt(database, payloadB, {
         governance: governance(),
         now: () => "2026-08-17T00:03:00.000Z",
       }),
@@ -1654,11 +1682,11 @@ test("R3-02 (P1-03): a committed batch whose caller loses the acknowledgement ke
     );
     assert.equal(runLeaseRows(database, runId)[0].owner_token, digestA);
 
-    const completed = await harness.modules.ingest.ingestMatchSync(payloadA, {
+    const completed = await ingestAt(database, payloadA, {
       governance: governance(),
       now: () => "2026-08-17T00:04:00.000Z",
     });
     assert.equal(completed.replayed, undefined);
-    assertCompletedBinding(database, runId, digestA, 60);
+    assertCompletedBinding(database, runId, digestA, 80);
   }, LEDGER_MIGRATIONS);
 });

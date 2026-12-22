@@ -529,8 +529,7 @@ async function ingestMatchSyncWithLease(
   setRunLease: (lease: IngestRunLease) => void,
 ) {
   // Fixture and run timestamps keep using the canonical payload instant; the
-  // ledger settlement uses a live clock read immediately before the final batch
-  // (G-06), never the payload.
+  // ledger uses the database clock inside the guarded tail, never the payload.
   const now = payload.completedAt;
   const runId = payload.runId ?? `fixture_sync_${crypto.randomUUID()}`;
   const statements: D1PreparedStatement[] = [];
@@ -1469,16 +1468,14 @@ async function ingestMatchSyncWithLease(
 
   let settlementPlan: QuotaSettlementBatchPlan | null = null;
   if (settlementPayloadDigest && payload.quota) {
-    // Read the live clock at the operation, after the fixture statements are
-    // prepared but before any write: the lease epoch must still be live at the
-    // moment the batch settles, not at request start (G-06).
-    const settlementNow = options.now?.() ?? new Date().toISOString();
+    // This timestamp is only a preflight lower bound. Fixture chunks and
+    // queueing can outlive the lease before D1 executes the guarded tail.
     const prepared = await prepareQuotaSettlement({
       runId,
       payloadDigest: settlementPayloadDigest,
       envelopes: payload.quota,
       database,
-      now: settlementNow,
+      now: options.now?.() ?? new Date().toISOString(),
     });
     if (!prepared.ok) {
       throw new MatchIngestError(prepared.code, prepared.status, prepared.message);

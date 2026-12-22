@@ -43,6 +43,13 @@
       "when": 1797141678252,
       "tag": "0005_match_quota_ledger",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797232704631,
+      "tag": "0006_news_observations",
+      "breakpoints": true
     }
   ]
 }

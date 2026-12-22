@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  type AnySQLiteColumn,
   check,
   foreignKey,
   index,
@@ -27,6 +28,8 @@ export const rawPosts = sqliteTable(
     createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
     contentHash: text("content_hash"),
     currentRevisionId: text("current_revision_id"),
+    currentObservationId: text("current_observation_id").references((): AnySQLiteColumn => rawPostObservations.observationId),
+    lastFetchId: text("last_fetch_id"),
     unavailableAt: text("unavailable_at"),
   },
   (table) => [
@@ -75,12 +78,32 @@ export const rawPostRevisions = sqliteTable(
   ],
 );
 
+export const rawPostObservations = sqliteTable(
+  "raw_post_observations",
+  {
+    observationId: text("observation_id").primaryKey(),
+    rawPostId: text("raw_post_id").notNull().references(() => rawPosts.rawPostId),
+    revisionId: text("revision_id").notNull().references(() => rawPostRevisions.revisionId),
+    seq: integer("seq").notNull(),
+    operationId: text("operation_id").notNull(),
+    kind: text("kind").notNull(),
+    observedAt: text("observed_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("observation_post_seq").on(t.rawPostId, t.seq),
+    uniqueIndex("observation_post_operation").on(t.rawPostId, t.operationId),
+    check("observation_seq_positive", sql`${t.seq} > 0 AND typeof(${t.seq}) = 'integer'`),
+    check("observation_kind", sql`${t.kind} IN ('baseline','content','unavailable','withdrawn','revoked','restored')`),
+  ],
+);
+
 export const processingRuns = sqliteTable(
   "processing_runs",
   {
     runId: text("run_id").primaryKey(),
     rawPostId: text("raw_post_id").notNull().references(() => rawPosts.rawPostId),
     revisionId: text("revision_id").notNull().references(() => rawPostRevisions.revisionId),
+    inputObservationId: text("input_observation_id").references(() => rawPostObservations.observationId),
     inputContentHash: text("input_content_hash").notNull(),
     pipelineVersion: text("pipeline_version").notNull(),
     provider: text("provider").notNull(),
@@ -118,6 +141,7 @@ export const sourceAssertions = sqliteTable(
     rawPostId: text("raw_post_id").notNull().references(() => rawPosts.rawPostId),
     revisionId: text("revision_id").notNull().references(() => rawPostRevisions.revisionId),
     source: text("source").notNull(),
+    observationId: text("observation_id").references(() => rawPostObservations.observationId),
     assertionType: text("assertion_type").notNull(),
     subjectText: text("subject_text").notNull(),
     predicate: text("predicate").notNull(),
@@ -131,6 +155,7 @@ export const sourceAssertions = sqliteTable(
     updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
   },
   (table) => [
+    index("assertions_observation_status").on(table.observationId, table.assertionStatus),
     index("source_assertions_revision_idx").on(table.revisionId),
     index("source_assertions_status_idx").on(table.assertionStatus),
     check(
@@ -145,6 +170,7 @@ export const assertionStatusHistory = sqliteTable(
   {
     historyId: text("history_id").primaryKey(),
     assertionId: text("assertion_id").notNull().references(() => sourceAssertions.assertionId),
+    causeObservationId: text("cause_observation_id").references(() => rawPostObservations.observationId),
     previousStatus: text("previous_status"),
     nextStatus: text("next_status").notNull(),
     reason: text("reason").notNull(),
