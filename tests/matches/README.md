@@ -218,6 +218,8 @@ read against it. It covers:
 | A9 | A larger governed payload racing a smaller one on the same `runId` conflicts (`run_conflict`, 409) before any fixture chunk, run, state or ledger change. |
 | A10 | The same quota envelope with a different business payload on the same `runId` is a conflict, never a false replay. |
 | A11 | A historical `payload_digest IS NULL` row is never a replay and is never backfilled. |
+| A12 | A partial governed run keeps a run-id/digest binding after a failed tail; a different payload is `run_conflict`, the same digest resumes and completes. |
+| A13 | A governed football-data-only tail failure rolls back the run row and all sync state together; the failed tail is not a replay and the same digest retries safely. |
 
 The failure injection replaces one statement inside a real D1 batch with invalid
 SQL, so the rollback is workerd's own, not the harness's. Tests assert
@@ -272,7 +274,14 @@ mock provider router and injected clocks. They are not production acceptance.
   a conflict rather than a false replay, historical `payload_digest IS NULL`
   stays a conflict, and canonical result/tag ordering drives the digest,
   actual fixture/team/sync-state writes and `error_summary` truncation
-  identically. Every replay exit re-checks the whole-payload digest.
+  identically. Every replay exit re-checks the whole-payload digest. R2-01�VR2-03
+  (independent review): a partial governed or football-data-only commit keeps
+  the run-id/digest binding (expired on controlled failure, or naturally after
+  a worker interruption) so another digest is `run_conflict` while the same
+  digest can safely resume; stale owners stay fenced out; and a governed
+  football-data-only run commits its run row and complete sync state in one
+  atomic tail, so a tail failure is never reported as a replay and a legal
+  retry converges. Ungoverned legacy chunking is unchanged.
 * `behavior/catalog-cache.test.mjs` — CACHE-01–CACHE-08: valid-until expiry
   (UTC day end), digest tamper and future/cross-day rejection, best-effort
   runtime cache, hit skipping `/leagues` while still running claim, budget,

@@ -91,6 +91,13 @@ type IngestRunLease = {
   ownerToken: string;
   acquiredAt: string;
   expiresAt: string;
+  /**
+   * P1-03: a controlled failure after at least one committed head chunk keeps
+   * the row as a durable run-id/digest binding. The row is expired (no live
+   * owner) so the same digest can resume immediately, while another digest is
+   * rejected. A successful run clears this flag and deletes the row.
+   */
+  keepOnFailure?: boolean;
 };
 
 type RunLeaseRow = {
@@ -100,15 +107,21 @@ type RunLeaseRow = {
 };
 
 /**
- * P1-01: a per-run fence in the existing `pipeline_leases` table. The lease
- * name is scoped to one run id and the owner token is the whole-payload
+ * P1-01/P1-03: a per-run fence in the existing `pipeline_leases` table. The
+ * lease name is scoped to one run id and the owner token is the whole-payload
  * digest, so two different payloads under one run id can never both write
  * fixture chunks. `acquired_at` is the fencing epoch returned by the atomic
  * acquire and is checked on every batch.
+ *
+ * An expired row is a durable binding, not a free slot: only the same digest
+ * may take it over. A different digest is a conflict even after the owner
+ * crashed or its lease lapsed, because the run may already have committed a
+ * fixture chunk.
  */
 const RUN_LEASE_PREFIX = "matches-ingest-run:";
 const RUN_LEASE_WAIT_MS = 10_000;
 const RUN_LEASE_POLL_MS = 10;
+const RUN_LEASE_RETIRED_AT = "1970-01-01T00:00:00.000Z";
 
 function runLeaseName(runId: string): string {
   return `${RUN_LEASE_PREFIX}${runId}`;
@@ -160,6 +173,7 @@ async function acquireRunLeaseRow(
           + ? / 86400000.0
       )
     WHERE pipeline_leases.expires_at <= ?
+      AND pipeline_leases.owner_token = excluded.owner_token
     RETURNING owner_token, acquired_at, expires_at
   `).bind(
     leaseName,
@@ -186,6 +200,28 @@ async function releaseRunLease(
     DELETE FROM pipeline_leases
     WHERE lease_name = ? AND owner_token = ? AND acquired_at = ?
   `).bind(lease.leaseName, lease.ownerToken, lease.acquiredAt).run();
+}
+
+/**
+ * P1-03: stop this attempt from writing again but keep the run-id/digest row
+ * as evidence that a fixture chunk may already be committed. The guarded
+ * owner/epoch predicate means a successor that already took over (or finished
+ * and deleted the row) is never touched.
+ */
+async function retireRunLeaseBinding(
+  database: D1Database,
+  lease: IngestRunLease,
+): Promise<void> {
+  await database.prepare(`
+    UPDATE pipeline_leases
+    SET expires_at = ?
+    WHERE lease_name = ? AND owner_token = ? AND acquired_at = ?
+  `).bind(
+    RUN_LEASE_RETIRED_AT,
+    lease.leaseName,
+    lease.ownerToken,
+    lease.acquiredAt,
+  ).run();
 }
 
 function runLeaseAssertionStatement(
@@ -251,12 +287,14 @@ async function runBatches(
   database: D1Database,
   statements: D1PreparedStatement[],
   guard?: BatchGuard,
+  onCommit?: () => void,
 ) {
   const guardCount = guard ? 1 : 0;
   const chunkSize = 75 - guardCount;
   for (let index = 0; index < statements.length; index += chunkSize) {
     const batch = statements.slice(index, index + chunkSize);
     await database.batch(guard ? [guard(), ...batch] : batch);
+    onCommit?.();
   }
 }
 
@@ -274,6 +312,7 @@ async function runBatchesWithTail(
   head: D1PreparedStatement[],
   tail: D1PreparedStatement[],
   guard?: BatchGuard,
+  onCommit?: () => void,
 ): Promise<{
   finalResults: D1Result<Record<string, unknown>>[];
   tailOffset: number;
@@ -281,11 +320,12 @@ async function runBatchesWithTail(
   const guardCount = guard ? 1 : 0;
   assertTailFits(tail.length + guardCount);
   if (tail.length === 0) {
-    await runBatches(database, head, guard);
+    await runBatches(database, head, guard, onCommit);
     return { finalResults: [], tailOffset: 0 };
   }
   if (head.length === 0) {
     const finalResults = await database.batch(guard ? [guard(), ...tail] : tail);
+    onCommit?.();
     return { finalResults, tailOffset: guardCount };
   }
   const chunk = 75 - tail.length - guardCount;
@@ -300,6 +340,7 @@ async function runBatchesWithTail(
   while (head.length - index > chunk) {
     const batch = head.slice(index, index + chunk);
     await database.batch(guard ? [guard(), ...batch] : batch);
+    onCommit?.();
     index += chunk;
   }
   const remainingHead = head.slice(index);
@@ -307,6 +348,7 @@ async function runBatchesWithTail(
   const finalResults = await database.batch(
     guard ? [guard(), ...finalBatch] : finalBatch,
   );
+  onCommit?.();
   return { finalResults, tailOffset: remainingHead.length + guardCount };
 }
 
@@ -448,13 +490,20 @@ export async function ingestMatchSync(
   options: IngestMatchSyncOptions = {},
 ) {
   const database = await getD1();
-  let runLease: IngestRunLease | null = null;
+  const leaseRef: { current: IngestRunLease | null } = { current: null };
   try {
     return await ingestMatchSyncWithLease(database, payload, options, (lease) => {
-      runLease = lease;
+      leaseRef.current = lease;
     });
   } finally {
-    if (runLease) await releaseRunLease(database, runLease);
+    const runLease = leaseRef.current;
+    if (runLease) {
+      if (runLease.keepOnFailure) {
+        await retireRunLeaseBinding(database, runLease);
+      } else {
+        await releaseRunLease(database, runLease);
+      }
+    }
   }
 }
 
@@ -633,6 +682,12 @@ async function ingestMatchSyncWithLease(
           await delay(RUN_LEASE_POLL_MS);
           continue;
         }
+        // P1-03: the row may be expired, but it still binds the run id to the
+        // digest that could have committed a fixture chunk. Only that digest
+        // may take it over; anything else is a conflict, never a new run.
+        if (live && live.owner_token !== runDigest) {
+          throw runConflictError();
+        }
         if (Date.now() >= deadline) {
           throw new MatchIngestError(
             "quota_store_unavailable",
@@ -659,6 +714,15 @@ async function ingestMatchSyncWithLease(
   const batchGuard: BatchGuard | undefined = runLease
     ? () => runLeaseAssertionStatement(database, runLease as IngestRunLease, runLeaseNow(options))
     : undefined;
+  // P1-03: only a batch that actually committed can have left partial rows
+  // behind. Keep the binding on failure; clear it once the run row committed
+  // successfully (the row itself is then the durable replay/conflict record).
+  const observeCommittedBatch = () => {
+    if (runLease) runLease.keepOnFailure = true;
+  };
+  const markRunCommitted = () => {
+    if (runLease) runLease.keepOnFailure = false;
+  };
 
   for (const competition of COMPETITIONS) {
     statements.push(
@@ -1454,7 +1518,13 @@ async function ingestMatchSyncWithLease(
     // tail back if any envelope is partial or raced.
     tail.push(...settlementPlan.statements);
     try {
-      finalResults = await runBatchesWithTail(database, statements, tail, batchGuard);
+      finalResults = await runBatchesWithTail(
+        database,
+        statements,
+        tail,
+        batchGuard,
+        observeCommittedBatch,
+      );
     } catch (error) {
       // Per-run ownership assertion failure: classify before it can be
       // mistaken for a quota settlement failure.
@@ -1480,6 +1550,7 @@ async function ingestMatchSyncWithLease(
       }
       throw error;
     }
+    markRunCommitted();
     const settlement: QuotaSettlementResult = settlementPlan.interpret(
       finalResults.finalResults.slice(
         finalResults.tailOffset + bookkeepingTailLength,
@@ -1490,6 +1561,36 @@ async function ingestMatchSyncWithLease(
       // here, never report the run as successful.
       throw new MatchIngestError(settlement.code, settlement.status, settlement.message);
     }
+  } else if (governed) {
+    // P1-04: a governed football-data-only run has no quota settlement, but it
+    // still owns a run row and the full per-competition sync state. Reserve
+    // that whole tail for one final batch so a failure cannot commit the run
+    // row without the state (which would later look like a legal replay).
+    const tail = statements.splice(bookkeepingStart);
+    try {
+      await runBatchesWithTail(
+        database,
+        statements,
+        tail,
+        batchGuard,
+        observeCommittedBatch,
+      );
+    } catch (error) {
+      const leaseFailure = await classifyRunLeaseFailure(error);
+      if (leaseFailure) throw leaseFailure;
+      const raced = await inspectCommittedRun();
+      if (raced === "replay") return replaySummary(database, payload, runId);
+      if (
+        raced === "conflict" &&
+        /UNIQUE constraint failed: fixture_sync_runs\.run_id/.test(
+          error instanceof Error ? error.message : String(error),
+        )
+      ) {
+        throw runConflictError();
+      }
+      throw error;
+    }
+    markRunCommitted();
   } else {
     // Ungoverned baseline path: preserve the historical 75-statement chunking
     // exactly (governance is off by default and the ledger is not involved).

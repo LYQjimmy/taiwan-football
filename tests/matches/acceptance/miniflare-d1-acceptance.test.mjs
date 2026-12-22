@@ -18,6 +18,8 @@
 //   A9  parallel different payloads on one run id: conflict writes nothing
 //   A10 same quota envelope with different business payload: no false replay
 //   A11 historical payload_digest NULL is never a replay and is not backfilled
+//   A12 a partial governed run binds the run id to its digest on real D1
+//   A13 a governed football-data-only tail is atomic and retries without replay
 //
 // Nothing here enables governance in production, calls a provider, or changes a
 // migration. Governance is enabled only through the runtime env of the test.
@@ -1138,6 +1140,228 @@ test("A11: a historical payload_digest NULL row rejects the same governed run id
     assert.equal(row.status, "succeeded");
     assert.equal(await database.count("fixture_sync_runs"), 1);
     assert.equal(await database.count("fixtures"), 0);
+    assert.equal(
+      (await database.all(
+        "SELECT lease_name FROM pipeline_leases WHERE lease_name = ?",
+        `matches-ingest-run:${runId}`,
+      )).length,
+      0,
+    );
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* A12 �X partial governed run retains its run-id/digest binding               */
+/* -------------------------------------------------------------------------- */
+
+test("A12: a partial governed run keeps its digest binding, rejects another payload and resumes on real D1", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const governance = acceptGovernance();
+    const runId = "run_accept_r2_binding";
+    const envelope = await acceptClaim(database, {
+      ownerToken: "owner_accept_r2_binding",
+      reservationId: "qr_accept_r2_binding",
+    });
+    const payloadA = acceptGovernedPayload({
+      runId,
+      quota: [envelope],
+      results: acceptResults(
+        "api_football",
+        Array.from({ length: 60 }, (_, index) =>
+          acceptApiFixture({ id: 9300 + index, offset: index })
+        ),
+      ),
+    });
+    const payloadB = acceptGovernedPayload({
+      runId,
+      quota: [envelope],
+      results: acceptResults(
+        "api_football",
+        Array.from({ length: 5 }, (_, index) =>
+          acceptApiFixture({ id: 9500 + index, offset: index })
+        ),
+      ),
+    });
+    const digestA = await acceptDigest(payloadA);
+    assert.notEqual(digestA, await acceptDigest(payloadB));
+
+    database.d1.beforeBatch = async (list) => {
+      const runInsert = list.find((statement) =>
+        statement.sql.includes("INSERT INTO fixture_sync_runs")
+      );
+      if (!runInsert) return false;
+      runInsert.poisonSql = INJECTED_FAILURE_SQL;
+      return true;
+    };
+    try {
+      await assert.rejects(
+        harness.modules.ingest.ingestMatchSync(payloadA, {
+          governance,
+          now: () => "2026-08-17T00:01:00.000Z",
+        }),
+        /__miniflare_injected_failure__|no such table/i,
+      );
+    } finally {
+      database.d1.beforeBatch = null;
+    }
+
+    const partialFixtures = await database.count("fixtures");
+    assert.ok(partialFixtures > 0 && partialFixtures < 60, "expected a partial fixture chunk");
+    assert.equal(await database.count("fixture_sync_runs"), 0);
+    assert.equal(await database.count("competition_sync_state"), 0);
+    const binding = await database.all(
+      "SELECT owner_token, expires_at FROM pipeline_leases WHERE lease_name = ?",
+      `matches-ingest-run:${runId}`,
+    );
+    assert.equal(binding.length, 1);
+    assert.equal(binding[0].owner_token, digestA);
+    assert.equal(binding[0].expires_at, "1970-01-01T00:00:00.000Z");
+
+    await assert.rejects(
+      harness.modules.ingest.ingestMatchSync(payloadB, {
+        governance,
+        now: () => "2026-08-17T00:05:00.000Z",
+      }),
+      (error) => error.code === "run_conflict" && error.status === 409,
+    );
+    assert.equal(await database.count("fixtures"), partialFixtures);
+    assert.equal(await database.count("fixture_sync_runs"), 0);
+    assert.equal(
+      (await database.all(
+        "SELECT fixture_id FROM fixtures WHERE api_football_fixture_id = ?",
+        "9500",
+      )).length,
+      0,
+    );
+
+    const retry = await harness.modules.ingest.ingestMatchSync(payloadA, {
+      governance,
+      now: () => "2026-08-17T00:06:00.000Z",
+    });
+    assert.equal(retry.replayed, undefined);
+    assert.equal(await database.count("fixtures"), 60);
+    assert.equal(await database.count("fixture_sync_runs"), 1);
+    assert.equal((await runRow(database, runId)).payload_digest, digestA);
+    assert.equal(
+      (await competitionState(database, "cmp_premier_league")).last_attempt_status,
+      "succeeded",
+    );
+    const ledger = await ledgerRow(database, "2026-08-17");
+    assert.equal(ledger.used, 1);
+    assert.equal(ledger.reserved, 0);
+    assert.equal(
+      (await database.all(
+        "SELECT lease_name FROM pipeline_leases WHERE lease_name = ?",
+        `matches-ingest-run:${runId}`,
+      )).length,
+      0,
+    );
+  }, LEDGER_MIGRATIONS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* A13 �X governed football-data-only tail atomicity                          */
+/* -------------------------------------------------------------------------- */
+
+test("A13: a governed football-data-only tail failure rolls back run and state together and retries on real D1", async () => {
+  await withMiniflareDatabase(async (database) => {
+    const governance = acceptGovernance();
+    const runId = "run_accept_r2_fd_tail";
+    // 20 fixtures put the run row at the end of the first 75-statement chunk
+    // and the sync state in the next chunk before the fix.
+    const payloadA = acceptGovernedPayload({
+      runId,
+      quota: undefined,
+      provider: "football_data",
+      results: acceptResults(
+        "football_data",
+        Array.from({ length: 20 }, (_, index) =>
+          acceptApiFixture({
+            id: 9700 + index,
+            provider: "football_data",
+            offset: index,
+          })
+        ),
+      ),
+    });
+    const payloadB = acceptGovernedPayload({
+      runId,
+      quota: undefined,
+      provider: "football_data",
+      results: acceptResults(
+        "football_data",
+        Array.from({ length: 5 }, (_, index) =>
+          acceptApiFixture({
+            id: 9800 + index,
+            provider: "football_data",
+            offset: index,
+          })
+        ),
+      ),
+    });
+    const digestA = await acceptDigest(payloadA);
+    assert.notEqual(digestA, await acceptDigest(payloadB));
+
+    database.d1.beforeBatch = async (list) => {
+      const stateInsert = list.find((statement) =>
+        statement.sql.includes("INSERT INTO competition_sync_state")
+      );
+      if (!stateInsert) return false;
+      stateInsert.poisonSql = INJECTED_FAILURE_SQL;
+      return true;
+    };
+    try {
+      await assert.rejects(
+        harness.modules.ingest.ingestMatchSync(payloadA, {
+          governance,
+          now: () => "2026-08-17T00:01:00.000Z",
+        }),
+        /__miniflare_injected_failure__|no such table/i,
+      );
+    } finally {
+      database.d1.beforeBatch = null;
+    }
+
+    const partialFixtures = await database.count("fixtures");
+    assert.ok(partialFixtures > 0 && partialFixtures < 20, "expected a partial fixture chunk");
+    assert.equal(
+      await database.count("fixture_sync_runs"),
+      0,
+      "the run row must roll back with the failed sync state",
+    );
+    assert.equal(
+      await database.count("competition_sync_state"),
+      0,
+      "the sync state must not commit without the run row",
+    );
+    const binding = await database.all(
+      "SELECT owner_token FROM pipeline_leases WHERE lease_name = ?",
+      `matches-ingest-run:${runId}`,
+    );
+    assert.equal(binding.length, 1);
+    assert.equal(binding[0].owner_token, digestA);
+
+    await assert.rejects(
+      harness.modules.ingest.ingestMatchSync(payloadB, {
+        governance,
+        now: () => "2026-08-17T00:02:00.000Z",
+      }),
+      (error) => error.code === "run_conflict" && error.status === 409,
+    );
+    assert.equal(await database.count("fixtures"), partialFixtures);
+    assert.equal(await database.count("fixture_sync_runs"), 0);
+
+    const retry = await harness.modules.ingest.ingestMatchSync(payloadA, {
+      governance,
+      now: () => "2026-08-17T00:03:00.000Z",
+    });
+    assert.equal(retry.replayed, undefined);
+    assert.equal(await database.count("fixtures"), 20);
+    assert.equal(await database.count("fixture_sync_runs"), 1);
+    assert.equal((await runRow(database, runId)).payload_digest, digestA);
+    const state = await competitionState(database, "cmp_premier_league");
+    assert.equal(state.last_attempt_status, "succeeded");
+    assert.equal(state.last_data_received_at, "2026-08-17T00:01:00.000Z");
     assert.equal(
       (await database.all(
         "SELECT lease_name FROM pipeline_leases WHERE lease_name = ?",

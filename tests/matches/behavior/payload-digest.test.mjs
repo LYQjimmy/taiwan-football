@@ -1170,3 +1170,275 @@ test("R1-06: canonical result order also drives written fixtures, teams and sync
   assert.equal(forwardCapture.fixtures[0].round, "Premier Round 2");
   assert.deepEqual(JSON.parse(forwardCapture.run.error_summary), ["a_tag", "z_tag"]);
 });
+
+/* -------------------------------------------------------------------------- */
+/* R2 — durable run binding and football-data-only tail atomicity             */
+/* -------------------------------------------------------------------------- */
+
+test("R2-01 (P1-03): a governed partial commit binds the runId to its digest and rejects another payload", async () => {
+  await withDatabase(async (database) => {
+    const runId = "run_r2_partial_quota";
+    const grant = await claim(
+      harness.modules,
+      database,
+      "2026-08-17",
+      "owner_r2_partial",
+      "catalog",
+      { reservationId: "qr_r2_partial" },
+    );
+    const envelope = {
+      reservationId: grant.reservationId,
+      ownerToken: "owner_r2_partial",
+      quotaDay: "2026-08-17",
+      consumed: 1,
+      providerRemainingAfter: 90,
+    };
+    const payloadA = manyApiFixturesPayload({
+      runId,
+      quota: [envelope],
+      count: 60,
+      startId: 9300,
+    });
+    const payloadB = manyApiFixturesPayload({
+      runId,
+      quota: [envelope],
+      count: 5,
+      startId: 9500,
+    });
+    const digestA = await digestOf(payloadA);
+    assert.notEqual(digestA, await digestOf(payloadB));
+
+    database.d1.beforeStatement = (_index, statement) => {
+      if (statement.sql.includes("INSERT INTO fixture_sync_runs")) {
+        throw new Error("injected_tail_failure");
+      }
+      return false;
+    };
+    try {
+      await assert.rejects(
+        harness.modules.ingest.ingestMatchSync(payloadA, {
+          governance: governance(),
+          now: () => "2026-08-17T00:01:00.000Z",
+        }),
+        /injected_tail_failure/,
+      );
+    } finally {
+      database.d1.beforeStatement = null;
+    }
+
+    const partialFixtures = countRows(database.sqlite, "fixtures");
+    assert.ok(partialFixtures > 0 && partialFixtures < 60, "expected a partial fixture chunk");
+    assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 0);
+    assert.equal(countRows(database.sqlite, "competition_sync_state"), 0);
+
+    // B has the same quota envelope (same settlement digest) but a different
+    // business payload. The retained run binding must reject it even after
+    // the original attempt failed and its lease is no longer live.
+    await assert.rejects(
+      harness.modules.ingest.ingestMatchSync(payloadB, {
+        governance: governance(),
+        now: () => "2026-08-17T00:05:00.000Z",
+      }),
+      (error) => error.code === "run_conflict" && error.status === 409,
+    );
+    assert.equal(countRows(database.sqlite, "fixtures"), partialFixtures);
+    assert.equal(
+      database.sqlite
+        .prepare("SELECT COUNT(*) AS count FROM fixtures WHERE api_football_fixture_id = '9500'")
+        .get().count,
+      0,
+    );
+    assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 0);
+    const binding = runLeaseRows(database, runId);
+    assert.equal(binding.length, 1);
+    assert.equal(binding[0].owner_token, digestA);
+
+    // The original digest is recoverable: a retry is not a replay (no run row
+    // committed yet) and safely completes the partial work.
+    const retry = await harness.modules.ingest.ingestMatchSync(payloadA, {
+      governance: governance(),
+      now: () => "2026-08-17T00:06:00.000Z",
+    });
+    assert.equal(retry.replayed, undefined);
+    assert.equal(retry.runId, runId);
+    assert.equal(countRows(database.sqlite, "fixtures"), 60);
+    assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 1);
+    assert.equal(runRow(database, runId).payload_digest, digestA);
+    assert.equal(
+      database.sqlite
+        .prepare("SELECT last_attempt_status FROM competition_sync_state WHERE competition_id = 'cmp_premier_league'")
+        .get().last_attempt_status,
+      "succeeded",
+    );
+    assert.equal(reservationRows(database)[0].state, "settled");
+    const ledger = database.sqlite
+      .prepare("SELECT used, reserved FROM quota_ledger WHERE provider = 'api_football' AND quota_day = '2026-08-17'")
+      .get();
+    assert.equal(ledger.used, 1);
+    assert.equal(ledger.reserved, 0);
+    assert.equal(runLeaseRows(database, runId).length, 0);
+  }, LEDGER_MIGRATIONS);
+});
+
+test("R2-02 (P1-03): an expired partial run lease blocks another payload and isolates the stale owner", async () => {
+  await withDatabase(async (database) => {
+    const runId = "run_r2_expired_binding";
+    const payloadA = manyFootballDataFixturesPayload(runId, 46);
+    const payloadB = manyFootballDataFixturesPayload(runId, 5, 9500);
+    const digestA = await digestOf(payloadA);
+    assert.notEqual(digestA, await digestOf(payloadB));
+
+    let now = "2026-08-17T00:01:00.000Z";
+    const paused = deferred();
+    const release = deferred();
+    let fixtureBatches = 0;
+    let triggered = false;
+    database.d1.beforeBatch = async (list) => {
+      if (triggered) return false;
+      if (!list.some((item) => item.sql.includes("INSERT INTO fixtures"))) return false;
+      fixtureBatches += 1;
+      if (fixtureBatches === 2) {
+        triggered = true;
+        paused.resolve();
+        await release.promise;
+        return true;
+      }
+      return false;
+    };
+
+    const a1Promise = harness.modules.ingest.ingestMatchSync(payloadA, {
+      governance: governance(),
+      now: () => now,
+    });
+    try {
+      await withTimeout(paused.promise, "first fixture chunk did not pause the original attempt");
+      const partialFixtures = countRows(database.sqlite, "fixtures");
+      assert.ok(partialFixtures > 0 && partialFixtures < 46, "expected a partial chunk");
+
+      // Advance past the 20-minute lease TTL while A1 is suspended: this is
+      // the lease-expiry / worker-interruption window.
+      now = "2026-08-17T00:30:00.000Z";
+
+      await assert.rejects(
+        harness.modules.ingest.ingestMatchSync(payloadB, {
+          governance: governance(),
+          now: () => now,
+        }),
+        (error) => error.code === "run_conflict" && error.status === 409,
+      );
+      assert.equal(countRows(database.sqlite, "fixtures"), partialFixtures);
+      assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 0);
+      const binding = runLeaseRows(database, runId);
+      assert.equal(binding.length, 1);
+      assert.equal(binding[0].owner_token, digestA);
+
+      // The same payload can take over the expired binding and complete.
+      const recovered = await harness.modules.ingest.ingestMatchSync(payloadA, {
+        governance: governance(),
+        now: () => now,
+      });
+      assert.equal(recovered.replayed, undefined);
+      assert.equal(countRows(database.sqlite, "fixtures"), 46);
+      assert.equal(runRow(database, runId).payload_digest, digestA);
+      const stateBeforeStale = database.sqlite
+        .prepare("SELECT * FROM competition_sync_state WHERE competition_id = 'cmp_premier_league'")
+        .get();
+
+      // Resume the stale owner. Its guarded batch must fail without writing,
+      // even though the same digest now has a committed run row.
+      release.resolve();
+      await assert.rejects(
+        a1Promise,
+        (error) => error.code === "lease_lost" && error.status === 409,
+      );
+      assert.equal(countRows(database.sqlite, "fixtures"), 46);
+      assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 1);
+      assert.equal(runRow(database, runId).payload_digest, digestA);
+      assert.deepEqual(
+        database.sqlite
+          .prepare("SELECT * FROM competition_sync_state WHERE competition_id = 'cmp_premier_league'")
+          .get(),
+        stateBeforeStale,
+      );
+      assert.equal(runLeaseRows(database, runId).length, 0);
+    } finally {
+      release.resolve();
+      database.d1.beforeBatch = null;
+      await a1Promise.catch(() => {});
+    }
+  }, LEDGER_MIGRATIONS);
+});
+
+test("R2-03 (P1-04): a governed football-data-only tail failure rolls back run and sync state together and retries safely", async () => {
+  await withDatabase(async (database) => {
+    const runId = "run_r2_fd_boundary";
+    // 20 football-data fixtures place the run row at the end of the first
+    // 75-statement chunk and the sync state in the next chunk. Before the fix
+    // the failed state write left a committed run row behind.
+    const payloadA = manyFootballDataFixturesPayload(runId, 20);
+    const payloadB = manyFootballDataFixturesPayload(runId, 5, 9500);
+    const digestA = await digestOf(payloadA);
+    assert.notEqual(digestA, await digestOf(payloadB));
+
+    database.d1.beforeStatement = (_index, statement) => {
+      if (statement.sql.includes("INSERT INTO competition_sync_state")) {
+        throw new Error("injected_sync_state_failure");
+      }
+      return false;
+    };
+    try {
+      await assert.rejects(
+        harness.modules.ingest.ingestMatchSync(payloadA, {
+          governance: governance(),
+          now: () => "2026-08-17T00:01:00.000Z",
+        }),
+        /injected_sync_state_failure/,
+      );
+    } finally {
+      database.d1.beforeStatement = null;
+    }
+
+    const partialFixtures = countRows(database.sqlite, "fixtures");
+    assert.ok(partialFixtures > 0 && partialFixtures < 20, "expected a partial fixture chunk");
+    assert.equal(
+      countRows(database.sqlite, "fixture_sync_runs"),
+      0,
+      "the run row must roll back with the failed tail",
+    );
+    assert.equal(
+      countRows(database.sqlite, "competition_sync_state"),
+      0,
+      "no partial sync state may commit without the run row",
+    );
+    const binding = runLeaseRows(database, runId);
+    assert.equal(binding.length, 1);
+    assert.equal(binding[0].owner_token, digestA);
+
+    await assert.rejects(
+      harness.modules.ingest.ingestMatchSync(payloadB, {
+        governance: governance(),
+        now: () => "2026-08-17T00:02:00.000Z",
+      }),
+      (error) => error.code === "run_conflict" && error.status === 409,
+    );
+    assert.equal(countRows(database.sqlite, "fixtures"), partialFixtures);
+    assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 0);
+
+    // The failed tail must not turn the retry into a false replay.
+    const retry = await harness.modules.ingest.ingestMatchSync(payloadA, {
+      governance: governance(),
+      now: () => "2026-08-17T00:03:00.000Z",
+    });
+    assert.equal(retry.replayed, undefined);
+    assert.equal(retry.runId, runId);
+    assert.equal(countRows(database.sqlite, "fixtures"), 20);
+    assert.equal(countRows(database.sqlite, "fixture_sync_runs"), 1);
+    assert.equal(runRow(database, runId).payload_digest, digestA);
+    const state = database.sqlite
+      .prepare("SELECT last_attempt_status, last_data_received_at FROM competition_sync_state WHERE competition_id = 'cmp_premier_league'")
+      .get();
+    assert.equal(state.last_attempt_status, "succeeded");
+    assert.equal(state.last_data_received_at, "2026-08-17T00:01:00.000Z");
+    assert.equal(runLeaseRows(database, runId).length, 0);
+  }, LEDGER_MIGRATIONS);
+});
