@@ -50,6 +50,13 @@
       "when": 1797232704631,
       "tag": "0006_news_observations",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797943267486,
+      "tag": "0007_fixture_sync_run_payload_digest",
+      "breakpoints": true
     }
   ]
 }

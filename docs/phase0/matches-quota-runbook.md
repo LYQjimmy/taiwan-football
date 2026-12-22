@@ -2,7 +2,9 @@
 
 本手冊說明 governed matches pipeline 在**部分寫入**（partial write）、**時間戳
 不一致**與**異常 reservation** 出現時如何辨識、如何恢復，以及應設定哪些告警。
-它只描述既有行為，不新增資料表、migration 或自動修復機制。
+它在既有行為之外，補充 §5.1 的未完成 run digest binding 保留策略與 §9 的
+migration 0007 部署順序、回滾限制及 production readiness 區分；不新增資料表、
+自動修復機制，也不授權任何遠端操作。
 
 適用範圍：`lib/matches/ingest.server.ts` 的 chunk + guarded tail 寫入、
 `lib/matches/quota.server.ts` 的 Claim/Ledger/Settlement，
@@ -216,6 +218,39 @@ live lease。
 `quota_reservations`、把舊日 `reserved` 記到新日、以 provider 總量差額批次釋放，
 都不在現階段允許範圍內。任何未經 settlement 的減少都會讓同一單位被重複使用。
 
+保留與洩漏量記錄策略見
+[`matches-quota-reservation-retention.md`](./matches-quota-reservation-retention.md)；
+該文件只提策略，本輪不實作任何刪除或清理。
+
+### 5.1 未完成 governed run 的 digest binding 保留
+
+受治理的 Ingest 以 `pipeline_leases` 的 `matches-ingest-run:<runId>` 列作為
+run-id 與整包 payload digest 的 durable binding；其 `owner_token` 是整包
+digest，不是一般操作 owner token。只有 `fixture_sync_runs` 已存在該 `run_id`
+的 committed run row（成功或 replay／conflict 的終止狀態）時，程式才會釋放
+該列。
+
+若 run 尚未完成（例如先前 fixture chunk 已 commit、但 guarded tail 失敗、
+回應 acknowledgment 遺失或 Worker 中斷），程式會保留該列並把 `expires_at`
+設為 `1970-01-01T00:00:00.000Z`，讓它不再是 live lease，但仍是未完成 run 的
+durable binding。後續只有相同 digest 可以 takeover 這個已過期的 binding 並
+安全收斂；不同 digest 一律得到 `run_conflict`／409，且在取得 binding 前不得
+寫入任何 fixture 或 run row。反覆失敗（包含在第一個 batch 前就失敗，或 batch
+已 commit 但 acknowledgement 遺失）也必須保留原有 binding，不能用失敗清理將它
+抹除。
+
+維運規則：
+
+* 這類列是 replay／衝突偵測與部分寫入證據的一部分，**禁止自動刪除**任何尚未
+  安全處理的 binding。
+* 不得以「清理過期 lease」為由用排程、腳本、SQL 或人工刪除該列，也不得改寫
+  其 `owner_token`、`acquired_at` 或把它復活成一般可用 lease。
+* 只有正常 Ingest 流程在正式 run row committed 後可釋放該列。若需人工介入，
+  必須先確認對應 fixtures、run row、reservation 狀態與稽核鏈都已安全處理，
+  取得明確人類授權並留存紀錄；現階段不提供任何人工清理工具。
+* 保留 binding 不代表可以提前釋放 quota；`quota_ledger.reserved` 與
+  `quota_reservations` 仍依 §5 處理，UTC 換日前不得自動返還。
+
 ---
 
 ## 6. 告警條件
@@ -247,6 +282,8 @@ Ingest 的最終結果（D-A），不需要再從 route 回應推測。
 * 不自動回收異常 reservation，也不以總量差額釋放額度。
 * 不修改 `quota_ledger` 或 `quota_reservations` 來提早釋放額度：現階段沒有定義
   任何人工釋放程序（§5）；唯一合法的減少途徑是 settlement。
+* 不刪除或改寫 `matches-ingest-run:<runId>` 的未完成 digest binding，也不以
+  自動清理名義移除保留列（§5.1）。
 * 不把舊 quota day 的 `reserved` 結轉到新的一天。
 * 不呼叫真實 provider 來「驗證」恢復；恢復由下一次排程與唯讀查詢確認。
 
@@ -263,3 +300,42 @@ Ingest 的最終結果（D-A），不需要再從 route 回應推測。
 | 尾端 lease 失效全數回滾，summary 回報 `lease_lost`／`failed` | 同上 A4 |
 | Ingest 拒絕（lease_lost／run_conflict／5xx／network）不得回報 succeeded | `tests/matches/behavior/quota-pipeline.test.mjs` D-A1–D-A4 |
 | football-data-only 路徑同樣跟隨 Ingest 結果 | 同上 D-A5 |
+| 未完成 governed run 保留 binding、同 digest 可收斂而異 digest 為 conflict | `tests/matches/behavior/payload-digest.test.mjs` R1–R3；`tests/matches/acceptance/miniflare-d1-acceptance.test.mjs` A12–A15 |
+| 官方 0000–0007 全新套用、0006→0007 升級保留新聞／賽事／ledger／trigger／歷史 NULL | `tests/matches/behavior/migration-payload-digest.test.mjs`；同上 A16 |
+
+---
+
+## 9. Migration 0007 部署順序、回滾限制與 production readiness
+
+`drizzle/0007_fixture_sync_run_payload_digest.sql` 已正式登錄在 Drizzle journal
+（順序在 `0006_news_observations` 之後）並有對應 snapshot。它只對
+`fixture_sync_runs` 新增 nullable `payload_digest text`，屬 additive migration，
+不修改既有欄位、不建立新表，也不重寫歷史資料。歷史列的 `payload_digest` 保持
+`NULL`，永不 backfill，且不被視為合法 replay。
+
+部署順序（僅列程序，本輪未授權執行）：
+
+1. 確認 production D1 已套用官方 `0000`–`0006`，並已有可驗證的備份、還原
+   與 migration 紀錄。
+2. 先套用官方 `0007`；確認 `fixture_sync_runs` 有 nullable `payload_digest`、
+   既有新聞／賽事／ledger 資料與 settlement trigger 未變、歷史列仍為 `NULL`，
+   且 `PRAGMA foreign_key_check` 無異常。
+3. 之後才部署會寫入 `payload_digest` 的 governed runtime 程式。若程式先於
+   schema 部署，governed run row 的 INSERT 會因缺少欄位而失敗；若 schema 先
+   套用而程式尚未部署，舊程式不讀寫該欄位，仍可運作。
+
+回滾限制：
+
+* 程式回滾時，schema 0007 必須保留；不得以 `DROP COLUMN`、重建 table 或
+  還原舊 snapshot 作為回滾步驟。
+* 一旦有 governed run 寫入非 NULL digest，移除欄位會失去 replay／衝突偵測的
+  durable 證據，也可能使未完成 run 的 digest binding 無法正確驗證。
+* 任何 schema 回滾都需要獨立、經人類明確授權的計畫、備份、資料影響評估與
+  migration 紀錄；不得刪除 `fixture_sync_runs`、`pipeline_leases` binding 或
+  `quota_reservations` 來「簡化回滾」。
+
+**development merge 不等於 production readiness。** 合併到 `development` 只
+表示程式與離線、Mock、本地 Miniflare 驗收通過，不代表 production D1 已驗證或
+獲准上線。任何 production migration、部署、開啟 governance、呼叫真實 provider
+或變更 cron／Cloudflare 資源，都仍需明確人類授權、production 相容性與
+migration 驗證、備份及營運監控確認；不得以本文作為部署授權。

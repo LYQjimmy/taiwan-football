@@ -4,7 +4,9 @@ Phase 1A-1 test foundation for the matches pipeline, extended in Phase 1A-2
 when D-02 and D-05 were fixed, in Phase 1A-2b when D-03 and D-04 were fixed,
 in Phase 1A-3 when D-01, D-06 and D-09 were fixed, in Phase 1A-4 when
 D-07 was fixed, in Phase 1A-4b when D-08 was fixed, and in Phase 1A-5 when
-D-10 was fixed. Phase 1A-6b-2 added the acceptance suite.
+D-10 was fixed. Phase 1A-6b-2 added the acceptance suite; Phase 1A-6c
+added payload digest, catalog cache, drift detection, run diagnostics, the
+read-only quota dashboard, alert rules and the reservation retention strategy.
 
 Three runtimes are used, and they prove different things:
 
@@ -213,6 +215,13 @@ read against it. It covers:
 | A6 | A later successful run heals the competition without duplicating fixtures. |
 | A7 | After a prior success, a partial failure leaves newer fixture rows under the old `lastSyncedAt`. |
 | A8 | Counter-example: a normal partial sync commits the tail, so `MAX(fixtures.last_synced_at) = last_data_received_at` and the partial-write drift query stays empty; only the legacy `last_succeeded_at` rule would flag it. |
+| A9 | A larger governed payload racing a smaller one on the same `runId` conflicts (`run_conflict`, 409) before any fixture chunk, run, state or ledger change. |
+| A10 | The same quota envelope with a different business payload on the same `runId` is a conflict, never a false replay. |
+| A11 | A historical `payload_digest IS NULL` row is never a replay and is never backfilled. |
+| A12 | A partial governed run keeps a run-id/digest binding after a failed tail; a different payload is `run_conflict`, the same digest resumes and completes. |
+| A13 | A governed football-data-only tail failure rolls back the run row and all sync state together; the failed tail is not a replay and the same digest retries safely. |
+| A14 | Repeated same-digest retry failure before the first batch keeps the partial binding; another digest is `run_conflict` and the same digest completes. |
+| A15 | A committed batch whose acknowledgement is lost keeps the partial binding on real D1; another digest is refused and the same digest completes. |
 
 The failure injection replaces one statement inside a real D1 batch with invalid
 SQL, so the rollback is workerd's own, not the harness's. Tests assert
@@ -246,6 +255,95 @@ reservation handling are documented in
 The Q-01–Q-74 matrix assertion in `quota-ledger.test.mjs` now requires every
 case to have a titled test: ledger cases in that file, the declared integration
 cases in `quota-pipeline.test.mjs`. A silently missing case fails the matrix.
+
+## Phase 1A-6c coverage
+
+All cases below are green offline tests using the `node:sqlite` shim, the
+mock provider router and injected clocks. They are not production acceptance.
+
+* `behavior/migration-payload-digest.test.mjs` — official migration `0007` is
+  registered in the Drizzle journal after `0006` with a matching snapshot
+  chain and a single additive nullable column; fresh `0000`–`0007` databases
+  and a populated `0006` database upgraded to `0007` preserve news, matches,
+  ledger rows, the settlement trigger and historical rows, with historical
+  `payload_digest = NULL` never backfilled; the historical `0000`–`0005`
+  baseline also upgrades through `0006` and `0007`; re-running `0007` is
+  refused without changing the table.
+* `behavior/payload-digest.test.mjs` — P0-01–P0-07: Ingest computes a full
+  canonical payload digest covering every business field, persists it on the
+  run row, replays exactly, rejects changed payloads / `run_conflict` and
+  `NULL` history without backfill, tolerates concurrent commits, and covers
+  both API-Football-governed and football-data-only/legacy paths. R1-01–R1-06
+  (independent review): a per-run lease in `pipeline_leases` fences parallel
+  different payloads on one `runId` before any chunk writes on both governed
+  and football-data-only paths, a same-envelope different-business payload is
+  a conflict rather than a false replay, historical `payload_digest IS NULL`
+  stays a conflict, and canonical result/tag ordering drives the digest,
+  actual fixture/team/sync-state writes and `error_summary` truncation
+  identically. Every replay exit re-checks the whole-payload digest. R2-01�VR2-03
+  (independent review): a partial governed or football-data-only commit keeps
+  the run-id/digest binding (expired on controlled failure, or naturally after
+  a worker interruption) so another digest is `run_conflict` while the same
+  digest can safely resume; stale owners stay fenced out; and a governed
+  football-data-only run commits its run row and complete sync state in one
+  atomic tail, so a tail failure is never reported as a replay and a legal
+  retry converges. R3-01/R3-02: lease finalization derives from durable state
+  (whether a committed run row exists), so a same-digest retry that fails
+  before its first batch, or commits a batch whose acknowledgement is lost,
+  preserves the unfinished run-id/digest binding; repeated failures cannot
+  erase it, another digest stays `run_conflict`, stale owners remain fenced,
+  and the same digest safely completes. Ungoverned legacy chunking is unchanged.
+* `behavior/catalog-cache.test.mjs` — CACHE-01–CACHE-08: valid-until expiry
+  (UTC day end), digest tamper and future/cross-day rejection, best-effort
+  runtime cache, hit skipping `/leagues` while still running claim, budget,
+  lease and settlement guards, lease/request savings, and failures or
+  incomplete catalog never masked by cached data.
+* `behavior/drift-detection.test.mjs` — DRIFT-01–DRIFT-04: guarded-tail partial
+  writes detected from fixtures newer than `last_data_received_at` (or missing
+  state), normal partial syncs advance data without drift, the rule never
+  compares against `last_succeeded_at`, equal timestamps are not drift, and
+  detection is read-only.
+* `behavior/run-diagnostics.test.mjs` — DIAG-01–DIAG-02: recorded run statuses
+  and safe failure stages/reasons, the D-B evidence-only blind spot
+  (`guarded_tail` / `partial_commit`) with or without open reservations,
+  read-only bounded queries, malformed summaries tolerated, and no raw
+  `error_summary`, provider text, tokens or digests exposed.
+* `behavior/quota-dashboard.test.mjs` — DASH-01–DASH-02: conservative
+  `used + reserved + external_upper` totals, available quota, purpose splits,
+  open/expired reservations and abandoned holds; every query is a SELECT and
+  table snapshots are unchanged before/after, including with a live/expired
+  lease; secrets are never returned.
+* `behavior/alert-rules.test.mjs` — ALERT-01–ALERT-08: runbook §6 thresholds
+  (immediate lease/quota failures, 2 consecutive Sites/ingest failures, 3
+  consecutive degraded statuses, sustained hold without a live lease, usage
+  above 80%, ledger integrity flags, drift beyond interval + grace, public
+  `lastSyncedAt` stale for 2 schedules), deduplication of repeated runs/active
+  alerts, recovery with a single `resolved` notification, recurrence, and safe
+  evidence fields.
+* Retention strategy:
+  [`docs/phase0/matches-quota-reservation-retention.md`](../../docs/phase0/matches-quota-reservation-retention.md)
+  documents the no-deletion retention tiers, leak-record fields and the
+  no-automatic-deletion rule for unfinished-run digest bindings; no cleanup,
+  refund or release is implemented. The runbook documents the binding
+  retention policy, migration `0007` deployment order and rollback limits.
+
+Remaining 1A-6c limits: `drizzle/0007_fixture_sync_run_payload_digest.sql` is an
+official additive migration in journal/snapshot order after news `0006`, and
+its nullable `payload_digest` column stays `NULL` for ungoverned runs and
+historical rows. A historical `payload_digest IS NULL` is never a valid replay
+and is never backfilled. Governed runs retain an unfinished run's
+`matches-ingest-run:<runId>` lease row as a durable digest binding (expired at
+`1970-01-01T00:00:00.000Z` until the run row commits); only the same digest may
+take it over, and operators must not delete bindings that have not been safely
+resolved. These modules add no table, binding, route, cron or deployment
+change; alert rules are a pure state machine and the dashboard/diagnostics/drift
+modules are read-only. Merging to `development` is not production readiness or
+authorization: production D1 migration (apply `0007` only after official
+`0000`–`0006`, before governed runtime code that writes the column), deployment
+and any rollback remain unauthorized pending explicit human approval, backup
+and verification; dropping the column or deleting retained bindings is not an
+allowed rollback shortcut. See the runbook and retention document for the
+complete operational limits.
 
 ## How a defect counts as reproduced
 

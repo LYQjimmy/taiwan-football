@@ -459,6 +459,9 @@ export const fixtureSyncRuns = sqliteTable(
     competitionsFailed: integer("competitions_failed").notNull().default(0),
     fixturesReceived: integer("fixtures_received").notNull().default(0),
     errorSummary: text("error_summary"),
+    // Governed Ingest whole-payload digest (drizzle/0007_fixture_sync_run_payload_digest.sql).
+    // Nullable: historical rows stay NULL and are never a legal replay.
+    payloadDigest: text("payload_digest"),
     createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
   },
   (table) => [

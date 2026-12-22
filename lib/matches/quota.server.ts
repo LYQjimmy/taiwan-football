@@ -24,8 +24,10 @@ import { getD1 } from "../../db";
  */
 
 import {
+  canonicalIngestPayload,
   canonicalPlanItems,
   canonicalSettlementPayload,
+  deriveIngestPayloadDigest,
   derivePlanDigest,
   deriveSettlementPayloadDigest,
   isQuotaOwnerToken,
@@ -42,8 +44,10 @@ import type {
 
 export type { QuotaPhase, QuotaPlanItem, QuotaProvider, QuotaPurpose };
 export {
+  canonicalIngestPayload,
   canonicalPlanItems,
   canonicalSettlementPayload,
+  deriveIngestPayloadDigest,
   derivePlanDigest,
   deriveSettlementPayloadDigest,
   isQuotaOwnerToken,
@@ -2014,14 +2018,100 @@ export type QuotaSettlementPreparation =
  */
 export type QuotaPayloadReplayState = "replay" | "conflict" | "none";
 
+type RunDigestRow = {
+  run_id: string;
+  payload_digest: string | null;
+};
+
 /**
- * G-02 lost-response detection, one level above the Ledger. A released lease
- * makes the Ledger answer `lease_lost` to a second settlement (Q-61/R-03),
- * but the sidecar may legitimately retry a payload whose response was lost.
- * The run row is written in the same final batch as the settlements, so its
- * presence proves the first ingest committed; the recorded envelope set then
- * has to reproduce exactly. A different canonical payload under the same
- * `runId` is a conflict, never a second write.
+ * P0 lost-response / conflict detection for a governed Ingest payload.
+ *
+ * `payloadDigest` is the whole-payload digest Ingest derived itself from the
+ * canonical payload and stored on `fixture_sync_runs.payload_digest`. The run
+ * row is written in the same final batch as the fixtures' guarded tail and the
+ * settlements, so its presence proves the first ingest committed.
+ *
+ * A run row whose `payload_digest` is NULL is a historical row (predating the
+ * digest column). It is never a legal replay and is never backfilled by a new
+ * request: reusing its runId is a conflict. A matching whole-payload digest is
+ * still not enough for governed quota runs: every envelope must also be
+ * settled against this run and reproduce the recorded settlement exactly.
+ *
+ * `envelopes` may be empty for the football-data-only path, which spends no
+ * governed API-Football unit (design §7.5 rule 8 / §11.1).
+ */
+export async function inspectIngestRunReplay(input: {
+  runId: string;
+  payloadDigest: string;
+  envelopes?: QuotaSettlementEnvelope[];
+  database?: D1Database;
+}): Promise<QuotaPayloadReplayState> {
+  if (!input.runId || !input.payloadDigest) return "none";
+  const database = await resolveDatabase(input.database);
+  const run = await database
+    .prepare("SELECT run_id, payload_digest FROM fixture_sync_runs WHERE run_id = ?")
+    .bind(input.runId)
+    .first<RunDigestRow>();
+  if (!run) return "none";
+  if (run.payload_digest === null || run.payload_digest !== input.payloadDigest) {
+    return "conflict";
+  }
+
+  const envelopes = input.envelopes ?? [];
+  if (envelopes.length === 0) return "replay";
+  if (envelopes.some((envelope) => !envelope.reservationId)) return "conflict";
+
+  // The reservation rows store the settlement digest, which is the digest of
+  // the canonical envelope set for this run — distinct from the whole-payload
+  // digest on the run row. Derive it here instead of trusting a caller value.
+  let expectedSettlementDigest: string;
+  try {
+    expectedSettlementDigest = await deriveSettlementPayloadDigest({
+      runId: input.runId,
+      envelopes,
+    });
+  } catch {
+    return "conflict";
+  }
+
+  const placeholders = envelopes.map(() => "?").join(", ");
+  const rows = (await database.prepare(`
+    SELECT reservation_id, provider, quota_day, purpose, phase, owner_token,
+           lease_epoch, requested, request_digest, plan_digest, plan_items,
+           settlement_digest, consumed, provider_remaining_after, state,
+           debited, ledger_applied_at, run_id, created_at, expires_at, settled_at
+    FROM quota_reservations
+    WHERE reservation_id IN (${placeholders})
+  `).bind(...envelopes.map((envelope) => envelope.reservationId))
+    .all<QuotaReservationRow>()).results ?? [];
+  const byId = new Map(rows.map((row) => [row.reservation_id, row]));
+
+  for (const envelope of envelopes) {
+    const row = byId.get(envelope.reservationId);
+    if (
+      !row ||
+      row.state !== "settled" ||
+      !row.ledger_applied_at ||
+      row.run_id !== input.runId ||
+      row.settlement_digest !== expectedSettlementDigest ||
+      row.owner_token !== envelope.ownerToken ||
+      row.quota_day !== envelope.quotaDay
+    ) {
+      return "conflict";
+    }
+    try {
+      assertReplayMatchesReservation(row, envelope);
+    } catch {
+      return "conflict";
+    }
+  }
+  return "replay";
+}
+
+/**
+ * G-02 lost-response detection, one level above the Ledger. Kept as the
+ * quota-specific entry point: it requires the recorded envelope set, then
+ * delegates to the whole-payload check.
  */
 export async function inspectQuotaPayloadReplay(input: {
   runId: string;
@@ -2037,45 +2127,7 @@ export async function inspectQuotaPayloadReplay(input: {
   ) {
     return "none";
   }
-  const database = await resolveDatabase(input.database);
-  const run = await database
-    .prepare("SELECT run_id FROM fixture_sync_runs WHERE run_id = ?")
-    .bind(input.runId)
-    .first<{ run_id: string }>();
-  if (!run) return "none";
-
-  const placeholders = input.envelopes.map(() => "?").join(", ");
-  const rows = (await database.prepare(`
-    SELECT reservation_id, provider, quota_day, purpose, phase, owner_token,
-           lease_epoch, requested, request_digest, plan_digest, plan_items,
-           settlement_digest, consumed, provider_remaining_after, state,
-           debited, ledger_applied_at, run_id, created_at, expires_at, settled_at
-    FROM quota_reservations
-    WHERE reservation_id IN (${placeholders})
-  `).bind(...input.envelopes.map((envelope) => envelope.reservationId))
-    .all<QuotaReservationRow>()).results ?? [];
-  const byId = new Map(rows.map((row) => [row.reservation_id, row]));
-
-  for (const envelope of input.envelopes) {
-    const row = byId.get(envelope.reservationId);
-    if (
-      !row ||
-      row.state !== "settled" ||
-      !row.ledger_applied_at ||
-      row.run_id !== input.runId ||
-      row.settlement_digest !== input.payloadDigest ||
-      row.owner_token !== envelope.ownerToken ||
-      row.quota_day !== envelope.quotaDay
-    ) {
-      return "conflict";
-    }
-    try {
-      assertReplayMatchesReservation(row, envelope);
-    } catch {
-      return "conflict";
-    }
-  }
-  return "replay";
+  return inspectIngestRunReplay(input);
 }
 
 export async function prepareQuotaSettlement(
