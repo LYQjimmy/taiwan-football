@@ -145,7 +145,7 @@ test("public Instagram endpoint is health-only and never calls Meta", async () =
     const payload = JSON.parse(body);
     assert.equal(response.status, 200);
     assert.equal(payload.role, "internal-source-health");
-    assert.equal(payload.sources.length, 2);
+    assert.deepEqual(payload.sources.map(row => row.source), ["433"]);
     assert.equal(upstreamCalls, 0);
     assert.doesNotMatch(body, /caption|permalink|token|account|authorization/i);
   } finally {

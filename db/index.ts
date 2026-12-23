@@ -7,6 +7,18 @@ type D1TestGlobal = typeof globalThis & {
   __SITES_D1_TEST_DATABASE__?: D1Database;
 };
 
+// The Node service tests supply their own database. The deployed Worker
+// requires an explicit opt-in for each public data set.
+export async function deployedReads() {
+  try {
+    const { env } = await import("cloudflare:workers");
+    const flags = env as { MVP_NEWS_READ?: string; MVP_MATCHES_READ?: string };
+    return { news: flags.MVP_NEWS_READ === "433", matches: flags.MVP_MATCHES_READ === "enabled" };
+  } catch {
+    return null;
+  }
+}
+
 export async function getD1(): Promise<D1Database> {
   let database: D1Database | undefined;
 

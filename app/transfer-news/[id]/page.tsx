@@ -44,7 +44,7 @@ export default async function NewsDetailPage({ params }: Props) {
           <div><dt>結果</dt><dd>{article.transfer.outcome ?? "進行中"}</dd></div>
         </dl> : null}
         <section className="news-sources"><h2>消息來源</h2>
-          {article.sources.map((source) => <a key={`${source.name}-${source.permalink}`} href={source.permalink} target="_blank" rel="noopener noreferrer">{source.name === "fabriziorom" ? "Fabrizio Romano" : "433"} Instagram 原文 ↗</a>)}
+          {article.sources.map((source) => <a key={`${source.name}-${source.permalink}`} href={source.permalink} target="_blank" rel="noopener noreferrer">{source.name} Instagram 原文 ↗</a>)}
         </section>
         <p className="news-disclaimer">本文只整理來源明確陳述的資訊，不包含戰術影響分析；消息狀態可能隨後續來源更新。</p>
       </article>

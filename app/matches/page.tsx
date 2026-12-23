@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import Image from "next/image";
 import Link from "next/link";
 import {
   COMPETITION_CATEGORIES,
@@ -65,14 +64,7 @@ export default function MatchesPage() {
                   key={competition.id}
                 >
                   <span className="competition-card__logo">
-                    <Image
-                      alt=""
-                      aria-hidden="true"
-                      height={64}
-                      src={competition.logoUrl}
-                      unoptimized
-                      width={64}
-                    />
+                    <strong aria-hidden="true">{competition.footballDataCode ?? competition.shortName.slice(0, 2)}</strong>
                   </span>
                   <span className="competition-card__copy">
                     <strong>{competition.shortName}</strong>

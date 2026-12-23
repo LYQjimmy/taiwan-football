@@ -15,7 +15,7 @@ export async function GET() {
   try {
     const database = await getD1();
     const sources = await database.prepare(`SELECT source, last_success_at, last_error_class,
-      consecutive_failures, possible_gap FROM source_health WHERE source IN ('fabriziorom','433') ORDER BY source`).all<{
+      consecutive_failures, possible_gap FROM source_health WHERE source='433' ORDER BY source`).all<{
         source: string; last_success_at: string | null; last_error_class: string | null;
         consecutive_failures: number; possible_gap: number;
       }>();

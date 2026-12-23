@@ -4,6 +4,8 @@
 
 正式網址：https://football-competition-guide-tw.jimmy484002.chatgpt.site
 
+本輪 [MVP 發布手冊](docs/mvp/README.md) 收錄隔離建置、Staging、授權、預算與回滾。下方匯入記錄保留原始背景，MVP 排程、來源及部署現況以手冊為準。
+
 ## 來源與分支
 
 - `sites-v27` tag：正式 Version 27 的 89 檔來源。Git tree 與原 commit `7e9a96d435a5fa0652a04c1f37d061f944b8758b` 相同。
