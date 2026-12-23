@@ -28,3 +28,25 @@ test("throttle to 4, 2 or 1 eligible UTC slots without scheduling anything",()=>
     assert.equal(slots.length,24/interval);
   }
 });
+
+const {matchGrant,allowedEdition}=await load("lib/mvp-release.ts");
+test("source opt-in, expiry, revocation and mixed evidence",()=>{
+  const now=Date.UTC(2026,0,1);
+  const permit={MVP_STAGE:"production",MVP_MATCHES_SYNC:"api-football",
+    MVP_MATCHES_GRANT_REF:"fixture-01",MVP_MATCHES_GRANT_UNTIL:new Date(now+1).toISOString()};
+  assert.ok(matchGrant(permit,now));
+  assert.ok(!matchGrant(permit,now+1));
+  for(const key of Object.keys(permit)) assert.ok(!matchGrant({...permit,[key]:undefined},now));
+  assert.ok(!matchGrant({...permit,MVP_STAGE:"staging"},now));
+  const a={source:"433",sources:[{name:"433"}]};
+  assert.ok(allowedEdition(a));
+  assert.ok(!allowedEdition({...a,source:"fabriziorom"}));
+  assert.ok(!allowedEdition({...a,sources:[...a.sources,{name:"fabriziorom"}]}));
+});
+test("deployed entries cannot schedule a provider with only credentials",async()=>{
+  const {default:matches}=await import("../../matches-sidecar/dist/index.js");
+  const {default:news}=await load("sidecar/src/mvp.ts");
+  for(const worker of [matches,news]) await worker.scheduled({scheduledTime:Date.UTC(2026,0,1,0,17)},
+    {...example,API_FOOTBALL_KEY:"synthetic",FOOTBALL_DATA_KEY:"synthetic"},
+    {waitUntil(){assert.fail("unexpected cycle")}});
+});

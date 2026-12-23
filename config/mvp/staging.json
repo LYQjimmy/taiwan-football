@@ -6,6 +6,8 @@
   "triggers": { "crons": [] },
   "vars": {
     "MVP_STAGE": "staging",
+    "MVP_NEWS_READ": "433",
+    "MVP_MATCHES_READ": "enabled",
     "SITES_INTERNAL_BASE_URL": "https://staging.invalid",
     "MATCHES_QUOTA_GOVERNANCE": "enabled",
     "MATCHES_QUOTA_CAP_SCHEDULE": "0",

@@ -4,7 +4,8 @@ import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, 
 import type { AssertionForArticle, TransferStatus } from "./types";
 import { citedFacts, claimBinding, supportedClaim, eligibleEvidence, evidenceRelations } from "./article-evidence";
 import { READABLE_EVENT, PENDING_ARTICLE } from "./publication";
-import { getD1 } from "../../db";
+import { deployedReads, getD1 } from "../../db";
+import { allowedEdition } from "../mvp-release";
 
 export type PublicNewsSource = {
   name: string;
@@ -186,6 +187,8 @@ export type NewsQuery = {
 };
 
 export async function listPublishedNews(query: NewsQuery = {}, database?: D1Database): Promise<{ articles: PublicNewsArticle[]; next_cursor: string | null }> {
+  const reads = await deployedReads();
+  if (reads && !reads.news) return { articles: [], next_cursor: null };
   const db = database ?? await getD1();
   const limit = Math.max(1, Math.min(query.limit ?? 12, 24));
   const cursor = decodeCursor(query.cursor ?? null);
@@ -214,7 +217,7 @@ export async function listPublishedNews(query: NewsQuery = {}, database?: D1Data
     const batch: PublicRow[] = (await db.prepare(sql).bind(...values, batchSize).all<PublicRow>()).results ?? [];
     for (const row of batch) {
       const verified = verifiedRow(row);
-      if (verified) rows.push(verified);
+      if (verified && (!reads || allowedEdition(verified))) rows.push(verified);
     }
     if (batch.length < batchSize) break;
     const last = batch[batch.length - 1];
@@ -228,8 +231,11 @@ export async function listPublishedNews(query: NewsQuery = {}, database?: D1Data
 }
 
 export async function getPublishedNewsArticle(id: string, database?: D1Database): Promise<PublicNewsArticle | null> {
+  const reads = await deployedReads();
+  if (reads && !reads.news) return null;
   if (!/^[0-9a-f-]{20,64}$/i.test(id)) return null;
   const db = database ?? await getD1();
   const row = await db.prepare(`${BASE_SELECT} AND a.article_id = ? LIMIT 1`).bind(id).first<PublicRow>();
-  return row && verifiedRow(row);
+  const article = row && verifiedRow(row);
+  return article && (!reads || allowedEdition(article)) ? article : null;
 }

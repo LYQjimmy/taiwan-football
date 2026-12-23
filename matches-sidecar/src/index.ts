@@ -1,3 +1,4 @@
+import { matchGrant, type MatchRelease } from "../../lib/mvp-release";
 import { withinBudget, type BudgetEnv } from "../../lib/matches/mvp-budget";
 import {
   COMPETITIONS,
@@ -42,7 +43,7 @@ type QuotaObservation = {
   source: "status" | "header" | "config";
 };
 
-interface Env extends BudgetEnv {
+interface Env extends BudgetEnv, MatchRelease {
   API_FOOTBALL_KEY?: string;
   FOOTBALL_DATA_KEY?: string;
   MATCHES_SIDECAR_TOKEN?: string;
@@ -740,6 +741,9 @@ async function governedRequest(
   options: { tail?: number; crossDay?: boolean; timeoutMs?: number } = {},
 ): Promise<JsonResponse> {
   assertCanFetch(ctx, options);
+  if (ctx.env.MVP_STAGE && !matchGrant(ctx.env, ctx.clock().getTime())) {
+    throw new GovernedStop("source_grant_expired");
+  }
   const timeoutMs = options.timeoutMs ?? GOVERNED_TIMEOUT_MS;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -2069,7 +2073,7 @@ const worker = {
     env: Env,
     ctx: ExecutionContext,
   ) {
-    if (!Number.isFinite(_controller.scheduledTime) ||
+    if (!matchGrant(env) || !Number.isFinite(_controller.scheduledTime) ||
         !withinBudget(env, _controller.scheduledTime) || !env.API_FOOTBALL_KEY?.trim()) return;
     // This provider has no D1 daily reservation protocol. Never fall back to it.
     ctx.waitUntil(runScheduledMatchSync({ ...env, FOOTBALL_DATA_KEY: undefined }));

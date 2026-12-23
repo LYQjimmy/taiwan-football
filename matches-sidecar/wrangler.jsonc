@@ -11,12 +11,11 @@
   "secrets": {
     "required": [
       "API_FOOTBALL_KEY",
-      "FOOTBALL_DATA_KEY",
       "MATCHES_SIDECAR_TOKEN"
     ]
   },
   "triggers": {
-    "crons": ["17 0,6,12,18 * * *"]
+    "crons": []
   },
   "observability": {
     "enabled": true,

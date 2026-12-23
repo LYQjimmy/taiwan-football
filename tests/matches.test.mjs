@@ -333,6 +333,6 @@ test("sidecar keeps provider keys in headers and records the single/double-seaso
   assert.match(sidecar, /authorization: `Bearer \$\{token\}`/);
   assert.doesNotMatch(sidecar, /access_token=|api_key=|API_FOOTBALL_KEY\}\)|FOOTBALL_DATA_KEY\}\)/);
   assert.match(sidecar, /API_FOOTBALL_REQUEST_INTERVAL_MS = 7_000/);
-  assert.match(config, /"17 0,6,12,18 \* \* \*"/);
+  assert.deepEqual(JSON.parse(config).triggers.crons, []);
   assert.doesNotMatch(config, /"\*\/5/);
 });

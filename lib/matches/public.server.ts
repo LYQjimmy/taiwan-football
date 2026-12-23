@@ -1,6 +1,6 @@
 import "server-only";
 
-import { getD1 } from "../../db";
+import { deployedReads, getD1 } from "../../db";
 import type { PublicFixture } from "./types";
 
 type PublicFixtureRow = {
@@ -30,6 +30,8 @@ export async function listUpcomingFixtures(
   limit = 100,
 ): Promise<UpcomingFixtureResult> {
   try {
+    const reads = await deployedReads();
+    if (reads && !reads.matches) throw new Error("matches_disabled");
     const database = await getD1();
     const now = new Date();
     const disruptionCutoff = new Date(

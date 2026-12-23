@@ -100,8 +100,10 @@ function preparedArticle(value: unknown): PreparedArticle {
 
 async function runtimeEnvironment(): Promise<RuntimeEnvironment> {
   try {
-    const { env } = await import("cloudflare:workers");
-    return env as RuntimeEnvironment;
+    await import("cloudflare:workers");
+    // Do not accept a legacy two-source cycle in a deployed Worker,
+    // even if an old internal secret is still provisioned.
+    return {};
   } catch {
     return process.env as RuntimeEnvironment;
   }

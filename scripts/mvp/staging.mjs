@@ -43,7 +43,7 @@ await json("server/wrangler.json",{
   assets:{binding:"ASSETS",directory:"../client"},images:{binding:"IMAGES"},
   d1_databases:[{binding:"DB",database_name:base.name+"-db",database_id,migrations_dir:"../migrations"}]
 });
-for(const [name,file] of [["matches","matches-sidecar/dist/index.js"],["news","sidecar/.wrangler/sidecar-compiled/index.js"]]){
+for(const [name,file] of [["matches","matches-sidecar/dist/index.js"],["news","sidecar/src/mvp.ts"]]){
   await mkdir(resolve(dir,name));
   await cp(file,resolve(dir,name,"index.js"));
   await json(name+"/wrangler.json",{...common,name:base.name+"-"+name,main:"index.js",no_bundle:true});

@@ -1,9 +1,8 @@
 /** Cloudflare Worker entry point for the vinext-starter template. */
 import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "vinext/server/image-optimization";
 import handler from "vinext/server/app-router-entry";
-import { withinBudget, type BudgetEnv } from "../lib/matches/mvp-budget";
 
-interface Env extends BudgetEnv {
+interface Env {
   ASSETS: Fetcher;
   DB: D1Database;
   GEMINI_API_KEY?: string;
@@ -35,9 +34,6 @@ interface ExecutionContext {
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/api/internal/matches-sidecar/") && !withinBudget(env)) {
-      return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
-    }
 
     if (url.pathname === "/_vinext/image") {
       const allowedWidths = [...DEFAULT_DEVICE_SIZES, ...DEFAULT_IMAGE_SIZES];

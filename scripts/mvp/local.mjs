@@ -13,7 +13,8 @@ export async function migrate(db, tags = migrations) {
   }
 }
 
-export async function site(bindings = {}, root = "dist", persist = false) {
+export const syntheticReads = { MVP_NEWS_READ:"433", MVP_MATCHES_READ:"enabled" };
+export async function site(bindings = syntheticReads, root = "dist", persist = false) {
   const base = resolve(root,"server");
   const config = JSON.parse(await readFile(resolve(base,"wrangler.json"),"utf8"));
   const paths = (await readdir(base,{recursive:true})).filter(p=>p.endsWith(".js") && p!==config.main);
