@@ -38,7 +38,7 @@ export async function site(bindings = syntheticReads, root = "dist", persist = f
 
 // Exercise the same synthetic lifecycle as tests/news-observation-d1.test.mjs.
 // No provider adapter, network call or credential is used to construct the edition.
-async function seedNews(db) {
+export async function seedNews(db, control=false) {
   const result=await build({configFile:false,logLevel:"silent",plugins:[{
     name:"fixture",resolveId(id){if(id==="server-only")return "\0empty"},
     load(id){if(id==="\0empty")return "export {}"}
@@ -46,23 +46,27 @@ async function seedNews(db) {
     rollupOptions:{external:["cloudflare:workers"]}}});
   const svc=await import("data:text/javascript;base64,"+Buffer.from(result[0].output.find(f=>f.isEntry).code).toString("base64"));
   // The legacy protocol requires two mock slots. The second is always empty.
-  for(const source of ["433","fabriziorom"]) for(const purpose of ["grant","access","model"])
+  // The restored control must reuse the original 433 grant.
+  const slots=control?["fabriziorom"]:["433","fabriziorom"];
+  for(const source of slots) for(const purpose of ["grant","access","model"])
     await db.prepare("INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES (?,'synthetic','now','2099-01-01T00:00:00.000Z')")
       .bind("news-"+purpose+":"+source).run();
   const {lease_token,sources}=await svc.acquireSidecarState(db);
   const base={protocol:2,lease_token};
-  const caption="Player A could join Club B.";
+  const player=control?"Player C":"Player A";
+  const id=control?"control":"mock";
+  const caption=player+" could join Club B.";
   const {tasks:[task]}=await svc.prepareSidecarCycle({...base,action:"prepare",sources:sources.map(({source,fetch_id})=>({
-    source,fetch_id,next_cursor:null,possible_gap:false,success:true,error_class:null,watermark_post_id:source==="433"?"mock":null,
-    pages:[{cursor:null,next:null,end:true,error:null,posts:source==="433"?[{id:"mock",caption,
-      media_type:"IMAGE",permalink:"https://www.instagram.com/p/mock/",timestamp:"2026-08-01T00:00:00Z"}]:[]}]
+    source,fetch_id,next_cursor:null,possible_gap:false,success:true,error_class:null,watermark_post_id:source==="433"?id:null,
+    pages:[{cursor:null,next:null,end:true,error:null,posts:source==="433"?[{id,caption,
+      media_type:"IMAGE",permalink:"https://www.instagram.com/p/"+id+"/",timestamp:"2026-08-01T00:00:00Z"}]:[]}]
   }))},db);
   const {run_id,generation,observation_id,observation_seq,content_hash,revision_id}=task;
   const ref={run_id,generation,observation_id,observation_seq,content_hash,revision_id};
   const analysis = {decision:"keep",reason_codes:[],assertions:[{assertion_type:"transfer",
-    subject_text:"Player A",predicate:"could_join",object_text:"Club B",modality:"possible",
+    subject_text:player,predicate:"could_join",object_text:"Club B",modality:"possible",
     evidence_excerpt:caption,confidence:0.9}],event_candidates:[{category:"transfer",subcategory:null,
-    players:["Player A"],clubs:["Club B"],competitions:[],from_club:null,to_club:"Club B",
+    players:[player],clubs:["Club B"],competitions:[],from_club:null,to_club:"Club B",
     transfer_status:"rumour",bid_status:"none",transfer_outcome:"pending",agreement_scope:null,
     official_basis:null,transfer_fee:null,contract_length:null,event_proposition:caption,assertion_indexes:[0]}]};
   const [draft]=await svc.prepareArticleEvidence({...base,action:"evidence",...ref,analysis},db);
