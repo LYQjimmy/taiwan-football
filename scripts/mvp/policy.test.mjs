@@ -50,3 +50,23 @@ test("deployed entries cannot schedule a provider with only credentials",async()
     {...example,API_FOOTBALL_KEY:"synthetic",FOOTBALL_DATA_KEY:"synthetic"},
     {waitUntil(){assert.fail("unexpected cycle")}});
 });
+
+for(const denied of ["status","claim"]) test("approved slot stops on denied "+denied+" without fallback",async t=>{
+  const {default:worker}=await import("../../matches-sidecar/dist/index.js");
+  const calls=[];
+  t.mock.method(globalThis,"fetch",async url=>{
+    const {pathname}=new URL(url);
+    calls.push(pathname);
+    if(denied==="claim" && pathname==="/status") return Response.json({errors:[],response:{requests:{current:0,limit_day:80}}});
+    return new Response(null,{status:403});
+  });
+  let pending;
+  await worker.scheduled({scheduledTime:Date.UTC(2026,0,1,0,17)},{
+    ...example,MVP_STAGE:"production",MVP_MATCHES_SYNC:"api-football",
+    MVP_MATCHES_GRANT_REF:"synthetic",MVP_MATCHES_GRANT_UNTIL:new Date(Date.now()+60000).toISOString(),
+    SITES_INTERNAL_BASE_URL:"https://staging.invalid",MATCHES_SIDECAR_TOKEN:"synthetic",
+    API_FOOTBALL_KEY:"synthetic",FOOTBALL_DATA_KEY:"synthetic"
+  },{waitUntil(task){pending=task}});
+  assert.equal((await pending).ok,false);
+  assert.deepEqual(calls,denied==="status"?["/status"]:["/status","/api/internal/matches-sidecar/quota/claim"]);
+});

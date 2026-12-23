@@ -7,12 +7,28 @@ import { smoke } from "./smoke.mjs";
 
 const [action="preflight",target,version] = process.argv.slice(2);
 const remote = ["deploy","rollback","migrate"].includes(action);
-assert.ok(remote || ["preflight","dry-run","smoke"].includes(action),"unknown command");
+assert.ok(remote || ["preflight","dry-run","smoke","migrate-local"].includes(action),"unknown command");
 const base = JSON.parse(await readFile("config/mvp/staging.json","utf8"));
 assert.equal(base.name,"tw-football-mvp-staging");
 assert.deepEqual([base.workers_dev,base.preview_urls,base.routes,base.triggers.crons],[false,false,[],[]]);
 assert.equal(base.vars.SITES_INTERNAL_BASE_URL,"https://staging.invalid");
 assert.equal(base.vars.MVP_STAGE,"staging");
+assert.deepEqual(Object.keys(base).sort(),["name","preview_urls","routes","triggers","vars","workers_dev"]);
+assert.deepEqual(Object.keys(base.vars).sort(),[
+  "MATCHES_QUOTA_CAP_MANUAL","MATCHES_QUOTA_CAP_RETRY","MATCHES_QUOTA_CAP_SCHEDULE",
+  "MATCHES_QUOTA_GOVERNANCE","MATCHES_QUOTA_LIMIT","MATCHES_QUOTA_SAFETY_BUFFER",
+  "MVP_MATCHES_READ","MVP_NEWS_READ","MVP_STAGE","SITES_INTERNAL_BASE_URL"
+]);
+for(const bucket of ["SCHEDULE","MANUAL","RETRY"]) assert.equal(base.vars["MATCHES_QUOTA_CAP_"+bucket],"0");
+assert.equal(base.vars.MATCHES_QUOTA_GOVERNANCE,"enabled");
+assert.equal(base.vars.MATCHES_QUOTA_LIMIT,base.vars.MATCHES_QUOTA_SAFETY_BUFFER);
+for (const name of ["sidecar","matches-sidecar"]) {
+  const worker=JSON.parse(await readFile(name+"/wrangler.jsonc","utf8"));
+  assert.deepEqual(worker.triggers.crons,[]);
+  assert.equal(worker.workers_dev,false);
+  if(name==="sidecar") assert.equal(worker.main,"src/mvp.ts");
+}
+assert.deepEqual(migrations.map(tag=>tag.slice(0,4)),["0000","0001","0002","0003","0004","0005","0006","0007"]);
 const uuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const placeholder="00000000-0000-4000-8000-000000000000";
 const database_id=remote ? process.env.STAGING_D1_ID : placeholder;
@@ -75,6 +91,12 @@ if(action==="smoke"){
       if(path==="/robots.txt") assert.match(await r.text(),/Disallow: \//);
     }
   } finally {await app.close()}
+}
+if(action==="migrate-local"){
+  const local=["DB","--local","--persist-to",resolve(dir,"local-d1")];
+  wrangler("site",["d1","migrations","apply",...local]);
+  wrangler("site",["d1","execute",...local,"--command","SELECT payload_digest FROM fixture_sync_runs LIMIT 1"]);
+  wrangler("site",["d1","migrations","list",...local]);
 }
 if(action==="migrate") wrangler(target,["d1","migrations","apply","DB","--remote"]);
 if(action==="deploy") wrangler(target,["deploy"]);
