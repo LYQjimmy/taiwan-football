@@ -52,16 +52,18 @@ export async function listUpcomingFixtures(
       WHERE c.slug = ?
         AND c.enabled = 1
         AND f.status IN ('scheduled','postponed','cancelled','suspended')
+        AND f.kickoff_at >= ?
         AND (
           f.kickoff_at >= ?
-          OR (f.status IN ('postponed','cancelled','suspended') AND f.kickoff_at >= ?)
+          OR f.status IN ('postponed','cancelled','suspended')
         )
       ORDER BY f.kickoff_at ASC, f.fixture_id ASC
       LIMIT ?
     `).bind(
       competitionSlug,
-      now.toISOString(),
+      // Shared lower bound lets the existing composite index skip old rows.
       disruptionCutoff,
+      now.toISOString(),
       safeLimit,
     ).all<PublicFixtureRow>()).results ?? [];
     // Per-competition state lives in `competition_sync_state`. `lastSyncedAt`

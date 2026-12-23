@@ -1,0 +1,71 @@
+{
+  "node": "v24.22.1",
+  "resources": {
+    "client.js": {
+      "files": 7,
+      "bytes": 290658,
+      "gzip": 91168
+    },
+    "client.css": {
+      "files": 1,
+      "bytes": 27958,
+      "gzip": 6532
+    },
+    "server.js": {
+      "files": 9,
+      "bytes": 1714448,
+      "gzip": 391410
+    },
+    "server.css": {
+      "files": 1,
+      "bytes": 27958,
+      "gzip": 6532
+    }
+  },
+  "routes": {
+    "/": {
+      "bytes": 33334,
+      "cache": null,
+      "p50ms": 16.45,
+      "maxMs": 21.64
+    },
+    "/matches": {
+      "bytes": 27742,
+      "cache": null,
+      "p50ms": 15.45,
+      "maxMs": 21.79
+    },
+    "/matches/premier-league": {
+      "bytes": 20117,
+      "cache": "no-store, must-revalidate",
+      "p50ms": 27,
+      "maxMs": 50.09
+    },
+    "/api/matches?competition=premier-league": {
+      "bytes": 464,
+      "cache": "public, max-age=300, s-maxage=900, stale-while-revalidate=3600",
+      "p50ms": 12.58,
+      "maxMs": 31.11
+    },
+    "/transfer-news": {
+      "bytes": 16172,
+      "cache": "private, no-store",
+      "p50ms": 19.75,
+      "maxMs": 38.01
+    },
+    "/api/news": {
+      "bytes": 664,
+      "cache": "private, no-store",
+      "p50ms": 9.85,
+      "maxMs": 12.14
+    }
+  },
+  "rowsRead": 5009,
+  "plan": [
+    "SEARCH c USING INDEX competitions_slug_unique (slug=?)",
+    "SEARCH f USING INDEX fixtures_competition_status_kickoff_idx (competition_id=? AND status=?)",
+    "SEARCH home USING INDEX sqlite_autoindex_teams_1 (team_id=?)",
+    "SEARCH away USING INDEX sqlite_autoindex_teams_1 (team_id=?)",
+    "USE TEMP B-TREE FOR ORDER BY"
+  ]
+}
