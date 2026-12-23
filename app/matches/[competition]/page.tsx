@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import Image from "next/image";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { COMPETITIONS, getCompetitionBySlug } from "../../../lib/matches/catalog";
@@ -60,17 +59,7 @@ function Team({ team }: {
   return (
     <div className="match-team">
       <span className="match-team__logo">
-        {team.logoUrl ? (
-          <Image
-            alt={`${displayName}隊徽`}
-            height={52}
-            src={team.logoUrl}
-            unoptimized
-            width={52}
-          />
-        ) : (
-          <span aria-hidden="true">{displayName.slice(0, 1)}</span>
-        )}
+        <span aria-hidden="true">{Array.from(displayName)[0]}</span>
       </span>
       <span className="match-team__name">
         <strong>{displayName}</strong>
