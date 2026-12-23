@@ -1,5 +1,7 @@
 # 本機驗收證據
 
+以下是 MVP-01 至 MVP-10 的歷史結果。R1 的 CI 必跑項目、獨立驗收、修正前後證據與核准程序請見 [MVP-Final-R1](final-r1.md)。
+
 Windows、Node 24.22.1、vinext 0.0.50、Vite 8.0.13、Miniflare 4.20260515.0、Wrangler 4.92.0。來源為合成新聞 Player A、合成藍隊和紅隊。`local.mjs` 只向本機 D1 寫入離線 fixture。為相容既有雙來源測試協定，建種時有兩個模擬 lease 槽，Romano 槽為空、無貼文、無網路，完成後移除該來源 lease。讀取驗證僅 433，這不代表正式來源已准用。
 
 ## 結果與 checkpoint

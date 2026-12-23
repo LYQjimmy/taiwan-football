@@ -19,13 +19,15 @@ node node_modules/typescript/bin/tsc --noEmit --incremental false
 node scripts/mvp/smoke.mjs
 node --test scripts/mvp/policy.test.mjs
 node scripts/mvp/release.mjs
+node --test scripts/mvp/staging.test.mjs
+node scripts/mvp/staging.mjs build
 node scripts/mvp/staging.mjs preflight
 node scripts/mvp/staging.mjs migrate-local
 node scripts/mvp/staging.mjs dry-run
 node scripts/mvp/staging.mjs smoke
 ```
 
-`preflight` 只檢查檔案、名稱、路由、空 Cron、設定鍵、額度與 migration 序號並在 `.test-results/stage-*` 打包，不查詢遠端。`migrate-local` 使用新目錄及 Wrangler 本機 D1。`dry-run` 三次均只執行 `deploy --dry-run`。`smoke` 對包裝過的 Worker 與合成資料執行，拒絕出站並檢查索引防護。每次命令使用新目錄。原 `.wrangler/deploy/config.json`、`.openai/hosting.json` 與 Sidecar 正式設定不可用於 Staging。
+請先閱讀 [MVP-Final-R1 核准與唯讀核對程序](final-r1.md)。`build` 從乾淨 Git HEAD 獨立建置。`preflight` 僅驗本機設定、來源和整包摘要。其餘動作重驗同一份建置並使用專用副本。`migrate-local` 只用新目錄及 Wrangler 本機 D1。`dry-run` 三次均只執行 `deploy --dry-run`。`smoke` 對包裝過的 Worker 與合成資料執行，拒絕出站並檢查索引防護。不得以工作區 dist 或正式設定代替。
 
 ## 2. Staging 拓撲與 Secrets
 
@@ -39,8 +41,8 @@ node scripts/mvp/staging.mjs smoke
 
 ## 3. Staging 操作順序（須獨立核准）
 
-1. 核准單需列出 SHA、操作者、帳戶、專用 D1 名稱與 UUID、三個 Worker、免費方案、時間窗、變更與可回滾版本。先從管理端獨立核對身分和最低權限。沒有專用資源時另案核准建立，工具不建立資源。不得使用正式 ID、正式 token 或付費私有網路。
-2. 核准後，將 `STAGING_ACCOUNT_ID`、`STAGING_D1_ID`、`STAGING_CF_TOKEN` 經受控程序提供。僅使用限制在測試帳戶的憑證。每個動作另需 `STAGING_APPROVAL`，格式為 `動作/tw-football-mvp-staging/目標/帳戶ID/DB_UUID/版本UUID`。非 rollback 最後一段留空並保留結尾斜線。字串只能防止誤觸，無法驗證人員身分、雲端資源歸屬或費率。
+1. 核准單需列出 SHA、操作者、帳戶、專用 D1 名稱與 UUID、三個 Worker、免費方案、時間窗、變更與可回滾版本。先從管理端獨立核對身分和最低權限。沒有專用資源時另案核准建立，本程序只接受已存在的目標及版本，不允許以首次部署建立 Worker。不得使用正式 ID、正式 token 或付費私有網路。
+2. 本版無受信任的 Staging 帳戶、D1 或簽核公鑰，遠端操作預設拒絕。須先另案固定信任根，再依 [R1 程序](final-r1.md) 驗簽並唯讀核對。下列遠端命令僅供未來獲准後使用，不能透過環境變數自行選擇帳戶或 D1。
 3. 新空庫核對 0000–0007。舊庫先備份，比對已套用清單與 SQL，不可混用 Drizzle journal 和 Wrangler 遷移紀錄。紀錄不一致時先停止釐清。僅對專用 Wrangler 管理的庫執行 `node scripts/mvp/staging.mjs migrate site`。之後核對資料表、trigger、索引、外鍵與欄位。任何錯誤停在這一步。
 4. 逐次核准並執行 `node scripts/mvp/staging.mjs deploy site`、`node scripts/mvp/staging.mjs deploy matches`、`node scripts/mvp/staging.mjs deploy news`。每次保存版本 ID、變更清單與空排程證據。不要直接執行根目錄 wrangler deploy。工具不開放外部路由、不自動植入資料。
 5. 私有入口與遠端合成資料植入須額外批准。未植入時驗空狀態，禁止將本機演練的 grant、lease 或 DB 複製上去。從已核准的私有網路讀取首頁、新聞、比賽及 API，驗證下列清單。無私有入口時標記未驗證，不能暫時開公網。
