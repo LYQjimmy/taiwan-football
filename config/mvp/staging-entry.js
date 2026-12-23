@@ -16,7 +16,7 @@ export class PrivateStaging extends WorkerEntrypoint {
     if (pathname === "/robots.txt") return new Response("User-agent: *\nDisallow: /\n",{headers});
     if (pathname === "/sitemap.xml" || pathname.startsWith("/api/internal") ||
         pathname.startsWith("/_vinext/image")) return deny();
-    const asset = pathname.startsWith("/assets/") || /^\/[\w-]+\.(?:svg|png)$/.test(pathname);
+    const asset = pathname.startsWith("/_next/static/") || pathname.startsWith("/assets/") || /^\/[\w-]+\.(?:svg|png)$/.test(pathname);
     const response = asset ? await this.env.ASSETS.fetch(request)
       : await site.fetch(request,this.env,this.ctx);
     const result = new Response(response.body,response);

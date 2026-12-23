@@ -46,6 +46,15 @@ if(action==="build") {
       assert.equal(icon.status,200);
       assert.match(icon.headers.get("x-robots-tag")??"",/noindex/);
       assert.match(await icon.text(),/<svg/);
+      const html=await (await fetch(app.url,{redirect:"error"})).text();
+      const chunk=html.match(/(?:href|src)="(\/_next\/static\/[^"]+\.js)"/);
+      assert.ok(chunk,"missing client JS");
+      const js=await fetch(new URL(chunk[1],app.url),{redirect:"error"});
+      assert.equal(js.status,200);
+      assert.match(js.headers.get("content-type")??"",/javascript/);
+      assert.match(js.headers.get("cache-control")??"",/no-store/);
+      assert.match(js.headers.get("x-robots-tag")??"",/noindex/);
+      assert.ok((await js.text()).length);
       for(const path of ["/","/api/internal/matches-sidecar/quota/claim","/api/internal/matches-sidecar/ingest"]){
         const r=await fetch(new URL(path,app.url),{method:"POST",redirect:"error"});
         assert.equal(r.status,404);

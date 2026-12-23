@@ -1,3 +1,4 @@
+import { importWorker } from "./import-worker.mjs";
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
@@ -11,7 +12,7 @@ const productionUrl = "https://football-competition-guide-tw.jimmy484002.chatgpt
 const workerUrl = new URL("../dist/server/index.js", import.meta.url);
 workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}`);
 process.env.NODE_ENV = "test";
-const { default: worker } = await import(workerUrl.href);
+const { default: worker } = await importWorker(workerUrl.href);
 
 const SECRET_IDENTIFIERS = [
   "META_PAGE_ACCESS_TOKEN", "META_IG_BUSINESS_ACCOUNT_ID", "META_GRAPH_API_VERSION",

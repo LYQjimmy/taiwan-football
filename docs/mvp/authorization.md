@@ -12,6 +12,18 @@
 | [Gemini](https://ai.google.dev/gemini-api/docs/pricing) | 禁止呼叫，含探測 | 確認模型可用、資料用途與地區、免費硬停、模型授權及獨立額度控制後另案審議。 |
 | Sites、[Workers](https://developers.cloudflare.com/workers/platform/pricing/)、[D1](https://developers.cloudflare.com/d1/platform/pricing/) | 僅本機 | 確認實際帳戶無增額計費、Images、Logs、儲存、既有用量及私有存取成本。未驗證前不部署。 |
 
+## API-Football 帳戶類型核查
+
+**目前唯一候選是 [API-Football 官方直接申請](https://dashboard.api-football.com/) 的 Free 帳戶。尚未查驗實際帳戶。** 依 [官方條款的訂閱與超額規則](https://www.api-football.com/terms) 和 [直接方案費率](https://www.api-football.com/pricing) 區分如下。
+
+| 核查項目 | 官方直接申請 Free | RapidAPI |
+| --- | --- | --- |
+| 日額與重置 | 公開標示 100 次／日，賽季有限。每日 UTC 00:00（台灣 08:00）重置。 | 額度依平台訂閱，日界從訂閱當時起算每 24 小時。不可套用官方直申日界。 |
+| 計費 | 官方說明額度用完停止處理，不收超額費。須另查實際方案、共用量及是否有付費附加項。 | 依訂閱可能按月續費及超額計費。即使標示免費，也排除於本版。 |
+| 驗收 | 核對申請入口、直連 v3.football.api-sports.io、x-apisports-key 標頭名稱、Free、當季、日額及硬停。 | 平台代理端點、X-RapidAPI-Key 或 RapidAPI 訂單一律拒絕，不進行試呼叫。 |
+
+核准人只在受控介面查核，保存遮蔽後的方案、核對日期、額度、審批人及到期日，不記錄金鑰。只在核對通過後設定 P3。任何無法確認的帳戶、付費、促銷或混用方案均停用。API 存取不授予網站公開展示權，仍須獨立確認。
+
 ## 分階段控制
 
 - P0 清空兩個讀取旗標及同步授權。Cloudflare 主站維持導讀和賽事目錄，場次 API 為 503/no-store、新聞清單為空、詳情隱藏。停機時同時隔離外部快取。Node 模組既有離線測試仍可注入本機 DB，不可把 Node 測試服務當作對外 Worker。

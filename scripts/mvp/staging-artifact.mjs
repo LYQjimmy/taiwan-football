@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { appendFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { checkBuild, checkPins, databaseName, localId, workers, stagingVars } from "./staging-guard.mjs";
+import { verifyRsc } from "./check-rsc.mjs";
 import { migrations } from "./local.mjs";
 
 const output = resolve(".test-results");
@@ -110,6 +111,7 @@ export async function buildPackage({base,pins}) {
     await copy(file,name+"/index.js");
     await writeJson(resolve(dir,name,"wrangler.json"),{...common,name:workers[name],main:"index.js",no_bundle:true});
   }
+  await verifyRsc(src,dir,true);
   assert.deepEqual(currentRef(),ref);
   const build = {...ref,builtAt:Date.now(),digest:await digestTree(dir)};
   await writeJson(pointer,{folder:root.slice(output.length+1),build});

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { Miniflare } from "miniflare";
+import { localRuntime } from "./miniflare.mjs";
 import { build } from "vite";
 
 const {entries} = JSON.parse(await readFile("drizzle/meta/_journal.json","utf8"));
@@ -31,7 +31,7 @@ export async function site(bindings = syntheticReads, root = "dist", persist = f
   const staging = config.main==="stage.js";
   if (staging) assert.equal(config.assets.run_worker_first,true);
   // The loopback proxy exists only inside this Miniflare instance.
-  const mf = new Miniflare(staging ? {...local,workers:[{
+  const mf = localRuntime(staging ? {...local,workers:[{
     name:"local-gateway",modules:true,compatibilityDate:config.compatibility_date,
     serviceBindings:{SITE:{name:"staging",entrypoint:"PrivateStaging"}},
     script:"export default { fetch(request,env){ return env.SITE.fetch(request); } }",

@@ -1,3 +1,4 @@
+import { importWorker } from "../../import-worker.mjs";
 // Defect D-07 (audit M-33): when the database is unavailable the public API
 // answers 503 but kept the normal "public, max-age=300, s-maxage=900" cache
 // headers. A CDN or browser was therefore allowed to cache the outage for up
@@ -29,7 +30,7 @@ before(async () => {
   harness = await startHarness(["apiRoute", "ingest"]);
   WORKER_MODULE.searchParams.set("cache-test", `${process.pid}-${Date.now()}`);
   try {
-    ({ default: worker } = await import(WORKER_MODULE.href));
+    ({ default: worker } = await importWorker(WORKER_MODULE.href));
   } catch (error) {
     throw new Error(
       `The built worker is required for the page/Worker header checks. Run \`npm run build\` first. ${error}`,

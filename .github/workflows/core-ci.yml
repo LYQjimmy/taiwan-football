@@ -56,7 +56,12 @@ jobs:
           cache: npm
 
       - name: Install locked dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts --no-audit
+
+      - name: Audit full and production dependency trees
+        run: |
+          npm audit --audit-level=high
+          npm audit --omit=dev --audit-level=high
 
       - name: Run portable builds and existing tests
         run: node scripts/check-local.mjs
@@ -64,6 +69,8 @@ jobs:
       - name: MVP policy, release and production smoke (synthetic, local only)
         run: |
           set -euo pipefail
+          node scripts/mvp/check-rsc.mjs
+          node --test scripts/mvp/security.test.mjs
           node --test scripts/mvp/policy.test.mjs
           node --test scripts/mvp/schema.test.mjs scripts/mvp/matches-release.test.mjs
           node scripts/mvp/release.mjs

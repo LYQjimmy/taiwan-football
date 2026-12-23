@@ -126,7 +126,7 @@ node scripts/mvp/staging.mjs rollback site $env:RPL_OLD_SITE
 
 ## 4　最低必要的真實賽程驗證
 
-**核准**。現行 `matchGrant` 只接受 production。Staging 保持合成，禁止冒用正式標記。因此須另准一次**原 Sites 正式環境停讀試跑**，涉及正式備份、必要遷移、受控部署、Secret、正式 D1 寫入、短時 Cron 和真實上游。不同意正式寫入就停在第 3 批。API-Football [免費方案](https://www.api-football.com/pricing) 標示每日 100、可用賽季有限。[條款](https://www.api-football.com/terms) 不代授網站發布權。先核對帳戶可用賽季、實際限額、UTC 日界、硬停、無自動扣款、取用及保存權、資料保留期限；公開展示另驗。若無當季權限，停止，不能開 fallback。
+**核准**。現行 `matchGrant` 只接受 production。Staging 保持合成，禁止冒用正式標記。因此須另准一次**原 Sites 正式環境停讀試跑**，涉及正式備份、必要遷移、受控部署、Secret、正式 D1 寫入、短時 Cron 和真實上游。不同意正式寫入就停在第 3 批。API-Football [免費方案](https://www.api-football.com/pricing) 標示每日 100、可用賽季有限。[條款](https://www.api-football.com/terms) 不代授網站發布權。僅接受[官方直申 Free 帳戶](authorization.md)，排除 RapidAPI。先核對帳戶可用賽季、實際限額、UTC 日界、硬停、無自動扣款、取用及保存權、資料保留期限；公開展示另驗。若無當季權限，停止，不能開 fallback。
 
 1. 由發布人核對原 Sites 專案、URL、audience、現有 D1、綁定及安全舊版，關兩區讀取、同步及所有舊 Cron，隔離寫入與外部快取。比照第 3 批備份但用另行核准的正式設定，確認復原。核對實際 journal 及 SQL，只透過原管理機制套待套項。若無法證實歷史一致則停。透過原 [Sites 流程](../cross-platform-development.md) 發布該 SHA 的停讀版，保留 DB、ASSETS、IMAGES、r2 和網址。這一步是人工正式部署，不可用 Staging CLI，沒有已驗證的 Sites 發布 shell 指令。
 2. 新 `MATCHES_SIDECAR_TOKEN` 只給主站與 Matches。`API_FOOTBALL_KEY` 只給 Matches。用既有加密設定通道，禁止傳命令列。不要配置 FOOTBALL_DATA_KEY、News、Meta 或 Gemini 憑證。Romano 禁用，433 不擷取、不發布。核對沒有舊 Secret 殘留。
