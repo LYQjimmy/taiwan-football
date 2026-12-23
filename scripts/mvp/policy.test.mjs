@@ -43,7 +43,8 @@ test("source opt-in, expiry, revocation and mixed evidence",()=>{
   assert.ok(!allowedEdition({...a,source:"fabriziorom"}));
   assert.ok(!allowedEdition({...a,sources:[...a.sources,{name:"fabriziorom"}]}));
 });
-test("deployed entries cannot schedule a provider with only credentials",async()=>{
+test("deployed entries cannot schedule a provider with only credentials",async t=>{
+  t.mock.method(globalThis,"fetch",async()=>assert.fail("unexpected network"));
   const {default:matches}=await import("../../matches-sidecar/dist/index.js");
   const {default:news}=await load("sidecar/src/mvp.ts");
   for(const worker of [matches,news]) await worker.scheduled({scheduledTime:Date.UTC(2026,0,1,0,17)},
