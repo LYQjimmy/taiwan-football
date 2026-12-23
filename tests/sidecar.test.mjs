@@ -1,3 +1,4 @@
+import { importWorker } from "./import-worker.mjs";
 import Ajv from "ajv";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -13,7 +14,7 @@ const workerUrl = new URL("../dist/server/index.js", import.meta.url);
 workerUrl.searchParams.set("sidecar-test", `${process.pid}-${Date.now()}`);
 process.env.NODE_ENV = "test";
 process.env.NEWS_SIDECAR_TOKEN = token;
-const { default: worker } = await import(workerUrl.href);
+const { default: worker } = await importWorker(workerUrl.href);
 
 async function migrations(limit = Infinity) {
   const database = new DatabaseSync(":memory:");
@@ -2838,8 +2839,8 @@ for(const route of ["site","sidecar"]) for(const [loss,change] of [
 });
 
 async function runtimeDatabase(t) {
-  const { Miniflare } = await import("miniflare");
-  const mf = new Miniflare({
+  const { localRuntime } = await import("../scripts/mvp/miniflare.mjs");
+  const mf = localRuntime({
     modules: true, script: "export default { fetch() { return new Response(null) } }",
     d1Databases: ["DB"], d1Persist: false,
     outboundService() { throw new Error("unexpected network"); },

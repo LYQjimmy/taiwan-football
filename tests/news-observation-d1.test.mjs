@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { localRuntime } from "../scripts/mvp/miniflare.mjs";
 import { build } from "vite";
 
 async function services(entry) {
@@ -15,7 +15,7 @@ async function services(entry) {
 }
 
 test("P5-G02 G05 G06 local Miniflare D1 migration, A-B-A, storage and rollback",async t=>{
-  const mf=new Miniflare({modules:true,script:"export default { fetch(){ return new Response(null) } }",
+  const mf=localRuntime({modules:true,script:"export default { fetch(){ return new Response(null) } }",
     d1Databases:["DB"],d1Persist:process.cwd()+"/.test-results/d1-"+crypto.randomUUID(),
     outboundService:()=>{throw Error("unexpected network");}});
   t.after(()=>mf.dispose());
@@ -100,7 +100,7 @@ function baseAnalysis() {
 
 // Independent D1 tests run against one sequential lifecycle with synthetic data.
 test("Independent Miniflare checks",async t=>{
- const mf=new Miniflare({modules:true,script:"export default {fetch(){return new Response(null)}}",d1Databases:["DB"],
+ const mf=localRuntime({modules:true,script:"export default {fetch(){return new Response(null)}}",d1Databases:["DB"],
    d1Persist:false,outboundService:()=>{throw Error("external network blocked")}});
  t.after(()=>mf.dispose());
  const db=await mf.getD1Database("DB");

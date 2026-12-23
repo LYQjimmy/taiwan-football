@@ -13,7 +13,7 @@
 
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { Miniflare } from "miniflare";
+import { localRuntime } from "../../../scripts/mvp/miniflare.mjs";
 
 import { LEDGER_MIGRATIONS, ROOT, withSqlClock } from "./harness.mjs";
 
@@ -160,7 +160,7 @@ export async function createMiniflareDatabase(
   migrations = LEDGER_MIGRATIONS,
   { name = `matches-acceptance-${crypto.randomUUID()}` } = {},
 ) {
-  const mf = new Miniflare({
+  const mf = localRuntime({
     name,
     modules: true,
     script: "export default { fetch() { return new Response('ok'); } };",

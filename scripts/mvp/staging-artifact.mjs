@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { appendFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { checkBuild, checkPins, databaseName, localId, workers } from "./staging-guard.mjs";
+import { checkBuild, checkPins, databaseName, localId, workers, stagingVars } from "./staging-guard.mjs";
+import { verifyRsc } from "./check-rsc.mjs";
 import { migrations } from "./local.mjs";
 
 const output = resolve(".test-results");
@@ -56,12 +57,7 @@ export async function stagingConfig() {
   const base = await readJson("config/mvp/staging.json");
   assert.deepEqual(base,{
     name:workers.site,workers_dev:false,preview_urls:false,routes:[],triggers:{crons:[]},
-    vars:{
-      MVP_STAGE:"staging",MVP_NEWS_READ:"433",MVP_MATCHES_READ:"enabled",
-      SITES_INTERNAL_BASE_URL:"https://staging.invalid",MATCHES_QUOTA_GOVERNANCE:"enabled",
-      MATCHES_QUOTA_CAP_SCHEDULE:"0",MATCHES_QUOTA_CAP_MANUAL:"0",MATCHES_QUOTA_CAP_RETRY:"0",
-      MATCHES_QUOTA_LIMIT:"1",MATCHES_QUOTA_SAFETY_BUFFER:"1",
-    },
+    vars:stagingVars,
   });
   for (const name of ["sidecar","matches-sidecar"]) {
     const worker=await readJson(name+"/wrangler.jsonc");
@@ -107,7 +103,7 @@ export async function buildPackage({base,pins}) {
     ...(pins.accountId ? {account_id:pins.accountId} : {})};
   await writeJson(resolve(dir,"server/wrangler.json"),{
     ...common,main:"stage.js",no_bundle:true,rules:built.rules,compatibility_flags:built.compatibility_flags,
-    assets:{binding:"ASSETS",directory:"../client"},images:{binding:"IMAGES"},
+    assets:{binding:"ASSETS",directory:"../client",run_worker_first:true},images:{binding:"IMAGES"},
     d1_databases:[{binding:"DB",database_name:databaseName,database_id:pins.databaseId??localId,migrations_dir:"../migrations"}],
   });
   for (const [name,file] of [["matches","matches-sidecar/dist/index.js"],["news","sidecar/src/mvp.ts"]]) {
@@ -115,6 +111,7 @@ export async function buildPackage({base,pins}) {
     await copy(file,name+"/index.js");
     await writeJson(resolve(dir,name,"wrangler.json"),{...common,name:workers[name],main:"index.js",no_bundle:true});
   }
+  await verifyRsc(src,dir,true);
   assert.deepEqual(currentRef(),ref);
   const build = {...ref,builtAt:Date.now(),digest:await digestTree(dir)};
   await writeJson(pointer,{folder:root.slice(output.length+1),build});

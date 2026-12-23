@@ -41,7 +41,9 @@ function fixture(action="deploy") {
     resources.set(path+"/subdomain",{enabled:false,previews_enabled:false});
     resources.set(path+"/schedules",{schedules:[]});
     for(const version of [versions[role],id(5)]){
-      const bindings=role==="site"?[{type:"d1",name:"DB",id:pins.databaseId}]:[];
+      const bindings=role==="site"?[{type:"d1",name:"DB",id:pins.databaseId},
+        {type:"assets",name:"ASSETS"},{type:"images",name:"IMAGES"}]:[];
+      bindings.push({type:"plain_text",name:"MVP_STAGE",text:"staging"});
       resources.set(path+"/versions/"+version,{id:version,resources:{bindings}});
     }
   }
@@ -67,6 +69,17 @@ test("no real trust root was configured for this release",async()=>{
   assert.throws(()=>checkPins({}),/trusted identity/);
   const {pins:config}=await stagingConfig();
   assert.throws(()=>checkPins(config),/trusted identity/);
+});
+
+test("signed inspection performs only the 14 GETs and cannot authorize a write",async()=>{
+  const f=fixture("inspect");
+  await f.run();
+  assert.equal(f.paths.length,14);
+  assert.equal(f.calls(),0);
+  f.input.request.action="deploy";
+  await assert.rejects(f.run(),/approval mismatch/);
+  assert.equal(f.paths.length,14);
+  assert.equal(f.calls(),0);
 });
 
 for(const action of ["deploy","migrate","rollback"]) test("mock only: "+action+" checks ownership before callback",async()=>{
@@ -112,6 +125,11 @@ for(const [name,change] of Object.entries({
   "Worker version drift": f=>f.resources.get(f.sitePath+"/deployments").deployments[0].versions[0].version_id=id(9),
   "split traffic": f=>f.resources.get(f.sitePath+"/deployments").deployments[0].versions[0].percentage=90,
   "foreign binding": f=>f.resources.get(f.sitePath+"/versions/"+versions.site).resources.bindings[0].id=id(9),
+  "missing assets": f=>f.resources.get(f.sitePath+"/versions/"+versions.site).resources.bindings.splice(1,1),
+  "wrong images": f=>f.resources.get(f.sitePath+"/versions/"+versions.site).resources.bindings[2].name="OTHER",
+  "production flag": f=>f.resources.get(f.sitePath+"/versions/"+versions.site).resources.bindings.at(-1).text="production",
+  "unexpected plaintext": f=>f.resources.get(f.sitePath+"/versions/"+versions.site).resources.bindings.push({type:"plain_text",name:"API_FOOTBALL_KEY"}),
+  "duplicate binding": f=>f.resources.get(f.sitePath+"/versions/"+versions.site).resources.bindings.push({type:"assets",name:"ASSETS"}),
   "wrong rollback version": f=>f.resources.get(f.sitePath+"/versions/"+id(5)).id=id(9),
   "public preview": f=>f.resources.get(f.sitePath+"/subdomain").previews_enabled=true,
   "active Cron": f=>f.resources.get(f.sitePath+"/schedules").schedules.push({}),

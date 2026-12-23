@@ -1,3 +1,4 @@
+import { importWorker } from "../../import-worker.mjs";
 // D-08 (audit M-19), page contract: the page must show the full-success time
 // and the last-data time as two distinct labels, never one borrowed timestamp.
 // A never-synced competition must say so instead of showing the migration time,
@@ -28,7 +29,7 @@ let worker;
 before(async () => {
   harness = await startHarness(["ingest"]);
   WORKER_MODULE.searchParams.set("sync-state-page", `${process.pid}-${Date.now()}`);
-  ({ default: worker } = await import(WORKER_MODULE.href));
+  ({ default: worker } = await importWorker(WORKER_MODULE.href));
 });
 
 after(async () => {

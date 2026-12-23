@@ -744,6 +744,13 @@ async function governedRequest(
   if (ctx.env.MVP_STAGE && !matchGrant(ctx.env, ctx.clock().getTime())) {
     throw new GovernedStop("source_grant_expired");
   }
+  // A newer daily header can exhaust the buffer after claim B. Keep the
+  // settlement path open, but never spend another provider unit.
+  if (ctx.env.MVP_STAGE && url.origin === "https://v3.football.api-sports.io" &&
+      ctx.providerRemaining !== null &&
+      ctx.providerRemaining <= Number(ctx.env.MATCHES_QUOTA_SAFETY_BUFFER)) {
+    throw new GovernedStop("quota_provider_exhausted");
+  }
   const timeoutMs = options.timeoutMs ?? GOVERNED_TIMEOUT_MS;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -783,13 +790,16 @@ function applyObservation(ctx: GovernedContext, observation: QuotaObservation) {
     // G-04: a sample attributed to another UTC day is not a transient error.
     throw new GovernedStop("day_mismatch");
   }
+  if (ctx.env.MVP_STAGE && observation.limit !== Number(ctx.env.MVP_FREE_DAILY_REQUESTS)) {
+    throw new GovernedStop("observation_invalid");
+  }
   if (ctx.observation && observation.used < ctx.observation.used) {
     // A newer same-day counter regression is anomalous, not a network failure.
     throw new GovernedStop("quota_counter_mismatch");
   }
   if (
     ctx.observation &&
-    observation.observedAt <= ctx.observation.observedAt
+    observation.observedAt < ctx.observation.observedAt
   ) {
     return;
   }
@@ -1320,6 +1330,7 @@ async function tryStatusObservation(ctx: GovernedContext) {
     { headers: apiFootballHeaders(ctx.env) },
     { tail: STATUS_TAIL },
   );
+  if (result.response.status === 429) throw new GovernedStop("quota_rate_limited");
   const applicationError = isRecord(result.body)
     ? providerApplicationErrorClass(result.body.errors)
     : null;
@@ -1336,11 +1347,13 @@ async function tryStatusObservation(ctx: GovernedContext) {
     throw new GovernedStop("quota_unknown");
   }
   if (!result.response.ok) {
+    if (ctx.env.MVP_STAGE) throw new GovernedStop("quota_unknown");
     ctx.tags.add("quota_observation_degraded");
     return;
   }
   const observation = parseStatusObservation(result.body, ctx.clock().toISOString());
   applyObservation(ctx, observation);
+  if (ctx.providerRemaining === 0) throw new GovernedStop("quota_provider_exhausted");
 }
 
 async function runGovernedMatchSync(
@@ -1420,6 +1433,7 @@ async function runGovernedMatchSync(
         ctx.tags.add(error.code);
         return unsuccessfulRun(error.code, from, to, { tags: [...ctx.tags] });
       }
+      if (env.MVP_STAGE) return unsuccessfulRun("quota_unknown", from, to);
       ctx.tags.add("quota_observation_degraded");
     }
   } else {
@@ -1774,6 +1788,14 @@ async function runGovernedMatchSync(
           );
           return parsed ? [parsed] : [];
         });
+        // A truncated or malformed page must not refresh the full-sync time.
+        const { paging, response, results: count } = result.body;
+        if (fixtures.length !== response.length ||
+            (count !== undefined && count !== response.length) ||
+            (paging !== undefined && (!isRecord(paging) || paging.current !== 1 || paging.total !== 1))) {
+          pushTaskResults(results, task, false, [], "provider_invalid_response");
+          continue;
+        }
         pushTaskResults(results, task, true, fixtures);
       } catch (error) {
         if (error instanceof GovernedStop) {
@@ -1812,7 +1834,10 @@ async function runGovernedMatchSync(
   // Football-data is audit-only: no claim, no daily counter. It is skipped
   // after a 429/auth/quota stop (§11.1) and when the budget cannot hold the
   // whole parallel batch plus the ingest POST.
-  if (stop === null) {
+  // The approved MVP has one source. An intentionally disabled audit
+  // provider must not turn six successful competitions into partial runs.
+  const includeAudit = env.MVP_STAGE !== "production";
+  if (includeAudit && stop === null) {
     if (ctx.budget.used + fdUpper + 1 <= limit) {
       await waitForPacing(ctx, 0);
       const footballData = await governedFootballData(ctx, from, to);
@@ -1826,7 +1851,7 @@ async function runGovernedMatchSync(
       // leave no room for the settlement POST; record the guard in the run tags.
       ctx.tags.add("subrequest_budget_exhausted");
     }
-  } else {
+  } else if (includeAudit) {
     results.push(
       ...COMPETITIONS
         .filter((competition) => competition.footballDataCode)

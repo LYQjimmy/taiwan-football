@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { Miniflare } from "miniflare";
+import { localRuntime } from "./miniflare.mjs";
 import { build } from "vite";
 
 const {entries} = JSON.parse(await readFile("drizzle/meta/_journal.json","utf8"));
@@ -19,17 +19,31 @@ export async function site(bindings = syntheticReads, root = "dist", persist = f
   const config = JSON.parse(await readFile(resolve(base,"wrangler.json"),"utf8"));
   const paths = (await readdir(base,{recursive:true})).filter(p=>p.endsWith(".js") && p!==config.main);
   const blocked = [];
-  const mf = new Miniflare({
-    host:"127.0.0.1", port:0, modulesRoot:base,
+  const worker = {
+    modulesRoot:base,
     modules:[config.main,...paths].map(p=>({type:"ESModule",path:resolve(base,p)})),
     compatibilityFlags:config.compatibility_flags, compatibilityDate:config.compatibility_date,
     assets:{directory:resolve(root,"client"),binding:"ASSETS",routerConfig:{has_user_worker:true}},
-    d1Databases:["DB"], d1Persist:persist, bindings,
+    d1Databases:["DB"], bindings,
     outboundService:req=>{blocked.push(new URL(req.url).hostname);return new Response(null,{status:403})}
-  });
+  };
+  const local = {host:"127.0.0.1",port:0,d1Persist:persist};
+  const staging = config.main==="stage.js";
+  if (staging) assert.equal(config.assets.run_worker_first,true);
+  // The loopback proxy exists only inside this Miniflare instance.
+  const mf = localRuntime(staging ? {...local,workers:[{
+    name:"local-gateway",modules:true,compatibilityDate:config.compatibility_date,
+    serviceBindings:{SITE:{name:"staging",entrypoint:"PrivateStaging"}},
+    script:"export default { fetch(request,env){ return env.SITE.fetch(request); } }",
+    outboundService:worker.outboundService,
+  },{...worker,name:"staging"}]} : {...local,...worker});
   try {
     const url = await mf.ready;
-    return {url,db:await mf.getD1Database("DB"),async close(){
+    if(staging) {
+      const direct = await mf.getWorker("staging");
+      assert.equal((await direct.fetch("https://staging.invalid/")).status,404);
+    }
+    return {url,db:await mf.getD1Database("DB",staging?"staging":undefined),async close(){
       await mf.dispose();
       assert.deepEqual(blocked,[]);
     }};

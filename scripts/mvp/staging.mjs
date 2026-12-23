@@ -8,7 +8,7 @@ import { buildPackage, cleanEnv, executionCopy, stagingConfig } from "./staging-
 import { checkPins, guardedRun, readOnlyClient, workers } from "./staging-guard.mjs";
 
 const [action="preflight",target,version=null,...extra] = process.argv.slice(2);
-const remote = ["deploy","rollback","migrate"].includes(action);
+const remote = ["inspect","deploy","rollback","migrate"].includes(action);
 assert.ok(remote || ["build","preflight","dry-run","smoke","migrate-local"].includes(action),"unknown command");
 assert.ok(extra.length===0 && (remote || !target),"unexpected arguments");
 const config = await stagingConfig();
@@ -42,6 +42,24 @@ if(action==="build") {
     try {
       await seed(app.db);
       await smoke(app.url);
+      const icon=await fetch(new URL("/favicon.svg",app.url),{redirect:"error"});
+      assert.equal(icon.status,200);
+      assert.match(icon.headers.get("x-robots-tag")??"",/noindex/);
+      assert.match(await icon.text(),/<svg/);
+      const html=await (await fetch(app.url,{redirect:"error"})).text();
+      const chunk=html.match(/(?:href|src)="(\/_next\/static\/[^"]+\.js)"/);
+      assert.ok(chunk,"missing client JS");
+      const js=await fetch(new URL(chunk[1],app.url),{redirect:"error"});
+      assert.equal(js.status,200);
+      assert.match(js.headers.get("content-type")??"",/javascript/);
+      assert.match(js.headers.get("cache-control")??"",/no-store/);
+      assert.match(js.headers.get("x-robots-tag")??"",/noindex/);
+      assert.ok((await js.text()).length);
+      for(const path of ["/","/api/internal/matches-sidecar/quota/claim","/api/internal/matches-sidecar/ingest"]){
+        const r=await fetch(new URL(path,app.url),{method:"POST",redirect:"error"});
+        assert.equal(r.status,404);
+        assert.match(r.headers.get("cache-control")??"",/no-store/);
+      }
       for(const path of ["/","/robots.txt","/sitemap.xml","/api/internal/news-sidecar/state"]){
         const r=await fetch(new URL(path,app.url),{redirect:"error"});
         assert.match(r.headers.get("x-robots-tag")??"",/noindex/);
@@ -67,8 +85,12 @@ if(action==="build") {
     const request={action,target,version};
     const envelope=JSON.parse(await readFile(process.env.STAGING_APPROVAL_FILE,"utf8"));
     const token=process.env.STAGING_READ_TOKEN;
-    assert.ok(process.env.STAGING_CF_TOKEN && token && token!==process.env.STAGING_CF_TOKEN,
-      "separate read and execution credentials required");
+    if(action==="inspect"){
+      assert.ok(!process.env.STAGING_CF_TOKEN,"remove execution credential before inspection");
+    } else {
+      assert.ok(process.env.STAGING_CF_TOKEN && token && token!==process.env.STAGING_CF_TOKEN,
+        "separate read and execution credentials required");
+    }
     await guardedRun({pins,build,ref,request,envelope},{
       get:readOnlyClient(token),recheck,
       invoke(){

@@ -13,7 +13,10 @@ const organizationId = `${homeUrl}#organization`;
 const websiteId = `${homeUrl}#website`;
 
 export const metadata: Metadata = {
-  title: "職業足球賽制介紹",
+  // All homepage links are absolute. Preserve the root slash and title
+  // when Vinext applies same-segment metadata rules.
+  metadataBase: null,
+  title: { absolute: `職業足球賽制介紹｜${SITE_NAME}` },
   description: HOME_DESCRIPTION,
   alternates: { canonical: homeUrl },
   robots: getRobotsMetadata(),
