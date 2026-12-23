@@ -24,10 +24,10 @@ export async function site(bindings = syntheticReads, root = "dist", persist = f
     modules:[config.main,...paths].map(p=>({type:"ESModule",path:resolve(base,p)})),
     compatibilityFlags:config.compatibility_flags, compatibilityDate:config.compatibility_date,
     assets:{directory:resolve(root,"client"),binding:"ASSETS",routerConfig:{has_user_worker:true}},
-    d1Databases:["DB"], d1Persist:persist, bindings,
+    d1Databases:["DB"], bindings,
     outboundService:req=>{blocked.push(new URL(req.url).hostname);return new Response(null,{status:403})}
   };
-  const local = {host:"127.0.0.1",port:0};
+  const local = {host:"127.0.0.1",port:0,d1Persist:persist};
   const staging = config.main==="stage.js";
   if (staging) assert.equal(config.assets.run_worker_first,true);
   // The loopback proxy exists only inside this Miniflare instance.

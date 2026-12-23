@@ -5,7 +5,33 @@ import { cp, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { verifyRsc } from "./check-rsc.mjs";
 
+import { localRuntime } from "./miniflare.mjs";
+
 const require = createRequire(import.meta.url);
+
+test("Miniflare keeps local D1 across restarts, isolates directories and blocks outbound fetch", async()=>{
+  const root=await mkdtemp(resolve(".test-results","restart-"));
+  async function inspect(folder, expected) {
+    let blocked=0;
+    const mf=localRuntime({
+      host:"127.0.0.1",port:0,modules:true,
+      script:"export default { fetch(){ return fetch('https://offline.invalid/') } }",
+      d1Databases:["DB"],d1Persist:resolve(root,folder),
+      outboundService:()=>{blocked++;return new Response(null,{status:403})},
+    });
+    try {
+      const db=await mf.getD1Database("DB");
+      await db.prepare("CREATE TABLE IF NOT EXISTS probe (id INTEGER PRIMARY KEY)").run();
+      assert.equal(await db.prepare("SELECT count(*) n FROM probe").first("n"),expected);
+      await db.prepare("INSERT INTO probe DEFAULT VALUES").run();
+      assert.equal((await mf.dispatchFetch("http://localhost/")).status,403);
+      assert.equal(blocked,1);
+    } finally {await mf.dispose()}
+  }
+  await inspect("original",0);
+  await inspect("original",1);
+  await inspect("other",0);
+});
 
 test("Drizzle loader and Satori resolve the reviewed patches and retain their APIs", async()=>{
   const kit=createRequire(require.resolve("@esbuild-kit/core-utils"));
