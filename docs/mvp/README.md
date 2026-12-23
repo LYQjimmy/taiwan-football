@@ -4,6 +4,8 @@
 
 閱讀順序為[驗收證據與重現](evidence.md)、[授權與免費額度](authorization.md)、[備份及緊急停止](recovery.md)、[日常維運與 NVIDIA 評估](operations.md)。
 
+RPL-01 請依[分批放行單](rpl-01.md)執行。新增簽核唯讀核查、具名私有入口及單一賽程來源驗收。以下保留 PR #27 交接背景。
+
 ## 1. 本機準備
 
 乾淨 worktree 使用 Node 24 與鎖定依賴。執行下列 PowerShell 指令，每步檢查退出碼，失敗就停止發布。不要放入任何真實環境變數或帳戶設定。

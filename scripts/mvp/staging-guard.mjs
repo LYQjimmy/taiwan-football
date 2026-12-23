@@ -36,8 +36,8 @@ export function checkApproval({ pins, request, build, ref, envelope }, now) {
   checkBuild(build, ref, now);
   requireCheck(ref.branch !== "HEAD", "detached remote release");
   const { action, target, version } = request;
-  requireCheck(roles.includes(target) && ["deploy","rollback","migrate"].includes(action)
-    && (action !== "migrate" || target === "site")
+  requireCheck(roles.includes(target) && ["inspect","deploy","rollback","migrate"].includes(action)
+    && (!["migrate","inspect"].includes(action) || target === "site")
     && (action === "rollback" ? uuid.test(version) : version === null), "command");
   const key = createPublicKey({key:Buffer.from(pins.approvalKeySpki,"base64"),type:"spki",format:"der"});
   requireCheck(key.asymmetricKeyType === "ed25519" && typeof envelope?.payload === "string"
@@ -91,10 +91,29 @@ export async function readOwnership(pins, versions, request, get) {
       const db = bindings.filter(b=>b.type === "d1");
       requireCheck(role === "site" ? db.length === 1 && db[0].name === "DB" && db[0].id === pins.databaseId
         : db.length === 0, "Worker D1 binding");
-      requireCheck(bindings.every(b=>["plain_text","d1","images","assets"].includes(b.type)), "unexpected binding");
+      const expected = role === "site" ? { DB:"d1", ASSETS:"assets", IMAGES:"images" } : {};
+      for (const [name,type] of Object.entries(expected)) {
+        requireCheck(bindings.some(b=>b.name===name && b.type===type), "missing binding");
+      }
+      requireCheck(new Set(bindings.map(b=>b.name)).size===bindings.length &&
+        bindings.every(b=>b.type==="plain_text" ? safeVar(b) :
+          Object.hasOwn(expected,b.name) && expected[b.name]===b.type), "unexpected binding");
     }
   }
 }
+
+// A textual binding can be a misplaced credential or a production endpoint.
+// Never print its value or accept release switches outside the staging profile.
+function safeVar({name,text}) {
+  return Object.hasOwn(stagingVars,name) && stagingVars[name]===text;
+}
+
+export const stagingVars = Object.freeze({
+  MVP_STAGE:"staging",MVP_NEWS_READ:"433",MVP_MATCHES_READ:"enabled",
+  SITES_INTERNAL_BASE_URL:"https://staging.invalid",MATCHES_QUOTA_GOVERNANCE:"enabled",
+  MATCHES_QUOTA_CAP_SCHEDULE:"0",MATCHES_QUOTA_CAP_MANUAL:"0",MATCHES_QUOTA_CAP_RETRY:"0",
+  MATCHES_QUOTA_LIMIT:"1",MATCHES_QUOTA_SAFETY_BUFFER:"1",
+});
 
 export function readOnlyClient(token, transport = fetch) {
   requireCheck(!!token, "missing read-only credential");
@@ -116,5 +135,6 @@ export async function guardedRun(input, { get, recheck, invoke, clock = Date.now
   await readOwnership(input.pins,versions,input.request,get);
   const fresh = await recheck();
   checkApproval({...input,...fresh},clock());
+  if (input.request.action === "inspect") return;
   return invoke();
 }

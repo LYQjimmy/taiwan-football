@@ -65,6 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           node --test scripts/mvp/policy.test.mjs
+          node --test scripts/mvp/schema.test.mjs scripts/mvp/matches-release.test.mjs
           node scripts/mvp/release.mjs
           node scripts/mvp/smoke.mjs
 
@@ -78,6 +79,7 @@ jobs:
           node scripts/mvp/staging.mjs build
           node scripts/mvp/staging.mjs preflight
           node scripts/mvp/staging.mjs migrate-local
+          node scripts/mvp/staging.mjs dry-run
           node scripts/mvp/staging.mjs smoke
 
       - name: Typecheck
