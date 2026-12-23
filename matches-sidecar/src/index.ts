@@ -1,3 +1,4 @@
+import { withinBudget, type BudgetEnv } from "../../lib/matches/mvp-budget";
 import {
   COMPETITIONS,
   getApiFootballFixtureLeagueIds,
@@ -41,7 +42,7 @@ type QuotaObservation = {
   source: "status" | "header" | "config";
 };
 
-interface Env {
+interface Env extends BudgetEnv {
   API_FOOTBALL_KEY?: string;
   FOOTBALL_DATA_KEY?: string;
   MATCHES_SIDECAR_TOKEN?: string;
@@ -2068,7 +2069,10 @@ const worker = {
     env: Env,
     ctx: ExecutionContext,
   ) {
-    ctx.waitUntil(runScheduledMatchSync(env));
+    if (!Number.isFinite(_controller.scheduledTime) ||
+        !withinBudget(env, _controller.scheduledTime) || !env.API_FOOTBALL_KEY?.trim()) return;
+    // This provider has no D1 daily reservation protocol. Never fall back to it.
+    ctx.waitUntil(runScheduledMatchSync({ ...env, FOOTBALL_DATA_KEY: undefined }));
   },
 };
 
