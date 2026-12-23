@@ -71,6 +71,7 @@ if(action==="smoke"){
       const r=await fetch(new URL(path,app.url));
       assert.match(r.headers.get("x-robots-tag")??"",/noindex/);
       assert.equal(r.status,path==="/"||path==="/robots.txt"?200:404);
+      if(path==="/") assert.match(await r.text(), /<meta [^>]*name="robots"[^>]*content="noindex,/);
       if(path==="/robots.txt") assert.match(await r.text(),/Disallow: \//);
     }
   } finally {await app.close()}

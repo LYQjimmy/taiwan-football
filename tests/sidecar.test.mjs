@@ -158,10 +158,12 @@ test("sidecar source is Free-plan compatible, has no public fetch handler, and u
   assert.match(source, /sites_state_http_/);
   assert.doesNotMatch(source, /console\.log\([^\n]*(caption|authorization|META_PAGE_ACCESS_TOKEN|GEMINI_API_KEY)/i);
   assert.doesNotMatch(source, /temperature\s*:|topP\s*:|topK\s*:|candidateCount\s*:|thinkingBudget\s*:|googleSearch|\btools\s*:/);
-  assert.match(config, /"\*\/5 \* \* \* \*"/);
+  assert.deepEqual(JSON.parse(config).triggers.crons, []);
   assert.doesNotMatch(config, /"limits"\s*:|"cpu_ms"\s*:/);
   assert.match(config, /"workers_dev": false/);
-  for (const name of ["META_PAGE_ACCESS_TOKEN", "META_IG_BUSINESS_ACCOUNT_ID", "META_GRAPH_VERSION", "GEMINI_API_KEY", "NEWS_SIDECAR_TOKEN"]) assert.match(config, new RegExp(`"${name}"`));
+  assert.equal(JSON.parse(config).main, "src/mvp.ts");
+  assert.equal(JSON.parse(config).secrets, undefined);
+  assert.equal(JSON.parse(config).vars, undefined);
   assert.doesNotMatch(config, /EA[A-Za-z0-9]{30,}|AIza[A-Za-z0-9_-]{30,}|Bearer\s+[A-Za-z0-9._-]{20,}/);
 });
 

@@ -43,6 +43,19 @@ try {
         main:document.querySelectorAll("main").length,
         h1:document.querySelectorAll("h1").length
       }));
+      assert.equal(data.main,1,label);
+      assert.equal(data.h1,1,label);
+      assert.equal(await page.locator("html").getAttribute("lang"),"zh-Hant-TW");
+      if(label!=="missing"){
+        const expected="https://football-competition-guide-tw.jimmy484002.chatgpt.site"+new URL(page.url()).pathname;
+        assert.equal(await page.locator('link[rel="canonical"]').getAttribute("href"),expected,label);
+        assert.equal(await page.locator('meta[property="og:url"]').getAttribute("content"),expected,label);
+        assert.ok(await page.locator('meta[property="og:title"]').getAttribute("content"));
+        assert.ok(await page.locator('meta[name="description"]').getAttribute("content"));
+        assert.ok(await page.title());
+        assert.equal(await page.locator('nav[aria-label="主要分頁"]').count(),1);
+        assert.equal(await page.locator("img:not([alt])").count(),0);
+      }
       report.push({width,label,...data});
       console.log(width,label,JSON.stringify(data));
       if(["matches","detail","news","home"].includes(label))

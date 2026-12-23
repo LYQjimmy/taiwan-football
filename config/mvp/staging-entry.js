@@ -11,6 +11,9 @@ export default {
     const result = new Response(response.body,response);
     for (const [key,value] of Object.entries(headers)) result.headers.set(key,value);
     result.headers.set("Content-Security-Policy","img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'");
-    return result;
+    if (!result.headers.get("content-type")?.includes("text/html")) return result;
+    return new HTMLRewriter().on('meta[name="robots"], meta[name="googlebot"]', {
+      element(tag) { tag.setAttribute("content","noindex, nofollow, noarchive"); }
+    }).transform(result);
   }
 };
