@@ -4,10 +4,10 @@
 
 | 對象 | 目前允許 | 放行前應核對 |
 | --- | --- | --- |
-| [API-Football](https://www.api-football.com/pricing) | 關閉。優先評估唯一有每日 claim 的供應商 | 公開免費方案列出每日 100 次、賽季有限。需確認實際帳戶、UTC 重置、硬停與無自動收費、賽季、展示、快取、再發布及到期日。該數字未寫成程式預設。 |
+| [API-Football](https://www.api-football.com/pricing) | 關閉。優先評估唯一有每日 claim 的供應商 | 公開免費方案列出每日 100 次、賽季有限。需確認實際帳戶、UTC 重置、硬停與無自動收費、賽季、展示、快取、再發布及到期日。INT-02 僅以 100 作為防誤設上限，仍須提供已核實的設定。 |
 | [football-data.org](https://www.football-data.org/pricing) | MVP 排程強制移除第二把 key | 公開免費方案每分鐘 10 次。既有實作為速率限制，沒有同等日額度保留。另行審核使用條款及治理前停用。 |
 | 賽事圖、隊徽、來源頭像 | 不從外站載入 | 另需素材展示與轉載權。MVP 用賽事縮寫和隊名首字。 |
-| [Meta / Instagram](https://developers.facebook.com/docs/instagram-platform/) 與 433 | 禁止擷取。只可獨立放行符合既有證據及授權的 433 讀取 | 須取得平台權限、內容方授權、保存期限、撤回和 AI 處理依據。現行協定綁定雙來源，單來源擷取須另案實作及驗收。 |
+| [Meta / Instagram](https://developers.facebook.com/docs/instagram-platform/) 與 433 | 禁止擷取。只可獨立放行符合既有證據及授權的 433 讀取 | 須取得平台權限、內容方授權、保存期限、撤回和 AI 處理依據。既有 Sidecar 協定綁定雙來源。INT-02 的主站單來源流程已完成本機合成驗收，尚無正式擷取入口。 |
 | Romano / fabriziorom | **禁止** | 不得建立真實 grant、抓取、加工、刊登或用於混合證據。沒有開關能放寬這項規則。 |
 | [Gemini](https://ai.google.dev/gemini-api/docs/pricing) | 禁止呼叫，含探測 | 確認模型可用、資料用途與地區、免費硬停、模型授權及獨立額度控制後另案審議。 |
 | Sites、[Workers](https://developers.cloudflare.com/workers/platform/pricing/)、[D1](https://developers.cloudflare.com/d1/platform/pricing/) | 僅本機 | 確認實際帳戶無增額計費、Images、Logs、儲存、既有用量及私有存取成本。未驗證前不部署。 |

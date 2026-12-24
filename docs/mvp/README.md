@@ -1,5 +1,7 @@
 # 台灣足球人 MVP 發布手冊
 
+最新本機產品進度見 [INT-02 功能矩陣](int-02.md)。正式新聞擷取、Staging 和部署仍未放行。
+
 **目前只完成本機整備。Staging 與正式上線均待授權。** 基準為 [development b8e8ba7](https://github.com/LYQjimmy/taiwan-football/commit/b8e8ba73e85b63a6909fce0f8e8a24d36798710f)，沿用 #24、#25、#26。原 Sites 專案與正式網址不變。GitHub PR 不會代替部署。
 
 閱讀順序為[驗收證據與重現](evidence.md)、[授權與免費額度](authorization.md)、[備份及緊急停止](recovery.md)、[日常維運與 NVIDIA 評估](operations.md)。
