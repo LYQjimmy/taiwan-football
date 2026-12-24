@@ -52,13 +52,17 @@ export async function site(bindings = syntheticReads, root = "dist", persist = f
 
 // Exercise the same synthetic lifecycle as tests/news-observation-d1.test.mjs.
 // No provider adapter, network call or credential is used to construct the edition.
-export async function seedNews(db, control=false) {
+export async function localService(entry) {
   const result=await build({configFile:false,logLevel:"silent",plugins:[{
     name:"fixture",resolveId(id){if(id==="server-only")return "\0empty"},
     load(id){if(id==="\0empty")return "export {}"}
-  }],build:{write:false,target:"es2022",lib:{entry:"lib/news/sidecar.server.ts",formats:["es"]},
+  }],build:{write:false,target:"es2022",lib:{entry,formats:["es"]},
     rollupOptions:{external:["cloudflare:workers"]}}});
-  const svc=await import("data:text/javascript;base64,"+Buffer.from(result[0].output.find(f=>f.isEntry).code).toString("base64"));
+  return import("data:text/javascript;base64,"+Buffer.from(result[0].output.find(f=>f.isEntry).code).toString("base64"));
+}
+
+export async function seedNews(db, control=false) {
+  const svc=await localService("lib/news/sidecar.server.ts");
   // The legacy protocol requires two mock slots. The second is always empty.
   // The restored control must reuse the original 433 grant.
   const slots=control?["fabriziorom"]:["433","fabriziorom"];

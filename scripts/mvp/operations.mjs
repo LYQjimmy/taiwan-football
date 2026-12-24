@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {startHarness} from "../../tests/matches/support/harness.mjs";
-import {site,migrate,seedMatches} from "./local.mjs";
+import {site,migrate,seedMatches,localService} from "./local.mjs";
 import {mkdir, mkdtemp, writeFile} from "node:fs/promises";
 import {render} from "./ops/view.mjs";
 
@@ -29,7 +29,16 @@ try {
     }
     const match=await read("/api/matches?competition=premier-league");
     const health=await read("/api/instagram");
-    const html=render({quota:dashboard,runs,health,match,grant:"disabled"});
+    // Synthetic operator capability exists only in this disposable Miniflare.
+    const {reviewQueue}=await localService("lib/news/review.server.ts");
+    const authority={name:"news-admin",owner:crypto.randomUUID()};
+    await database.prepare(`INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at)
+      VALUES (?,?,'now',strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 minute'))`).bind(authority.name,authority.owner).run();
+    const review=await reviewQueue(database,authority);
+    await database.prepare("DELETE FROM pipeline_leases WHERE lease_name=?").bind(authority.name).run();
+    await assert.rejects(reviewQueue(database,authority),/control_denied/);
+    const html=render({quota:dashboard,runs,health,match,review,grant:"disabled"});
+    assert.ok(!html.includes(authority.owner));
     assert.match(html,/無執行紀錄的異常<b>1<\/b>/);
     assert.doesNotMatch(html,/owner_token|reservationId|runId|<script|https?:/i);
     await mkdir(".test-results",{recursive:true});

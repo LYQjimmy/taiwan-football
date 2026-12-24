@@ -3483,3 +3483,57 @@ test("INT02 433 loss of access before page two stops without partial ingestion",
   assert.deepEqual(calls,["business_discovery.username(433)"]);
   assert.equal(count(db,"raw_posts"),0);
 });
+
+test("INT02 admin rechecks scope, unresolved claims, decision version and withdrawal", async t => {
+  const db = await fixture(t), database = d1(db), authority = admin(db);
+  const adminApi = await siteModule("lib/news/review.server.ts");
+  const bad = {...authority, owner:"invalid"};
+  await report(db,1,"completed",{feed:"433"});
+  await report(db,2,"collapsed",{feed:"433"});
+  const eventId = current(db).event_id;
+  await assert.rejects(adminApi.reviewQueue(database,bad),/control_denied/);
+  // The historical SQLite shim discards SELECT results in batch().
+  const reader = {...database, batch:statements=>Promise.all(statements.map(stmt=>stmt.all()))};
+  const queue = await adminApi.reviewQueue(reader,authority);
+  assert.equal(queue.events[0].conflict,1);
+  assert.doesNotMatch(JSON.stringify(queue),/owner_token|caption|Player A/);
+  const target = () => adminApi.inspectEdition(database,authority,eventId);
+  const first = await target();
+  const act = (action,item,auth=authority) => adminApi.moderate(database,auth,{...item,action});
+  await assert.rejects(act("deny",first,bad),/control_denied/);
+  await act("approve",first).catch(e=>assert.match(e.message,/run_not_claimed|evidence_changed/));
+  assert.equal((await articles(db)).length,0);
+  const observationId = (await head(db,"fixture_1")).current_observation_id;
+  await act("withdraw",{observationId});
+  await assert.rejects(act("withdraw",{observationId}),/control_denied/);
+  await assert.rejects(act("approve",first),/control_denied/);
+  assert.equal(await act("approve",await target()),true);
+  assert.equal((await articles(db)).length,1);
+  assert.equal(await act("deny",await target()),true);
+  assert.equal((await articles(db)).length,0);
+  db.exec("DELETE FROM pipeline_leases WHERE lease_name='news-grant:433'");
+  await assert.rejects(target(),/control_denied/);
+});
+
+test("INT02 admin queues a malformed response once on real local D1, with no provider dispatch", async t => {
+  const db = await runtimeDatabase(t);
+  const {runNewsSync} = await siteModule("lib/news/sync.server.ts");
+  const {reviewQueue,moderate} = await siteModule("lib/news/review.server.ts");
+  const authority = {name:"news-admin",owner:crypto.randomUUID()};
+  await db.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?, ?, '2099-01-01T00:00:00.000Z', 'now')").bind(authority.name,authority.owner).run();
+  let dispatches = 0;
+  t.mock.method(globalThis,"fetch",async ()=>{dispatches++;return new Response("{")});
+  const result = await runNewsSync({database:db,only433:true,fetchPages:async()=>({
+    failures:[],pages:[{source:"433",nextCursor:null,posts:[{...synthetic("malformed"),source:"433"}]}],
+  })});
+  assert.equal(result.processing.needsReview,1);
+  const [run] = (await reviewQueue(db,authority)).runs;
+  assert.equal(run.reason,"schema_invalid");
+  const command = {action:"requeue",runId:run.run_id,observationId:run.current_observation_id,updatedAt:run.updated_at};
+  await assert.rejects(moderate(db,{...authority,owner:"wrong"},command),/control_denied/);
+  await assert.rejects(moderate(db,authority,{...command,updatedAt:"stale"}));
+  assert.equal(await moderate(db,authority,command),true);
+  await assert.rejects(moderate(db,authority,command));
+  assert.equal(await db.prepare("SELECT status FROM processing_runs").first("status"),"pending");
+  assert.equal(dispatches,1);
+});
