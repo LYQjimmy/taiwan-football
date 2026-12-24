@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import {site,seed} from "./local.mjs";
 
-const widths=[[1440,900],[390,844],[820,1180]];
+const widths=[[360,800],[390,844],[768,1024],[820,1180],[1024,768],[1440,900]];
 const app=await site();
 const report=[];
 let browser;
@@ -62,6 +62,7 @@ try {
         await page.screenshot({path:".test-results/"+width+"-"+label+".png"});
     };
     await open("/");
+    await page.locator(".home-digest li a").filter({hasText:"Player A"}).waitFor();
     await inspect("home");
     await page.locator('nav a[href="/matches"]').click();
     await page.locator(".competition-card").first().waitFor();
@@ -73,12 +74,34 @@ try {
     await page.getByText("尚未同步",{exact:true}).waitFor();
     await inspect("empty");
     await page.locator('nav a[href="/transfer-news"]').click();
+    await page.locator(".news-card h2 a").waitFor();
+    const search=page.getByRole("searchbox");
+    await search.fill("no-such-player");
+    await search.press("Enter");
+    await page.getByText("沒有符合條件的新聞").waitFor();
+    assert.equal(new URL(page.url()).searchParams.get("q"),"no-such-player");
+    await inspect("filtered-empty");
+    await search.fill("player a");
+    await page.getByRole("combobox",{name:"分類",exact:true}).selectOption("transfer");
+    await page.getByRole("button",{name:"搜尋"}).click();
+    await page.locator(".news-card h2 a").waitFor();
+    const filtered=page.url();
     await page.locator(".news-card h2 a").click();
     await page.locator(".news-detail").waitFor();
     await inspect("news");
+    await page.goBack();
+    await page.waitForURL(filtered);
+    assert.equal(await search.inputValue(),"player a");
+    await page.getByText("清除篩選").click();
+    await page.waitForURL(origin+"/transfer-news#latest-news");
+    await page.locator(".news-card h2 a").click();
     await page.locator(".news-back").click();
     await page.locator(".news-card").waitFor();
     await inspect("list");
+    await page.locator(".news-card h2 a").evaluate(link => {
+      link.textContent="合成長標題"+"LongTitle".repeat(25);
+    });
+    await inspect("long-title");
     await page.locator("nav summary").focus();
     await page.keyboard.press("Enter");
     await page.keyboard.press("Tab");
@@ -103,6 +126,9 @@ try {
   for(const [width,height] of widths){
     const page=await browser.newPage({viewport:{width,height}});
     await page.route("**/*",r=>new URL(r.request().url()).origin===origin?r.continue():r.abort());
+    await page.goto(origin+"/");
+    await page.getByText("目前尚無已發布內容").waitFor();
+    assert.equal(await page.locator(".home-digest li").count(),0);
     await page.goto(origin+"/transfer-news");
     await page.getByText("新聞正在整理中").waitFor();
     await page.goto(origin+"/matches/premier-league");
@@ -113,7 +139,7 @@ try {
   assert.equal(res.status,503);
   assert.match(res.headers.get("cache-control"),/no-store/);
   assert.deepEqual(report.filter(r=>r.overflow>0||r.text.length||r.broken),[]);
-  console.log("browser passed",report.length,"+ 6 empty/degraded");
+  console.log("browser passed",report.length,"+",widths.length*3,"empty/degraded");
 } finally {
   await writeFile(".test-results/browser.json",JSON.stringify(report,null,2));
   await browser?.close();
