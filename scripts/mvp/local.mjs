@@ -14,7 +14,7 @@ export async function migrate(db, tags = migrations) {
 }
 
 export const syntheticReads = { MVP_NEWS_READ:"433", MVP_MATCHES_READ:"enabled" };
-export async function site(bindings = syntheticReads, root = "dist", persist = false) {
+export async function site(bindings = syntheticReads, root = "dist", persist = false, fixture = null) {
   const base = resolve(root,"server");
   const config = JSON.parse(await readFile(resolve(base,"wrangler.json"),"utf8"));
   const paths = (await readdir(base,{recursive:true})).filter(p=>p.endsWith(".js") && p!==config.main);
@@ -25,7 +25,7 @@ export async function site(bindings = syntheticReads, root = "dist", persist = f
     compatibilityFlags:config.compatibility_flags, compatibilityDate:config.compatibility_date,
     assets:{directory:resolve(root,"client"),binding:"ASSETS",routerConfig:{has_user_worker:true}},
     d1Databases:["DB"], bindings,
-    outboundService:req=>{blocked.push(new URL(req.url).hostname);return new Response(null,{status:403})}
+    outboundService:fixture ?? (req=>{blocked.push(new URL(req.url).hostname);return new Response(null,{status:403})})
   };
   const local = {host:"127.0.0.1",port:0,d1Persist:persist};
   const staging = config.main==="stage.js";
@@ -43,7 +43,7 @@ export async function site(bindings = syntheticReads, root = "dist", persist = f
       const direct = await mf.getWorker("staging");
       assert.equal((await direct.fetch("https://staging.invalid/")).status,404);
     }
-    return {url,db:await mf.getD1Database("DB",staging?"staging":undefined),async close(){
+    return {url,dispatch:(url,init)=>mf.dispatchFetch(url,init),db:await mf.getD1Database("DB",staging?"staging":undefined),async close(){
       await mf.dispose();
       assert.deepEqual(blocked,[]);
     }};

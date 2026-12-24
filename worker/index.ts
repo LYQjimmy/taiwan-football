@@ -2,7 +2,10 @@
 import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "vinext/server/image-optimization";
 import handler from "vinext/server/app-router-entry";
 
-interface Env {
+import { adminRequest } from "../lib/admin/console.server";
+import type { AdminEnv } from "../lib/admin/identity.server";
+
+interface Env extends AdminEnv {
   ASSETS: Fetcher;
   DB: D1Database;
   GEMINI_API_KEY?: string;
@@ -34,6 +37,8 @@ interface ExecutionContext {
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+
+    if (/^\/(?:api\/)?admin(?:[./]|$)/i.test(url.pathname)) return adminRequest(request,env);
 
     if (url.pathname === "/_vinext/image") {
       const allowedWidths = [...DEFAULT_DEVICE_SIZES, ...DEFAULT_IMAGE_SIZES];

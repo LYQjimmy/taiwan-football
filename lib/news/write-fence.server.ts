@@ -3,7 +3,7 @@ import { liveExpiry, modelInput, observationGrant, sqlNow } from "./observation-
 import { NEWS_PIPELINE_VERSION } from "./types";
 import type { PendingRevision } from "./pipeline.server";
 
-export type Lease = { name: string; owner: string };
+export type Lease = { name: string; owner: string; principal?: { name: string; owner: string } };
 export type Claim = { lease: Lease; generation: string; runId: string; retryCount: number };
 export { sqlNow };
 
@@ -23,8 +23,10 @@ export function requireEvidence(db: D1Database, condition: string, ...args: D1Va
 }
 
 export function leaseGuard(db: D1Database, lease: Lease) {
-  return requireSQL(db, `EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name=? AND owner_token=?
-    AND ${liveExpiry()})`, lease.name, lease.owner);
+  const live = `EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name=? AND owner_token=? AND ${liveExpiry()})`;
+  return lease.principal
+    ? requireSQL(db, `${live} AND ${live}`, lease.name, lease.owner, lease.principal.name, lease.principal.owner)
+    : requireSQL(db, live, lease.name, lease.owner);
 }
 
 export function staleWrite(error: unknown) {
