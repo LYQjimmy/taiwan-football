@@ -63,7 +63,19 @@ interface ExecutionContext {
 
 type ScheduledController = { scheduledTime: number; cron: string };
 
-type JsonResponse = { response: Response; body: unknown };
+type JsonResponse = { response: Response; body: unknown; readFailure?: "provider_timeout" | "provider_network" };
+
+// Keep the Response even on stream failure so quota headers and HTTP hard
+// stops still apply. A syntax error is a completed, malformed JSON payload.
+async function readJson(response: Response): Promise<JsonResponse> {
+  try {
+    return { response, body: await response.json() };
+  } catch (error) {
+    if (!response.ok || error instanceof SyntaxError) return { response, body: null };
+    const timedOut = error instanceof Error && error.name === "AbortError";
+    return { response, body: null, readFailure: timedOut ? "provider_timeout" : "provider_network" };
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -193,7 +205,8 @@ function providerApplicationErrorClass(errors: unknown): string | null {
  * still detected when the normal `response` array is missing, so a bad key is
  * never reported as an invalid response or as success.
  */
-function providerFailureClass(response: Response, body: unknown): string | null {
+function providerFailureClass({ response, body, readFailure }: JsonResponse): string | null {
+  if (readFailure) return readFailure;
   if (!response.ok) return safeErrorClass(response);
   if (!isRecord(body)) return "provider_invalid_response";
   return providerApplicationErrorClass(body.errors);
@@ -212,13 +225,7 @@ async function fetchJson(
       signal: controller.signal,
       redirect: "error",
     });
-    let body: unknown = null;
-    try {
-      body = await response.json();
-    } catch {
-      body = null;
-    }
-    return { response, body };
+    return await readJson(response);
   } finally {
     clearTimeout(timeout);
   }
@@ -383,7 +390,7 @@ async function apiFootballResults(
   try {
     const catalogUrl = new URL("https://v3.football.api-sports.io/leagues");
     const catalog = await fetchJson(catalogUrl, headers);
-    const catalogFailure = providerFailureClass(catalog.response, catalog.body);
+    const catalogFailure = providerFailureClass(catalog);
     if (catalogFailure) {
       return {
         requests: 1,
@@ -480,7 +487,7 @@ async function apiFootballResults(
       url.searchParams.set("to", to);
       url.searchParams.set("timezone", "UTC");
       const result = await fetchJson(url, headers);
-      const responseFailure = providerFailureClass(result.response, result.body);
+      const responseFailure = providerFailureClass(result);
       if (responseFailure) {
         for (const competitionId of task.competitionIds) {
           results.push(failure(
@@ -568,7 +575,7 @@ async function footballDataResults(env: Env, from: string, to: string) {  const 
       url.searchParams.set("dateTo", to);
       const result = await fetchJson(url, headers);
       if (!result.response.ok || !isRecord(result.body) || !Array.isArray(result.body.matches)) {
-        return failure(competition.id, "football_data", safeErrorClass(result.response));
+        return failure(competition.id, "football_data", result.readFailure ?? safeErrorClass(result.response));
       }
       const fixtures = result.body.matches.flatMap((fixture) => {
         const parsed = parseFootballDataFixture(fixture, competition.id);
@@ -762,13 +769,7 @@ async function governedRequest(
       signal: controller.signal,
       redirect: "error",
     });
-    let body: unknown = null;
-    try {
-      body = await response.json();
-    } catch {
-      body = null;
-    }
-    return { response, body };
+    return await readJson(response);
   } finally {
     clearTimeout(timeout);
   }
@@ -1250,7 +1251,7 @@ async function governedFootballData(
         return failure(competition.id, "football_data", code);
       }
       if (!isRecord(result.body) || !Array.isArray(result.body.matches)) {
-        return failure(competition.id, "football_data", "provider_invalid_response");
+        return failure(competition.id, "football_data", result.readFailure ?? "provider_invalid_response");
       }
       const fixtures = result.body.matches.flatMap((fixture) => {
         const parsed = parseFootballDataFixture(fixture, competition.id);
@@ -1514,7 +1515,7 @@ async function runGovernedMatchSync(
       observeDailyHeaders(ctx, result.response.headers, observedAt);
       observeMinuteHeaders(ctx, result.response.headers);
 
-      const failureClass = providerFailureClass(result.response, result.body);
+      const failureClass = providerFailureClass(result);
       if (failureClass) {
         catalogFailure = failureClass === "provider_quota"
           ? result.response.status === 429
@@ -1754,7 +1755,7 @@ async function runGovernedMatchSync(
         observeDailyHeaders(ctx, result.response.headers, observedAt);
         observeMinuteHeaders(ctx, result.response.headers);
 
-        const failureClass = providerFailureClass(result.response, result.body);
+        const failureClass = providerFailureClass(result);
         if (failureClass) {
           const code = failureClass === "provider_quota"
             ? result.response.status === 429
