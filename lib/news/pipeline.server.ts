@@ -35,6 +35,7 @@ import {
 import { liveExpiry, modelInput, modelGrant } from "./observation-sql";
 
 export type PendingRevision = {
+  only433?: boolean;
   observation_id: string;
   observation_seq: number;
   grant_id: string;
@@ -94,12 +95,12 @@ const ready = `(pr.status IN ('pending','retryable') AND (pr.next_retry_at IS NU
     (EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name='news-task:'||pr.run_id)
       OR pr.started_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes')))`;
 
-async function pendingRows(database: D1Database, limit: number) {
+async function pendingRows(database: D1Database, limit: number, only433 = false) {
   const rows = await database.prepare(`SELECT p.raw_post_id, r.revision_id, r.content_hash, p.source,
     o.observation_id,o.seq observation_seq,g.owner_token grant_id,
     r.caption_raw, r.source_published_at FROM raw_posts p ${modelInput}
     LEFT JOIN processing_runs pr ON pr.revision_id=r.revision_id AND pr.pipeline_version=?
-    WHERE (pr.run_id IS NULL OR (pr.input_observation_id IS NOT o.observation_id AND NOT ${liveTask}) OR ${ready})
+    WHERE ${only433 ? "p.source='433' AND" : ""} (pr.run_id IS NULL OR (pr.input_observation_id IS NOT o.observation_id AND NOT ${liveTask}) OR ${ready})
     ORDER BY r.source_published_at ASC LIMIT ?`).bind(NEWS_PIPELINE_VERSION, limit).all<PendingRevision>();
   return rows.results ?? [];
 }
@@ -290,6 +291,11 @@ async function stageEvent(database: D1Database, writes: D1PreparedStatement[], r
     .bind(eventKey, window).first<ExistingEvent>();
   const now = new Date().toISOString();
   const eventId = existing?.event_id ?? crypto.randomUUID();
+  // Never consult another source's history or reuse a mixed event for
+  // the single-source workflow, even if an old grant is still live.
+  if (row.only433 && existing && await database.prepare(
+    "SELECT 1 FROM event_sources es JOIN raw_posts p USING(raw_post_id) WHERE es.event_id=? AND p.source IS NOT '433'"
+  ).bind(eventId).first()) throw new PublicationHold(event);
   const referenced = [...new Set(event.assertion_indexes)].flatMap(i => assertions[i] ? [assertions[i]] : []);
   const caption = row.caption_raw ?? "";
   // Exclude individual hypotheticals before bid inference, conflict checks
@@ -443,12 +449,12 @@ export async function authorizeModel(db: D1Database, row: PendingRevision, claim
   await commit(db,checks);
 }
 
-async function planArticle(database: D1Database, writes: D1PreparedStatement[], row: Pick<PendingRevision,"observation_id"|"revision_id"|"source_published_at"|"caption_raw">, previous: ExistingEvent | null, material: boolean, eventId: string, event: EventCandidateProposal, selected: AssertionForArticle[], provider: AIProvider,
+async function planArticle(database: D1Database, writes: D1PreparedStatement[], row: Pick<PendingRevision,"only433"|"observation_id"|"revision_id"|"source_published_at"|"caption_raw">, previous: ExistingEvent | null, material: boolean, eventId: string, event: EventCandidateProposal, selected: AssertionForArticle[], provider: AIProvider,
   work: { correction: { approval?:string; revision:string; evidence:Awaited<ReturnType<typeof eventEvidence>> } }
     | { consumed: AIUsage; authorize: (request: WriterRequest) => Promise<void> }): Promise<void> {
   const correction = "correction" in work ? work.correction : undefined;
   const assertions = correction?.evidence ?? await eventEvidence(database, eventId, event, row.revision_id, selected);
-  if (!assertions.length) throw new PublicationHold(event);
+  if (!assertions.length || (row.only433 && assertions.some(a => a.draft.source !== '433'))) throw new PublicationHold(event);
   const beforeSend = async () => {
     if ("authorize" in work) await work.authorize({
       eventKey: buildEventKey(event,row.source_published_at),
@@ -718,7 +724,7 @@ export async function prepareSidecarTasks(options: {
   return { tasks, rejected };
 }
 
-export async function processPendingNews(options: { limit?: number; provider?: AIProvider; database?: D1Database } = {}): Promise<ProcessingSummary> {
+export async function processPendingNews(options: { only433?: boolean; limit?: number; provider?: AIProvider; database?: D1Database } = {}): Promise<ProcessingSummary> {
   const database = options.database ?? await getD1();
   const provider = options.provider ?? new GeminiProvider();
   const limit = Math.max(1, Math.min(options.limit ?? 8, 25));
@@ -729,8 +735,9 @@ export async function processPendingNews(options: { limit?: number; provider?: A
   const startedAt = new Date().toISOString();
   try {
     const lease = { name: leaseName, owner };
-    await resumeCorrections(database);
-    for (const row of await pendingRows(database, limit)) {
+    if (!options.only433) await resumeCorrections(database);
+    for (const row of await pendingRows(database, limit, options.only433)) {
+      row.only433 = options.only433;
       const claim = await claimProcessingRun(database, row, provider, lease);
       if (!claim) continue;
       try {
