@@ -1,0 +1,78 @@
+import type { Metadata } from "next";
+import { taipeiDateKey } from "../../lib/matches/normalize";
+import {
+  listAllUpcomingFixtures,
+  listSyncedTeams,
+} from "../../lib/matches/public.server";
+import type { PublicTeamSummary } from "../../lib/matches/types";
+import {
+  listPublishedNews,
+  type PublicNewsArticle,
+} from "../../lib/news/public.server";
+import { absoluteUrl, SITE_NAME } from "../../lib/seo";
+import { MyFootballClient } from "../components/MyFootballClient";
+import SiteNav from "../SiteNav";
+
+export const dynamic = "force-dynamic";
+
+const myFootballUrl = absoluteUrl("/my-football");
+
+export const metadata: Metadata = {
+  title: "My Football",
+  description: "免登入帳號，使用瀏覽器本機收藏追蹤你的足球聯賽與球隊近期台灣時間賽程。",
+  alternates: { canonical: myFootballUrl },
+  robots: {
+    index: false,
+    follow: true,
+    nocache: true,
+  },
+  openGraph: {
+    type: "website",
+    locale: "zh_TW",
+    url: myFootballUrl,
+    siteName: SITE_NAME,
+    title: `My Football｜${SITE_NAME}`,
+  },
+};
+
+export default async function MyFootballPage() {
+  const [fixturesResult, newsResult] = await Promise.all([
+    listAllUpcomingFixtures(200),
+    listPublishedNews({ limit: 18 })
+      .then((data) => ({ articles: data.articles, unavailable: false }))
+      .catch(() => ({ articles: [] as PublicNewsArticle[], unavailable: true })),
+  ]);
+
+  const syncedTeamsResult = fixturesResult.unavailable
+    ? { teams: [] as PublicTeamSummary[], unavailable: true }
+    : await listSyncedTeams(fixturesResult.fixtures, 250);
+
+  const todayKey = taipeiDateKey(new Date());
+
+  return (
+    <main>
+      <SiteNav active="my-football" />
+      <header className="hero hero--my-football">
+        <div className="hero__inner">
+          <p className="eyebrow">MY FOOTBALL · LOCAL PREFERENCES</p>
+          <h1>My Football</h1>
+          <p className="matches-hero__intro">
+            集中查看你收藏的球隊與聯賽近期賽事（台灣時間），並可單場匯出至行事曆。所有設定只儲存在本機瀏覽器。
+          </p>
+          <div className="hero__rule" aria-hidden="true">
+            <span />
+          </div>
+        </div>
+      </header>
+
+      <MyFootballClient
+        fixtures={fixturesResult.fixtures}
+        syncedTeams={syncedTeamsResult.teams}
+        news={newsResult.articles}
+        todayKey={todayKey}
+        matchesUnavailable={fixturesResult.unavailable}
+        newsUnavailable={newsResult.unavailable}
+      />
+    </main>
+  );
+}
