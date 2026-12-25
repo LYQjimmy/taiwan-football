@@ -73,6 +73,7 @@ jobs:
           node --test scripts/mvp/security.test.mjs
           node --test scripts/mvp/policy.test.mjs
           node --test scripts/mvp/schema.test.mjs scripts/mvp/matches-release.test.mjs
+          node --test scripts/mvp/rel.test.mjs
           node scripts/mvp/release.mjs
           node scripts/mvp/smoke.mjs
 
