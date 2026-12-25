@@ -81,12 +81,7 @@ export async function seedNews(db, control=false) {
   }))},db);
   const {run_id,generation,observation_id,observation_seq,content_hash,revision_id}=task;
   const ref={run_id,generation,observation_id,observation_seq,content_hash,revision_id};
-  const analysis = {decision:"keep",reason_codes:[],assertions:[{assertion_type:"transfer",
-    subject_text:player,predicate:"could_join",object_text:"Club B",modality:"possible",
-    evidence_excerpt:caption,confidence:0.9}],event_candidates:[{category:"transfer",subcategory:null,
-    players:[player],clubs:["Club B"],competitions:[],from_club:null,to_club:"Club B",
-    transfer_status:"rumour",bid_status:"none",transfer_outcome:"pending",agreement_scope:null,
-    official_basis:null,transfer_fee:null,contract_length:null,event_proposition:caption,assertion_indexes:[0]}]};
+  const analysis=syntheticAnalysis(player,caption);
   const [draft]=await svc.prepareArticleEvidence({...base,action:"evidence",...ref,analysis},db);
   const a=draft.assertions[0],usage={inputTokens:0,outputTokens:0};
   const articles=[{event_key:draft.event_key,title:a.supported_claim,summary:a.supported_claim,used_assertion_ids:[a.assertion_id],usage}];
@@ -94,6 +89,15 @@ export async function seedNews(db, control=false) {
     results:[{...ref,analysis,articles,usage,error:null}]},db);
   assert.equal(output.succeeded,1);
   await db.prepare("DELETE FROM pipeline_leases WHERE lease_name LIKE '%:fabriziorom'").run();
+}
+
+export function syntheticAnalysis(player,caption) {
+  return {decision:"keep",reason_codes:[],assertions:[{assertion_type:"transfer",
+    subject_text:player,predicate:"could_join",object_text:"Club B",modality:"possible",
+    evidence_excerpt:caption,confidence:0.9}],event_candidates:[{category:"transfer",subcategory:null,
+    players:[player],clubs:["Club B"],competitions:[],from_club:null,to_club:"Club B",
+    transfer_status:"rumour",bid_status:"none",transfer_outcome:"pending",agreement_scope:null,
+    official_basis:null,transfer_fee:null,contract_length:null,event_proposition:caption,assertion_indexes:[0]}]};
 }
 
 export async function seedMatches(db) {

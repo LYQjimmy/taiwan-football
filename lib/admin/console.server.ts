@@ -1,11 +1,13 @@
 import "server-only";
 import {acquireAdmin, stillAdmin, type AdminEnv} from "./identity.server";
 import {moderate, reviewQueue, inspectEdition} from "../news/review.server";
+import {revokeSource} from "../news/observations.server";
 import {reviewTarget} from "../news/pipeline.server";
 import {liveExpiry, observationGrant} from "../news/observation-sql";
 import type {Lease} from "../news/write-fence.server";
 import {getQuotaDashboard} from "../matches/quota-dashboard.server";
 import {diagnoseSyncRuns} from "../matches/diagnostics.server";
+import {modelStatus} from "../news/schedule.server";
 import {matchGrant} from "../mvp-release";
 
 const headers = {
@@ -51,9 +53,11 @@ const advice:Record<string,string> = {
 
 async function snapshot(env:AdminEnv, auth:Lease) {
   const db=env.DB;
-  const [queue,quota,runs,health,posts] = await Promise.all([
+  const [model,queue,quota,runs,health,posts] = await Promise.all([
+    modelStatus(env),
     reviewQueue(db,auth),getQuotaDashboard({database:db}),diagnoseSyncRuns({database:db,limit:1}),
-    db.prepare(`SELECT (SELECT last_attempt_at FROM source_health WHERE source='433') attempted,
+    db.prepare(`SELECT (SELECT acquired_at FROM pipeline_leases WHERE lease_name='news-grant:433') issued,
+      (SELECT last_attempt_at FROM source_health WHERE source='433') attempted,
       (SELECT last_success_at FROM source_health WHERE source='433') succeeded,
       (SELECT consecutive_failures FROM source_health WHERE source='433') failures,
       (SELECT last_error_class FROM pipeline_health WHERE pipeline_name='rel-433') last_result,
@@ -69,12 +73,14 @@ async function snapshot(env:AdminEnv, auth:Lease) {
   const run=runs.recorded[0];
   const result=String(health?.last_result);
   const stats = {
+    "433 排程設定":model.paused?"已暫停，需人工排查":model.configured?"已設定，派送時驗權":"停用或設定不完整",
+    "Gemini 日上限（太平洋時間）":model.limit,"已保留請求":model.used,
     "433 授權":health?.permissions===3?"來源、存取、模型授權有效":"未授權或不完整",
     "Meta 最近嘗試":stamp(health?.attempted),"Meta 最近成功":stamp(health?.succeeded),
     "Meta 連續失敗":health?.failures ?? null,
     "433 最近執行":stamp(health?.cycle),
     "433 結果":!health?.cycle?"未知":health.last_result===null?"完成":
-      ["meta_failure","model_budget","model_retry","review_required","cycle_failed","interrupted","running","model_quota"].includes(result)?result:"未知",
+      ["meta_failure","model_budget","model_retry","review_required","cycle_failed","interrupted","running","model_quota","model_permission"].includes(result)?result:"未知",
     "比賽同步授權":matchGrant(env)?"已設定有效期限":"停用或過期",
     "API-Football 日額":provider?.limitTotal??null,"已使用":provider?.used??null,
     "預留":provider?.reserved??null,"帳本餘額（未扣安全緩衝）":provider?.availableLedger??null,
@@ -85,7 +91,7 @@ async function snapshot(env:AdminEnv, auth:Lease) {
     "故障處理":run?.reason && Object.hasOwn(advice,run.reason)?advice[run.reason]:run?.status==="succeeded"?"無需處理":"未知",
     "未記錄的寫入異常":runs.evidenceOnly.length,
   };
-  return {stats,queue,posts:posts.results ?? []};
+  return {stats,issued:health?.issued,queue,posts:posts.results ?? []};
 }
 
 const link = (id:unknown) => "/admin?event="+encodeURIComponent(String(id));
@@ -97,8 +103,11 @@ function withdraw(id:unknown) {
   return `<details><summary>撤回來源貼文</summary>所有引用這筆觀測的版本都將停止公開。
     ${form("確認撤回",{action:"withdraw",observationId:id})}</details>`;
 }
-function dashboard({stats,queue,posts}:Awaited<ReturnType<typeof snapshot>>) {
+function dashboard({stats,issued,queue,posts}:Awaited<ReturnType<typeof snapshot>>) {
   return `<section>${Object.entries(stats).map(([k,v])=>`<article>${k}<b>${escape(v)}</b></article>`).join("")}</section>
+  ${issued?`<details><summary>撤銷 433 整體來源授權</summary>
+    <p>停止擷取及模型處理，所有相關文章下架。重新授權需由管理系統外的權責人處理。</p>
+    ${form("確認撤銷整個 433 來源",{action:"revoke433",issued})}</details>`:""}
   <h2>待審事件 · 433</h2>${(queue.events ?? []).map(e=>`<article>${escape(stamp(e.updated_at))}
     ${e.conflict?" · 有矛盾紀錄":""} ${e.has_edition?`<a href="${link(e.event_id)}">檢查版本</a>`:"尚無可核准版本"}</article>`).join("")||"無待審事件"}
   <h2>待審與重試工作</h2>${(queue.runs ?? []).map(r=>`<article>433 · ${escape(r.source_post_id)} · ${escape(r.status)} · ${escape(r.reason)}
@@ -141,7 +150,13 @@ async function submit(request:Request,db:D1Database,auth:Lease) {
   };
   const action=field("action");
   let done;
-  if (action==="withdraw") done=await moderate(db,auth,{action,observationId:field("observationId")});
+  if (action==="revoke433") {
+    const grant=await db.prepare("SELECT owner_token FROM pipeline_leases WHERE lease_name='news-grant:433' AND acquired_at=?")
+      .bind(field("issued")).first<string>("owner_token");
+    if (!grant) return deny(409);
+    await revokeSource(db,"433",grant,crypto.randomUUID(),auth);
+    done=true;
+  } else if (action==="withdraw") done=await moderate(db,auth,{action,observationId:field("observationId")});
   else if (action==="requeue") done=await moderate(db,auth,{action,observationId:field("observationId"),runId:field("runId"),updatedAt:field("updatedAt")});
   else if (action==="approve" || action==="deny") {
     const eventId=field("eventId"),version=field("version");

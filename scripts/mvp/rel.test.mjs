@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {generateKeyPairSync, sign} from "node:crypto";
-import {site, seed, migrate, localService} from "./local.mjs";
+import {site, seed, migrate, localService, syntheticAnalysis} from "./local.mjs";
 
 const origin="https://ops.invalid";
 const subject="synthetic-operator";
@@ -74,4 +74,117 @@ test("Access signature + exact operator + revocable grant protect console, RSC a
   check(await post(withdrawal),404);
   assert.equal(await db.prepare("SELECT unavailable_at FROM raw_posts").first("unavailable_at"),null);
   assert.equal(await db.prepare("SELECT 1 FROM pipeline_leases WHERE lease_name='news-admin'").first(),null);
+  await db.prepare("INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES (?,lower(hex(randomblob(32))),'now','2099-01-01T00:00:00.000Z')").bind(grant).run();
+  check(await post(withdrawal),303);
+  check(await post({action:"revoke433",issued:"stale"}),409);
+  check(await post({action:"revoke433",issued:data.issued}),303);
+  assert.equal(await db.prepare("SELECT 1 FROM pipeline_leases WHERE lease_name='news-grant:433'").first(),null);
+});
+
+const internal="https://news-internal.invalid/api/internal/news-433";
+const schedule={MVP_STAGE:"production",REL_NEWS_SYNC:"433",REL_NEWS_UNTIL:"2099-01-01T00:00:00.000Z",
+  REL_NEWS_TOKEN:"fixture-only-".repeat(3)};
+const config={...schedule,REL_NEWS_GRANT:"synthetic-grant-".repeat(3),
+  REL_META_PERMISSION:"business-discovery-433",META_PAGE_ACCESS_TOKEN:"fake",META_GRAPH_API_VERSION:"v99.0",
+  META_IG_BUSINESS_ACCOUNT_ID:"101",GEMINI_API_KEY:"fake",REL_GEMINI_FREE:"confirmed",
+  REL_GEMINI_DAY_LIMIT:"4",REL_GEMINI_RPM:"4",MVP_NEWS_READ:"433"};
+const slot=()=>Math.floor(Date.now()/3600000)*3600000;
+const request=(overrides={})=>({method:"POST",headers:{authorization:"Bearer "+schedule.REL_NEWS_TOKEN,
+  "x-news-slot":String(slot()),...overrides}});
+async function grants(db) {
+  await db.batch(["grant","access","model"].map(p=>db.prepare(
+    "INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES (?,?,?,?)")
+    .bind("news-"+p+":433",config.REL_NEWS_GRANT,new Date().toISOString(),config.REL_NEWS_UNTIL)));
+}
+function fixture(calls,failure) {
+  const caption="Player A could join Club B.";
+  const analysis=syntheticAnalysis("Player A",caption);
+  return async req=>{
+    const url=new URL(req.url);
+    if (url.hostname==="graph.facebook.com") {
+      calls.push(url.searchParams.get("fields").split("{")[0]);
+      if (failure==="meta") return new Response(null,{status:403});
+      return Response.json({business_discovery:{media:{data:[{id:"fixture",caption,media_type:"IMAGE",
+        permalink:"https://www.instagram.com/p/fixture/",timestamp:"2026-08-01T00:00:00Z"}]}}});
+    }
+    if (url.hostname!=="generativelanguage.googleapis.com") {
+      calls.push("unexpected");
+      return new Response(null,{status:403});
+    }
+    const body=await req.json();
+    const fields=body.generationConfig.responseJsonSchema.properties;
+    calls.push(Object.keys(fields)[0]);
+    if (failure==="redirect") return Response.redirect("https://elsewhere.invalid/",307);
+    if (failure==="quota") return Response.json({error:{code:429}},{status:429});
+    let value;
+    if (fields.decision) value={decision:"keep",reason_codes:["transfer_report"]};
+    else if (fields.assertions) value={assertions:analysis.assertions};
+    else if (fields.event_candidates) value={event_candidates:analysis.event_candidates};
+    else {
+      const [c]=JSON.parse(body.contents[0].parts[0].text).assertions;
+      value={title:c.supported_claim,summary:c.supported_claim,used_assertion_ids:[c.assertion_id]};
+    }
+    return Response.json({candidates:[{finishReason:"STOP",content:{parts:[{text:JSON.stringify(value)}]}}]});
+  };
+}
+const only="business_discovery.username(433)";
+test("433 schedule uses only the binding, cannot bypass grants, consumes a slot once and publishes with four reservations",async t=>{
+  const calls=[];
+  const app=await site(config,"dist",false,fixture(calls));
+  t.after(()=>app.close());
+  const {db,dispatch}=app;
+  await migrate(db);
+  const {default:worker}=await localService("sidecar/src/mvp.ts");
+  const status=[];
+  const binding={fetch:async req=>{
+    assert.equal(req.url,internal);
+    const result=await dispatch(req.url,{method:req.method,headers:Object.fromEntries(req.headers)});
+    status.push(result.status);
+    return result;
+  }};
+  const tick=(options={})=>worker.scheduled({scheduledTime:slot()},{...schedule,NEWS_SITE:binding,...options});
+  await tick({MVP_STAGE:"staging"});
+  await tick({REL_NEWS_SYNC:""});
+  assert.deepEqual(status,[]);
+  check(await dispatch(internal,request()),403);
+  await grants(db);
+  check(await dispatch(internal,request({authorization:"Bearer incorrect"})),404);
+  check(await dispatch(internal,request({"x-news-slot":"0"})),404);
+  check(await dispatch(origin+"/api/internal/news-433",request()),404);
+  await db.prepare("UPDATE pipeline_leases SET owner_token='replacement' WHERE lease_name='news-access:433'").run();
+  check(await dispatch(internal,request()),403);
+  assert.deepEqual(calls,[]);
+  await db.prepare("UPDATE pipeline_leases SET owner_token=? WHERE lease_name='news-access:433'").bind(config.REL_NEWS_GRANT).run();
+  const results=await Promise.allSettled([tick(),tick()]);
+  assert.deepEqual(calls,[only,"decision","assertions","event_candidates","title"]);
+  assert.deepEqual(status.sort(),[204,409]);
+  assert.ok(results.every(r=>r.status==="fulfilled"));
+  assert.equal(await db.prepare("SELECT count(*) n FROM pipeline_leases WHERE lease_name GLOB 'rel433:call:*'").first("n"),4);
+  const pub=await localService("lib/news/public.server.ts");
+  const visible=async()=> (await pub.listPublishedNews({},db)).articles.length;
+  assert.equal(await visible(),1);
+  await db.prepare("DELETE FROM pipeline_leases WHERE lease_name='news-grant:433'").run();
+  assert.equal(await visible(),0);
+  check(await dispatch(internal,request()),403);
+  assert.deepEqual((await db.prepare("PRAGMA foreign_key_check").all()).results,[]);
+});
+
+for(const failure of ["meta","quota","redirect","day","minute","permission","disabled"]) test("433 fail closed · "+failure,async t=>{
+  const calls=[];
+  const app=await site({...config,...({
+    day:{REL_GEMINI_DAY_LIMIT:"1"},minute:{REL_GEMINI_RPM:"1"},
+    permission:{REL_META_PERMISSION:""},disabled:{REL_NEWS_SYNC:""},
+  }[failure])},"dist",false,fixture(calls,failure));
+  t.after(()=>app.close());
+  const {db,dispatch}=app;
+  await migrate(db);
+  await grants(db);
+  const off=["permission","disabled"].includes(failure);
+  check(await dispatch(internal,request()),off?404:failure==="redirect"?204:503);
+  assert.deepEqual(calls,off?[]:failure==="meta"?[only]:[only,"decision"]);
+  const pause=["quota","meta"].includes(failure);
+  if (pause) check(await dispatch(internal,request()),403);
+  if (!off) assert.equal(await db.prepare("SELECT last_error_class FROM pipeline_health WHERE pipeline_name='rel-433'").first("last_error_class"),
+    failure==="meta"?"meta_failure":failure==="quota"?"model_quota":failure==="redirect"?"review_required":"model_budget");
+  assert.equal(await db.prepare("SELECT count(*) n FROM news_articles").first("n"),0);
 });

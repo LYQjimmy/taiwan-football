@@ -102,7 +102,8 @@ async function generate<T>(systemInstruction: string, input: unknown, schema: un
           contents: [{ role: "user", parts: [{ text: JSON.stringify(input) }] }],
           generationConfig: { responseMimeType: "application/json", responseJsonSchema: schema },
         }),
-        redirect: "error",
+        // workerd supports manual on the pinned compatibility date. Reject all 3xx below.
+        redirect: "manual",
         signal: controller.signal,
       },
     );
@@ -163,19 +164,37 @@ export async function runGeminiMinimalTest(): Promise<{ ok: true; model: string;
 }
 
 export class GeminiProvider implements AIProvider {
+  constructor(private readonly budget?: {
+    reserve: () => Promise<void>;
+    stop: (error: AIProviderError) => Promise<void>;
+  }) {}
+
+  private async dispatch<T>(beforeSend: () => Promise<void>, send: (check: () => Promise<void>) => Promise<T>) {
+    const budget = this.budget;
+    if (!budget) return send(beforeSend);
+    return send(async () => {
+      await budget.reserve();
+      await beforeSend(); // Keep task and grant validation immediately before fetch.
+    }).catch(async error => {
+      if (error instanceof AIProviderError && [401,403,429].includes(error.metadata.httpStatus ?? 0))
+        await budget.stop(error);
+      throw error;
+    });
+  }
+
   readonly provider = "gemini";
   readonly model = GEMINI_NEWS_MODEL;
 
   async analyzeRawPost(input: RawPostAIInput, beforeSend: () => Promise<void>): Promise<{ value: RawPostAnalysis; usage: AIUsage }> {
     const usage: AIUsage = { inputTokens: null, outputTokens: null };
     const value = await analyzeGeminiPost(input, async (_stage, system, data, schema, parse) => {
-      const result = await generate(system, data, schema, parse, beforeSend, usage);
+      const result = await this.dispatch(beforeSend, check => generate(system, data, schema, parse, check, usage));
       return result.value;
     });
     return { value, usage };
   }
 
   writeArticle(input: Parameters<AIProvider["writeArticle"]>[0], beforeSend: () => Promise<void>): Promise<{ value: ArticleProposal; usage: AIUsage }> {
-    return generate(GEMINI_ARTICLE_SYSTEM, articleInput(input.assertions), GEMINI_ARTICLE_SCHEMA, parseArticleProposal, beforeSend);
+    return this.dispatch(beforeSend, check => generate(GEMINI_ARTICLE_SYSTEM, articleInput(input.assertions), GEMINI_ARTICLE_SCHEMA, parseArticleProposal, check));
   }
 }

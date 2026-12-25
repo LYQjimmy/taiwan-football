@@ -8,7 +8,7 @@ import { processPendingNews } from "./pipeline.server";
 import { commit, sqlNow } from "./write-fence.server";
 
 export async function runNewsSync(options: { only433?: boolean; maxPages?: number; processLimit?: number; database?:D1Database;
-  fetchPages?:typeof getInstagramSourcePages; provider?:import("./types").AIProvider } = {}) {
+  beforePage?:()=>Promise<void>; fetchPages?:typeof getInstagramSourcePages; provider?:import("./types").AIProvider } = {}) {
   const database = options.database ?? await getD1();
   const only433 = options.only433 === true;
   const parent = {name:only433 ? SINGLE_SOURCE_ROUTE : "news-site-fetch",owner:crypto.randomUUID()};
@@ -24,7 +24,10 @@ export async function runNewsSync(options: { only433?: boolean; maxPages?: numbe
     const cursors=Object.fromEntries(states.map(s=>[s.source,s.next_cursor]));
     const result=await (options.fetchPages ?? getInstagramSourcePages)({
       maxPages:limit, cursors, only433,
-      beforePage: source => authorizePage(database,parent,source,states.find(s=>s.source===source)!.fetch_id),
+      beforePage: async source => {
+        if (options.beforePage) await options.beforePage();
+        await authorizePage(database,parent,source,states.find(s=>s.source===source)!.fetch_id);
+      },
     });
     if (only433 && (result.pages.some(p=>p.source!=="433") || result.failures.some(s=>s!=="433")))
       throw new Error("schema_invalid");
@@ -49,6 +52,7 @@ export async function runNewsSync(options: { only433?: boolean; maxPages?: numbe
     await commit(database,[releaseFetch(database,parent),
       database.prepare("DELETE FROM pipeline_leases WHERE lease_name=? AND owner_token=?").bind(parent.name,parent.owner)]);
   }
+  if (only433 && failures.length && options.beforePage) throw Error("meta_failure");
   const processing = await processPendingNews({ limit: options.processLimit ?? 8, database, provider:options.provider, only433 });
   return { sourceCounts: totals, failures, processing };
 }

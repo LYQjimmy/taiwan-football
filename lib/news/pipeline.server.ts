@@ -862,10 +862,10 @@ export async function recheckEdition(db:D1Database,eventId:string,decision?:Deci
       AND target.title=? AND target.summary=? AND target.used_assertion_ids_json=? AND target.article_revision_id=?)`,
       eventId,e.vector,e.statuses,e.causes,e.public_snapshot_json,e.title,e.summary,e.used_assertion_ids_json,e.article_revision_id)];
     const audit=decision?"decision-"+decision.operation:null;
-    // Store a one-way fingerprint of the simulated reviewer capability and
+    // Store a one-way fingerprint of the reviewer grant generation and
     // the reviewed vector, never the credential or the raw-post text.
     const actor=decision?Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
-      new TextEncoder().encode(decision.authority.owner))),n=>n.toString(16).padStart(2,"0")).join(""):null;
+      new TextEncoder().encode(decision.authority.principal?.owner ?? decision.authority.owner))),n=>n.toString(16).padStart(2,"0")).join(""):null;
     const auditReason=(revision:string)=>JSON.stringify({decision:decision?.action,eventId,revision,actor,version});
     if (audit) writes.push(requireSQL(db,"NOT EXISTS (SELECT 1 FROM assertion_status_history WHERE history_id=?)",audit));
     if (decision?.action==="deny") {
