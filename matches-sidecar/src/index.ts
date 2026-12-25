@@ -223,8 +223,9 @@ async function fetchJson(
     const response = await fetch(url, {
       headers,
       signal: controller.signal,
-      redirect: "error",
+      redirect: "manual",
     });
+    if (response.status >= 300 && response.status < 400) throw new Error("redirect_denied");
     return await readJson(response);
   } finally {
     clearTimeout(timeout);
@@ -767,8 +768,9 @@ async function governedRequest(
       ...init,
       headers: init.headers,
       signal: controller.signal,
-      redirect: "error",
+      redirect: "manual",
     });
+    if (response.status >= 300 && response.status < 400) throw new Error("redirect_denied");
     return await readJson(response);
   } finally {
     clearTimeout(timeout);
@@ -1971,7 +1973,7 @@ async function postToSites(env: Env, payload: MatchSyncPayload) {
         "content-type": "application/json; charset=utf-8",
       },
       body: JSON.stringify(payload),
-      redirect: "error",
+      redirect: "manual",
       signal: controller.signal,
     });
     if (!response.ok) throw new Error(`sites_http_${response.status}`);
