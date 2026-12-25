@@ -1,5 +1,7 @@
 # 備份、事故與回復
 
+REL-01 使用 [最新驗收指令](rel-01.md#可重現指令) 與 `node scripts/mvp/recovery.mjs --int02`，前版為 `d2ded66`，目錄為 `.test-results/int02-baseline`。下列未帶參數指令及摘要保留早期基準，不能當成本輪簽核證據。
+
 ## 可重做的本機演練
 
 1. 另以乾淨 worktree 取 `b8e8ba73e85b63a6909fce0f8e8a24d36798710f`，依 README 安裝並 build。將該份 `dist` 整個複製為本分支的 `.test-results/baseline`，確認直接包含 server、client。本輪保存了整合階段的原始 build。不要混入 .env、舊 D1 或憑證。

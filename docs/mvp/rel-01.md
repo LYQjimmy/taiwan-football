@@ -40,3 +40,28 @@ ON CONFLICT(lease_name) DO UPDATE SET owner_token=excluded.owner_token,
 依 [Core CI](../../.github/workflows/core-ci.yml) 先跑完整本機回歸。另將乾淨 `d2ded66` 的 dist 複製到 `.test-results/int02-baseline`，執行 `node scripts/mvp/recovery.mjs --int02`。使用 `node --test scripts/mvp/rel.test.mjs` 驗收模擬 Access、D1 管理、私有派送及預扣。Staging 依序執行 `node scripts/mvp/staging.mjs` 的 build、preflight、migrate-local、dry-run、smoke，檢查相同 SHA、摘要及空排程。實際 Staging 仍拒絕管理和同步，正向驗收限隔離 workerd 及模擬出口。
 
 復原時先停排程與寫入，封閉網路和快取，核對備份與相容版本。在隔離副本清除管理授權及舊同步授權，重播撤權與下架、對帳當日額度和保留量，無法對帳就維持硬停。檢查外鍵、版本、對照文章、無權存取、最新資料時間及前版回讀後，才可重新簽核。禁止覆寫既有 migration 或回復舊 Secrets。
+
+## REL-01-FINAL 合併前驗收
+
+| 決策 | 所需證據及核准 |
+| --- | --- |
+| 合併至 development | 以 [PR #29](https://github.com/LYQjimmy/taiwan-football/pull/29) 最新 head 與 development 核對 Core CI 測試合併點、以下本機補驗及 diff。通過後可送人工合併審查。若 head 或基線變動，重核對受影響測試 |
+| 部署至隔離 Staging | 另須 D、E 的專用帳戶、資源與費用核實、信任根、備份、已核准的版本與隔離入口。合併後在獲准分支重新建置與簽核摘要。不能沿用 CI 暫時合併點的產物 |
+| 正式發布 | 另須 A–F 適用項目、Staging 實測、容量和回退證據、正式操作者與發布窗口。部署、資料讀取、同步、排程逐項核准。未核准的項目保持關閉 |
+
+### 可重現指令
+
+乾淨工作樹依 [MVP 手冊](README.md) 完成建置，僅使用合成資料。以下命令均在專案根目錄執行。
+
+- Core CI 已執行 `node --test scripts/mvp/rel.test.mjs`。同一有效租約取得後分別替換、刪除授權，確認撤回寫入遭拒及已發布內容不變。模擬 429 後關閉 workerd，重開同一本機 D1，比對暫停、預扣、時段紀錄，確認停機 403、人工恢復後同時段 409。僅老化合成時段紀錄模擬下一時段，不清除預扣。
+- Chromium 為獨立本機驗收。沿用[現有 Playwright 安裝](evidence.md)與可用的 Chromium，執行 `node --test scripts/mvp/admin.browser.mjs`。390px 拒絕及 1280px 核准均須同源 POST、303、待審清空、D1 狀態正確、無水平溢出或外站請求。代理只在 loopback 翻譯同源網址並注入合成簽章，不證明線上 Access 已接通。
+- 冷備份與回退沿用上節 `--int02` 指令。核對 [INT-02 基準](https://github.com/LYQjimmy/taiwan-football/commit/d2ded66885a13f69240663e77bfb20f53aa174ca) 的乾淨 dist。此演練只證明本機讀取回退與復原，正式回退需另核准已部署的安全版本。各次 SHA、CI、獨立驗收結果以 PR 最新紀錄為準。
+
+### 遠端正向驗收的隔離方式
+
+現行 [PrivateStaging](../../config/mvp/staging-entry.js) 只允許合成讀取，管理及內部同步入口應回 404。新聞 Worker 未綁定主站且無 Cron。現有 [smoke](../../scripts/mvp/sidecar-smoke.mjs) 在本機 workerd 以模擬接收端測試封裝後的排程。遠端正向測試尚未執行，現有 Staging 命令不能直接完成。
+
+1. 另案核准限時專用驗收環境與測試驅動程式。使用獨立帳戶、無公開 Worker 路由、空白合成 D1、測試身分與信任根。先證實和正式帳戶、資料、服務、DNS、憑證隔離及零增費。只允許測試閘道、測試綁定和模擬接收端。無法強制阻斷供應商出口就停止。不得把既有 Staging 切成 production、放寬程式條件或啟用 Cron。
+2. 管理驗收使用隔離副本，僅在該副本模擬正式執行條件。以專用 Access 應用及具名測試人員經私有閘道進入，測試來源 Header 清洗、正確 JWT、錯誤受眾、未授權、同源核准／拒絕、撤權後舊憑證、RSC 及 no-store。核對 D1 和代理快取，保留去識別化結果。
+3. 私有綁定驗收在隔離副本將 NEWS_SITE 綁至測試接收 Worker。由經審核的私有驅動程式一次性呼叫相同 scheduled 匯出，驗證收到固定內部 POST、時段與合成驗權結果，禁止紀錄 token。再以隔離主站副本驗證錯誤 token、缺 grant、暫停皆拒絕。完整正向發布僅在可強制攔截 Meta、Gemini 至合成回應器時測試，否則標記未驗，禁止連往真實供應商。
+4. 測試前後對照既有 Staging 的版本、綁定、入口拒絕及空排程。收回臨時身分、測試授權與綁定，依核准程序清理隔離副本。任何越界、意外費用、資料外送或回退失敗立即停止並隔離。
