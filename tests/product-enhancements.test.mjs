@@ -4,6 +4,7 @@ import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { importWorker } from "./import-worker.mjs";
+import { seed, site, syntheticReads } from "../scripts/mvp/local.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PRODUCTION_URL = "https://football-competition-guide-tw.jimmy484002.chatgpt.site";
@@ -88,6 +89,7 @@ test("ICS export generates valid RFC 5545 Asia/Taipei event for scheduled fixtur
   assert.match(output, /TZOFFSETTO:\+0800/);
   assert.match(output, /METHOD:PUBLISH/);
   assert.match(output, /UID:fixture-fix_1001@footballman\.tw/);
+  assert.match(output, /SEQUENCE:0/);
   assert.match(output, /DTSTART;TZID=Asia\/Taipei:20261227T034500/);
   assert.match(output, /DTEND;TZID=Asia\/Taipei:20261227T054500/);
   assert.match(output, /STATUS:CONFIRMED/);
@@ -104,6 +106,45 @@ test("ICS export generates valid RFC 5545 Asia/Taipei event for scheduled fixtur
   }
 });
 
+test("ICS export handles UTC+8 year rollover, text escaping, and invalid kickoff", () => {
+  // 2026-12-31T17:30:00Z is 2027-01-01 01:30 Asia/Taipei (UTC+8).
+  const rollover = ics.buildFixtureIcs(
+    {
+      id: "fix_year_end",
+      kickoffAt: "2026-12-31T17:30:00.000Z",
+      status: "scheduled",
+      round: "Round; 1, Final\\Test\nExtra",
+      competitionNameZh: "英格蘭超級聯賽",
+      competitionShortName: "英超",
+      competitionSlug: "premier-league",
+      homeTeamName: "Club, A",
+      awayTeamName: "Club; B",
+    },
+    new Date("2026-12-31T00:00:00.000Z"),
+  );
+  assert.match(rollover, /DTSTART;TZID=Asia\/Taipei:20270101T013000/);
+  assert.match(rollover, /DTEND;TZID=Asia\/Taipei:20270101T033000/);
+  // Unfold before verifying escaped TEXT characters.
+  const unfolded = rollover.replace(/\r\n /g, "");
+  assert.match(unfolded, /SUMMARY:Club\\, A vs Club\\; B（英超）/);
+  assert.match(unfolded, /Round\\; 1\\, Final\\\\Test\\nExtra/);
+
+  assert.throws(
+    () =>
+      ics.buildFixtureIcs({
+        id: "fix_bad",
+        kickoffAt: "not-a-valid-date",
+        status: "scheduled",
+        competitionNameZh: "英超",
+        competitionShortName: "英超",
+        competitionSlug: "premier-league",
+        homeTeamName: "A",
+        awayTeamName: "B",
+      }),
+    /invalid_fixture_kickoff/,
+  );
+});
+
 test("ICS export handles postponed, suspended, and cancelled fixture states", () => {
   const base = {
     id: "fix_2002",
@@ -115,8 +156,10 @@ test("ICS export handles postponed, suspended, and cancelled fixture states", ()
     awayTeamName: "利物浦",
   };
 
+  const scheduled = ics.buildFixtureIcs({ ...base, status: "scheduled" });
   const postponed = ics.buildFixtureIcs({ ...base, status: "postponed" });
   assert.match(postponed, /STATUS:TENTATIVE/);
+  assert.match(postponed, /SEQUENCE:1/);
   assert.match(postponed, /METHOD:PUBLISH/);
   assert.match(postponed, /TRANSP:TRANSPARENT/);
   assert.match(postponed, /SUMMARY:\[延期\] 兵工廠 vs 利物浦（英超）/);
@@ -124,13 +167,21 @@ test("ICS export handles postponed, suspended, and cancelled fixture states", ()
 
   const cancelled = ics.buildFixtureIcs({ ...base, status: "cancelled" });
   assert.match(cancelled, /STATUS:CANCELLED/);
+  assert.match(cancelled, /SEQUENCE:2/);
   assert.match(cancelled, /METHOD:CANCEL/);
   assert.match(cancelled, /TRANSP:TRANSPARENT/);
   assert.match(cancelled, /SUMMARY:\[取消\] 兵工廠 vs 利物浦（英超）/);
   assert.match(cancelled, /UID:fixture-fix_2002@footballman\.tw/);
 
+  // Stable UID must remain identical across scheduled -> postponed -> cancelled.
+  const extractUid = (text) => text.match(/^UID:(.+)$/m)?.[1];
+  assert.equal(extractUid(scheduled), "fixture-fix_2002@footballman.tw");
+  assert.equal(extractUid(postponed), extractUid(scheduled));
+  assert.equal(extractUid(cancelled), extractUid(scheduled));
+
   const suspended = ics.buildFixtureIcs({ ...base, status: "suspended" });
   assert.match(suspended, /STATUS:TENTATIVE/);
+  assert.match(suspended, /SEQUENCE:1/);
   assert.match(suspended, /SUMMARY:\[暫停\] 兵工廠 vs 利物浦（英超）/);
 
   assert.equal(
@@ -266,4 +317,70 @@ test("New search, My Football, and API routes return expected status, scope, and
   const myHtml = await myFootballRes.text();
   assert.match(myHtml, /My Football/);
   assert.match(myHtml, /LocalStorage/);
+});
+
+test("Search, My Football, and Worker routes enforce release flags, revocation, admin boundary, and no-store isolation on real Miniflare D1", async () => {
+  // 1. Flags disabled: neither D1 fixtures nor published news leak via search or My Football.
+  const locked = await site({});
+  try {
+    await seed(locked.db);
+    const apiNewsRes = await fetch(new URL("/api/search?q=Player", locked.url));
+    assert.equal(apiNewsRes.status, 200);
+    assert.match(apiNewsRes.headers.get("cache-control") ?? "", /private,\s*no-store/);
+    const apiNews = await apiNewsRes.json();
+    assert.equal(apiNews.news.length, 0);
+    assert.equal(apiNews.scope.matchesUnavailable, true);
+
+    const apiMatchRes = await fetch(new URL("/api/search?q=%E5%90%88%E6%88%90", locked.url));
+    const apiMatch = await apiMatchRes.json();
+    assert.equal(apiMatch.fixtures.length, 0);
+    assert.equal(apiMatch.teams.length, 0);
+
+    const myRes = await fetch(new URL("/my-football", locked.url));
+    assert.equal(myRes.status, 200);
+    assert.match(myRes.headers.get("cache-control") ?? "", /private,\s*no-store/);
+    const myHtml = await myRes.text();
+    assert.doesNotMatch(myHtml, /合成藍隊|Player A/);
+
+    // Admin routes remain denied without operator auth.
+    assert.equal((await fetch(new URL("/admin", locked.url))).status, 404);
+    assert.equal((await fetch(new URL("/api/admin", locked.url))).status, 404);
+  } finally {
+    await locked.close();
+  }
+
+  // 2. Flags enabled: returns approved 433 news and synthetic fixtures, then hides news immediately on grant revocation.
+  const enabled = await site(syntheticReads);
+  try {
+    await seed(enabled.db);
+    const beforeApi = await (await fetch(new URL("/api/search?q=Player", enabled.url))).json();
+    assert.equal(beforeApi.news.length, 1);
+    assert.match(beforeApi.news[0].title, /Player A/);
+
+    const beforeMatches = await (await fetch(new URL("/api/search?q=%E5%90%88%E6%88%90", enabled.url))).json();
+    assert.equal(beforeMatches.fixtures.length, 1);
+    assert.equal(beforeMatches.scope.matchesUnavailable, false);
+
+    // Cache isolation on HTML, JSON, and RSC endpoints.
+    for (const pathname of ["/search?q=Player", "/search.rsc", "/my-football", "/my-football.rsc", "/api/search?q=Player"]) {
+      const res = await fetch(new URL(pathname, enabled.url));
+      assert.match(
+        res.headers.get("cache-control") ?? "",
+        /private,\s*no-store/,
+        `Expected private, no-store on ${pathname}`,
+      );
+    }
+
+    // Revoke 433 grant (R-01): Search, My Football, and Home must immediately stop serving Player A.
+    await enabled.db.prepare("DELETE FROM pipeline_leases WHERE lease_name='news-grant:433'").run();
+    const afterApi = await (await fetch(new URL("/api/search?q=Player", enabled.url))).json();
+    assert.equal(afterApi.news.length, 0);
+
+    for (const pathname of ["/", "/search?q=Player", "/my-football"]) {
+      const html = await (await fetch(new URL(pathname, enabled.url))).text();
+      assert.doesNotMatch(html, /Player A/, `Revoked edition leaked on ${pathname}`);
+    }
+  } finally {
+    await enabled.close();
+  }
 });

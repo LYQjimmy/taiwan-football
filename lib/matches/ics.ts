@@ -95,6 +95,7 @@ export function foldIcsLine(line: string): string {
 
 function icsStatusForFixture(status: FixtureStatus): {
   icsStatus: "CONFIRMED" | "TENTATIVE" | "CANCELLED";
+  sequence: number;
   titlePrefix: string;
   statusNote: string;
   transp: "OPAQUE" | "TRANSPARENT";
@@ -102,6 +103,7 @@ function icsStatusForFixture(status: FixtureStatus): {
   if (status === "postponed") {
     return {
       icsStatus: "TENTATIVE",
+      sequence: 1,
       titlePrefix: "[延期] ",
       statusNote: "賽事狀態：延期（原訂開賽時間僅供參考，實際補賽時間請以主辦單位最新公告為準）。",
       transp: "TRANSPARENT",
@@ -110,6 +112,7 @@ function icsStatusForFixture(status: FixtureStatus): {
   if (status === "cancelled") {
     return {
       icsStatus: "CANCELLED",
+      sequence: 2,
       titlePrefix: "[取消] ",
       statusNote: "賽事狀態：已取消（此行事曆檔可更新或取消已匯入的相同賽事行程）。",
       transp: "TRANSPARENT",
@@ -118,6 +121,7 @@ function icsStatusForFixture(status: FixtureStatus): {
   if (status === "suspended") {
     return {
       icsStatus: "TENTATIVE",
+      sequence: 1,
       titlePrefix: "[暫停] ",
       statusNote: "賽事狀態：暫停（實際恢復或補賽時間請以主辦單位最新公告為準）。",
       transp: "TRANSPARENT",
@@ -125,6 +129,7 @@ function icsStatusForFixture(status: FixtureStatus): {
   }
   return {
     icsStatus: "CONFIRMED",
+    sequence: 0,
     titlePrefix: "",
     statusNote: "賽事狀態：預計開賽（時間已換算為台灣時間 Asia/Taipei，賽程以主辦單位公告為準）。",
     transp: "OPAQUE",
@@ -205,6 +210,7 @@ export function buildFixtureIcs(
     "END:VTIMEZONE",
     "BEGIN:VEVENT",
     `UID:${safeUid}`,
+    `SEQUENCE:${state.sequence}`,
     `DTSTAMP:${formatIcsUtc(now)}`,
     `DTSTART;TZID=Asia/Taipei:${formatIcsTaipeiLocal(start)}`,
     `DTEND;TZID=Asia/Taipei:${formatIcsTaipeiLocal(end)}`,
