@@ -50,6 +50,7 @@ test("Access signature + exact operator + revocable grant protect console, RSC a
   check(await get("/admin",{...proof,RSC:"1"}),404);
   const home=await get("/admin");
   check(home,200);
+  assert.equal(home.headers.get("referrer-policy"),"same-origin");
   const html=await home.text();
   assert.match(html,/API-Football/);
   assert.ok(!html.includes(marker) && !html.includes(subject) && !html.includes(proof["Cf-Access-Jwt-Assertion"]));
@@ -66,6 +67,7 @@ test("Access signature + exact operator + revocable grant protect console, RSC a
   assert.equal(canApprove,true);
   const approve={action:"approve",eventId,version};
   check(await post(approve,"https://elsewhere.invalid"),403);
+  check(await post(approve,"null"),403);
   check(await post({...approve,version:"stale"}),409);
   check(await post(approve),303);
   check(await post(approve),409);

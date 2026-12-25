@@ -14,7 +14,8 @@ const headers = {
   "Cache-Control":"private, no-store",
   "X-Robots-Tag":"noindex, nofollow, noarchive",
   "X-Content-Type-Options":"nosniff",
-  "Referrer-Policy":"no-referrer",
+  // no-referrer makes Chromium send Origin: null on same-origin form POSTs.
+  "Referrer-Policy":"same-origin",
   "Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 };
 const deny = (status=404) => new Response(null,{status,headers});
