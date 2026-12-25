@@ -1,26 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {generateKeyPairSync, sign} from "node:crypto";
+import {admin,origin,subject,jwt,grantOperator} from "./admin-fixture.mjs";
+import {mkdir,mkdtemp} from "node:fs/promises";
+import {resolve} from "node:path";
 import {site, seed, migrate, localService, syntheticAnalysis} from "./local.mjs";
 
-const origin="https://ops.invalid";
-const subject="synthetic-operator";
-const issuer="https://fixture.cloudflareaccess.com";
-const audience="a".repeat(64);
-const {publicKey,privateKey}=generateKeyPairSync("rsa",{modulusLength:2048});
-const kid="test-only";
-const admin={
-  MVP_STAGE:"production",REL_ADMIN_ORIGIN:origin,REL_ADMIN_ISSUER:issuer,REL_ADMIN_AUD:audience,
-  REL_ADMIN_SUBJECTS:subject,REL_ADMIN_JWKS:JSON.stringify({keys:[
-    {...publicKey.export({format:"jwk"}),kid,alg:"RS256"}]}),
-};
-function jwt(changes={}) {
-  const now=Math.floor(Date.now()/1000);
-  const message=[{alg:"RS256",typ:"JWT",kid},{iss:issuer,aud:[audience],sub:subject,type:"app",
-    email:"admin@example.invalid",identity_nonce:"test",iat:now,nbf:now,exp:now+600,...changes}]
-    .map(x=>Buffer.from(JSON.stringify(x)).toString("base64url")).join(".");
-  return message+"."+sign("RSA-SHA256",Buffer.from(message),privateKey).toString("base64url");
-}
 const check=(response,status)=>{
   assert.equal(response.status,status);
   assert.match(response.headers.get("cache-control")??"",/private, no-store/);
@@ -189,4 +173,58 @@ for(const failure of ["meta","quota","redirect","day","minute","permission","dis
   if (!off) assert.equal(await db.prepare("SELECT last_error_class FROM pipeline_health WHERE pipeline_name='rel-433'").first("last_error_class"),
     failure==="meta"?"meta_failure":failure==="quota"?"model_quota":failure==="redirect"?"review_required":"model_budget");
   assert.equal(await db.prepare("SELECT count(*) n FROM news_articles").first("n"),0);
+});
+
+for (const action of ["replace","revoke"]) test("operator grant lost before withdrawal · "+action,async t=>{
+  const app=await site(admin);
+  t.after(()=>app.close());
+  const db=app.db;
+  await seed(db);
+  const id=await localService("lib/admin/identity.server.ts");
+  const {moderate}=await localService("lib/news/review.server.ts");
+  const name="rel-admin:"+subject;
+  await grantOperator(db);
+  const req=new Request(origin+"/admin",{headers:{"Cf-Access-Jwt-Assertion":jwt()}});
+  const lease=await id.acquireAdmin(req,{...admin,DB:db});assert.ok(lease);
+  assert.equal(await id.stillAdmin(db,lease),true);
+  await db.prepare(action==="revoke" ? "DELETE FROM pipeline_leases WHERE lease_name=?" :
+      "UPDATE pipeline_leases SET owner_token=lower(hex(randomblob(32))) WHERE lease_name=?").bind(name).run();
+  assert.equal(await id.stillAdmin(db,lease),false);
+  const observationId=await db.prepare("SELECT current_observation_id FROM raw_posts").first("current_observation_id");
+  await assert.rejects(moderate(db,lease,{action:"withdraw",observationId}),/run_not_claimed/);
+  assert.equal(await db.prepare("SELECT unavailable_at FROM raw_posts").first("unavailable_at"),null);
+  assert.equal(await db.prepare("SELECT count(*) n FROM news_articles WHERE article_status='published'").first("n"),1);
+});
+
+test("cold start retains provider pause, reservation and deduplication after manual resume",async()=>{
+  await mkdir(".test-results",{recursive:true});
+  const root=await mkdtemp(resolve(".test-results","rel-budget-"));
+  const calls=[];
+  const receipts=async db=>(await db.prepare(
+    "SELECT lease_name,acquired_at,expires_at FROM pipeline_leases WHERE lease_name GLOB 'rel433:*' ORDER BY lease_name"
+  ).all()).results;
+  let recorded;
+  let app=await site(config,"dist",root,fixture(calls,"quota"));
+  try {
+    await migrate(app.db);await grants(app.db);
+    check(await app.dispatch(internal,request()),503);
+    recorded=await receipts(app.db);
+    assert.deepEqual(recorded.map(r=>r.lease_name.split(":")[1]),["call","pause","slot"]);
+    assert.deepEqual(calls,[only,"decision"]);
+  } finally {await app.close()}
+  app=await site(config,"dist",root,fixture(calls));
+  try{
+    assert.deepEqual(await receipts(app.db),recorded);
+    check(await app.dispatch(internal,request()),403);
+    const db=app.db;
+    await db.prepare("DELETE FROM pipeline_leases WHERE lease_name='rel433:pause'").run();
+    check(await app.dispatch(internal,request()),409);
+    assert.deepEqual(calls,[only,"decision"]);
+    assert.equal(await db.prepare("SELECT count(*) n FROM pipeline_leases WHERE lease_name GLOB 'rel433:call:*'").first("n"),1);
+    // Emulate the next UTC slot by ageing only the synthetic prior receipt.
+    await db.prepare("UPDATE pipeline_leases SET lease_name='rel433:slot:old',expires_at='2020-01-01T00:00:00.000Z' WHERE lease_name GLOB 'rel433:slot:*'").run();
+    check(await app.dispatch(internal,request()),204);
+    assert.deepEqual(calls,[only,"decision",only]);
+    assert.equal(await db.prepare("SELECT count(*) n FROM pipeline_leases WHERE lease_name GLOB 'rel433:call:*'").first("n"),1);
+  }finally{await app.close()}
 });
