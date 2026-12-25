@@ -1,5 +1,7 @@
 # 台灣足球人 MVP 發布手冊
 
+放行前先看 [REL-01 一次性設定與停止條件](rel-01.md)。先前產品進度見 [INT-02 功能矩陣](int-02.md)。正式新聞擷取、Staging 和部署仍未放行。
+
 **目前只完成本機整備。Staging 與正式上線均待授權。** 基準為 [development b8e8ba7](https://github.com/LYQjimmy/taiwan-football/commit/b8e8ba73e85b63a6909fce0f8e8a24d36798710f)，沿用 #24、#25、#26。原 Sites 專案與正式網址不變。GitHub PR 不會代替部署。
 
 閱讀順序為[驗收證據與重現](evidence.md)、[授權與免費額度](authorization.md)、[備份及緊急停止](recovery.md)、[日常維運與 NVIDIA 評估](operations.md)。
@@ -20,6 +22,7 @@ node scripts/check-local.mjs
 node node_modules/typescript/bin/tsc --noEmit --incremental false
 node scripts/mvp/smoke.mjs
 node --test scripts/mvp/policy.test.mjs
+node --test scripts/mvp/rel.test.mjs
 node scripts/mvp/release.mjs
 node --test scripts/mvp/staging.test.mjs
 node scripts/mvp/staging.mjs build
@@ -37,7 +40,7 @@ node scripts/mvp/staging.mjs smoke
 | --- | --- | --- |
 | tw-football-mvp-staging | `config/mvp/staging-entry.js` 包裝 vinext 產物，DB → tw-football-mvp-staging-db、ASSETS → client、IMAGES | 僅合成讀取。內部 API 404、no-store、noindex，封鎖外站圖片及連線。 |
 | tw-football-mvp-staging-matches | matches-sidecar/dist/index.js | 無路由、無 D1、無金鑰、無同步授權，額度全保留。 |
-| tw-football-mvp-staging-news | sidecar/src/mvp.ts，目前為純 JS 相容入口 | 無網路處理、無 D1、無金鑰。News V1 舊測試 bundle 不用於部署。 |
+| tw-football-mvp-staging-news | sidecar/src/mvp.ts，建置時移除型別 | Staging 無服務綁定、無 D1、無金鑰，排程停用。News V1 舊測試 bundle 不用於部署。 |
 
 三者 `workers_dev=false`、`preview_urls=false`、無公開路由、`crons=[]`。內部 URL 固定 `https://staging.invalid`。主站未建立私有入口前無外部可連結的 smoke URL。預設不需要 runtime Secrets。核對遠端無殘留 Secret，特別是 API_FOOTBALL_KEY、FOOTBALL_DATA_KEY、MATCHES_SIDECAR_TOKEN、NEWS_SIDECAR_TOKEN、META_PAGE_ACCESS_TOKEN、META_IG_BUSINESS_ACCOUNT_ID、META_GRAPH_VERSION、META_GRAPH_API_VERSION、GEMINI_API_KEY。不得將正式 Secret 複製到 Staging。部署認證只能在受控程序注入，禁止寫入 repo、參數、日誌或 PR。
 

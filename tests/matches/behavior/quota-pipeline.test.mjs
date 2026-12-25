@@ -975,3 +975,26 @@ test("D-A5: the football-data-only governed path also follows the ingest verdict
     assert.equal(claimCalls(calls).length, 0, "the audit-only path must not claim");
   }, LEDGER_MIGRATIONS);
 });
+
+for (const [name, error, expected] of [
+  ["aborted", new DOMException("aborted", "AbortError"), "provider_timeout"],
+  ["disconnected", new TypeError("stream closed"), "provider_network"],
+  ["malformed", null, "provider_invalid_response"],
+]) test("INT02 governed fixtures body " + name + " settles one attempt", async () => {
+  await withDatabase(async database => {
+    const {payload,calls} = await runPipeline(database, {
+      requestIntervalMs: 0,
+      overrides: {
+        leagues: () => ({ body: catalogResponse({ overlapping: [39] }) }),
+        fixtures: () => new Response(error ? new ReadableStream({
+          start(controller) { controller.error(error); },
+        }) : "{"),
+      },
+    });
+    assert.equal(fixtureCalls(calls).length, 1);
+    assert.equal(payload.quota.find(entry => entry.planDigest).consumed, 1);
+    const item = payload.results.find(row => row.provider === "api_football" && row.competitionId === "cmp_premier_league");
+    assert.equal(item.success, false);
+    assert.equal(item.errorClass, expected);
+  }, LEDGER_MIGRATIONS);
+});

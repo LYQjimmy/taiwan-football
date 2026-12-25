@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { stripTypeScriptTypes } from "node:module";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { appendFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
@@ -108,7 +109,10 @@ export async function buildPackage({base,pins}) {
   });
   for (const [name,file] of [["matches","matches-sidecar/dist/index.js"],["news","sidecar/src/mvp.ts"]]) {
     await mkdir(resolve(dir,name));
-    await copy(file,name+"/index.js");
+    if (name==="news") {
+      const entry=await readFile(resolve(src,file),"utf8");
+      await writeFile(resolve(dir,name,"index.js"),stripTypeScriptTypes(entry));
+    } else await copy(file,name+"/index.js");
     await writeJson(resolve(dir,name,"wrangler.json"),{...common,name:workers[name],main:"index.js",no_bundle:true});
   }
   await verifyRsc(src,dir,true);

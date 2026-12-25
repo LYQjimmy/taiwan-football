@@ -5,7 +5,11 @@ import type { InstagramSource, PublicInstagramPost } from "../meta-instagram.ser
 import { commit, leaseGuard, requireSQL, sqlNow, type Lease } from "./write-fence.server";
 import { sourceHealth } from "./source-health.server";
 
-const sources = ["433","fabriziorom"] as const;
+// The scope is chosen by the server route, never by the received segments.
+export const SINGLE_SOURCE_ROUTE = "news-site-fetch-433";
+function fetchSources(parent: Lease) {
+  return parent.name === SINGLE_SOURCE_ROUTE ? ["433"] as const : ["433","fabriziorom"] as const;
+}
 type Checkpoint = {
   watermark_post_id: string | null; watermark_published_at: string | null;
   next_cursor: string | null; possible_gap: number;
@@ -34,12 +38,12 @@ function permissions(db:D1Database, source:string, receipt:Receipt) {
   return ["grant","access"].map(purpose=>leaseGuard(db,{name:"news-"+purpose+":"+source,owner:receipt.grant}));
 }
 
-// Acquire both locks in the same order before any provider call. Only
+// Acquire the required locks in the same order before any provider call. Only
 // digests of cursor-bearing checkpoints are stored in lease receipts.
 export async function beginFetch(db: D1Database, parent: Lease, limit: number) {
   const writes = [leaseGuard(db,parent)];
   const states = [];
-  for (const source of sources) {
+  for (const source of fetchSources(parent)) {
     const name = "news-fetch:"+source;
     const c = await db.prepare(pointSQL).bind(source).first<Checkpoint>();
     const auth = await db.prepare("SELECT owner_token FROM pipeline_leases WHERE lease_name=?")
@@ -171,6 +175,7 @@ async function settle(db:D1Database,parent:Lease,u:Unit) {
 }
 
 export async function acceptFetch(db:D1Database,parent:Lease,segments:Segment[]) {
+  const sources = fetchSources(parent);
   const units:Unit[]=[];
   for (const source of sources) {
     const s=segments.find(x=>x.source===source);

@@ -8,7 +8,7 @@ import {regressions,verifyRestore} from "./ops/checks.mjs";
 
 const fixtureTimes=async db=>(await db.prepare("SELECT fixture_id,last_synced_at FROM fixtures").all()).results;
 let before,withdrawn;
-const previous=".test-results/baseline";
+const previous=process.argv[2]==="--int02" ? ".test-results/int02-baseline" : ".test-results/baseline";
 const hash=data=>createHash("sha256").update(data).digest("hex");
 const buildHash=async root=>hash(await readFile(root+"/server/index.js"));
 assert.notEqual(await buildHash(previous),await buildHash("dist"),"supply the previous build");
@@ -40,6 +40,8 @@ await run("upgrade",async({db})=>{
 const expected=await run("source",async({db})=>{
   await seed(db);
   before=await fixtureTimes(db);
+  // Fail closed after restoring a backup that still contains operator grants.
+  await db.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,acquired_at,expires_at) VALUES ('rel-admin:synthetic-operator',lower(hex(randomblob(32))),'now','2099-01-01T00:00:00.000Z')").run();
   withdrawn=await db.prepare("SELECT article_id FROM news_articles").first("article_id");
   return snapshot(db);
 });
@@ -73,6 +75,9 @@ console.log("cold restore, rollback, forward and emergency pause passed");
 await cp(resolve(root,"backup"),resolve(root,"quarantine"),{recursive:true});
 await run("quarantine",async({db,url})=>{
   assert.equal(await snapshot(db),expected);
+  const retired=await db.prepare("DELETE FROM pipeline_leases WHERE lease_name GLOB 'rel-admin:*' OR lease_name='news-admin'").run();
+  assert.equal(retired.meta.changes,1);
+  assert.equal((await fetch(new URL("/admin",url))).status,404);
   await seedNews(db,true);
   const control=await db.prepare("SELECT article_id FROM news_articles WHERE article_id<>?")
     .bind(withdrawn).first("article_id");

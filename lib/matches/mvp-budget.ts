@@ -12,13 +12,18 @@ export type BudgetEnv = {
   MATCHES_QUOTA_SAFETY_BUFFER?: string;
 };
 
+// Ceiling, never a default or proof of entitlement. Recheck the direct Free
+// contract before raising it: https://www.api-football.com/pricing
+const DIRECT_FREE_CEILING = 100;
+
 // Both sides must opt into the existing D1 claim/settlement protocol.
 // Only a provider plan with a non-billable hard stop qualifies.
 export function withinBudget(env: BudgetEnv, scheduledTime?: number) {
   const verified = env.MVP_FREE_DAILY_REQUESTS ?? "";
   const hours = env.MVP_INTERVAL_HOURS ?? "";
   if (env.MVP_FREE_PLAN !== "hard-stop" || !/^[1-9]\d*$/.test(verified) ||
-      !Number.isSafeInteger(Number(verified)) || !/^(6|12|24)$/.test(hours)) return false;
+      !Number.isSafeInteger(Number(verified)) || Number(verified) > DIRECT_FREE_CEILING ||
+      !/^(6|12|24)$/.test(hours)) return false;
   const policy = resolveQuotaGovernanceSettings(env);
   if (!policy.enabled || policy.error || !policy.caps || !policy.limitTotal ||
       policy.limitTotal > Number(verified) || policy.safetyBuffer < 1 ||

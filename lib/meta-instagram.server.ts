@@ -272,6 +272,7 @@ export async function getPublicInstagramPosts(): Promise<
 export async function getInstagramSourcePages(options: {
   maxPages?: number;
   cursors?: Partial<Record<InstagramSource, string | null>>;
+  only433?: boolean;
   beforePage: (source: InstagramSource) => Promise<void>;
 }): Promise<{ pages: InstagramSourcePage[]; failures: InstagramSource[] }> {
   const configuration = await readMetaConfiguration();
@@ -279,6 +280,7 @@ export async function getInstagramSourcePages(options: {
   const pages: InstagramSourcePage[] = [];
   const failures: InstagramSource[] = [];
   for (const source of INSTAGRAM_SOURCES) {
+    if (options.only433 && source !== "433") continue;
     let cursor = options.cursors?.[source] ?? null;
     const seen = new Set<string>();
     for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {

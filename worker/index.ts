@@ -2,7 +2,12 @@
 import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "vinext/server/image-optimization";
 import handler from "vinext/server/app-router-entry";
 
-interface Env {
+import { adminRequest } from "../lib/admin/console.server";
+import type { AdminEnv } from "../lib/admin/identity.server";
+
+import { news433, type ScheduleEnv } from "../lib/news/schedule.server";
+
+interface Env extends AdminEnv, ScheduleEnv {
   ASSETS: Fetcher;
   DB: D1Database;
   GEMINI_API_KEY?: string;
@@ -35,6 +40,10 @@ const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
+    if (/^\/(?:api\/)?admin(?:[./]|$)/i.test(url.pathname)) return adminRequest(request,env);
+
+    if (url.pathname === "/api/internal/news-433") return news433(request,env);
+
     if (url.pathname === "/_vinext/image") {
       const allowedWidths = [...DEFAULT_DEVICE_SIZES, ...DEFAULT_IMAGE_SIZES];
       return handleImageOptimization(request, {
@@ -48,7 +57,8 @@ const worker = {
 
     const response = await handler.fetch(request, env, ctx);
     // Include framework-generated not-found pages and RSC responses.
-    if (/^\/(?:matches|transfer-news|api\/news)(?:\/|\.rsc$|$)/.test(url.pathname)) {
+    if (url.pathname === "/" || url.pathname === "/index.rsc" || url.pathname === "/.rsc" ||
+        /^\/(?:matches|transfer-news|api\/news)(?:\/|\.rsc$|$)/.test(url.pathname)) {
       const headers = new Headers(response.headers);
       headers.set("Cache-Control", "private, no-store");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
