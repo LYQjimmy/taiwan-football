@@ -1,0 +1,42 @@
+name: Gateway CI
+on:
+  pull_request:
+    branches:
+      - development
+      - main
+      - feat/ag-02-05-operational-readiness
+    paths:
+      - 'config/mvp/gateway/**'
+      - 'tests/ops/gw01-gateway.test.mjs'
+      - 'scripts/mvp/gateway.browser.mjs'
+      - '.github/workflows/gw01-ci.yml'
+concurrency:
+  group: gw01-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test tests/ops/gw01-gateway.test.mjs
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Install isolated browser test tooling
+        run: |
+          npm install --prefix .test-results --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.65.1
+          node .test-results/node_modules/playwright-core/cli.js install --with-deps chromium
+      - name: Real Chromium HTTPS gateway login regression
+        run: node --test scripts/mvp/gateway.browser.mjs
+      - name: Gateway packaging (no deployment)
+        env:
+          WRANGLER_SEND_METRICS: "false"
+          WRANGLER_WRITE_LOGS: "false"
+          CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false"
+        run: node node_modules/wrangler/bin/wrangler.js deploy --config config/mvp/gateway/wrangler.json --dry-run
