@@ -344,7 +344,10 @@ test("Aggregation prevents miscounting reposts as independent sources, grades 5 
   assert.equal(syndicationRes.events.length, 1);
   const evSynd = syndicationRes.events[0];
   assert.equal(evSynd.credibility.independentSourceCount, 1);
-  assert.equal(evSynd.credibility.syndicationCollapsedCount, 2);
+  // Public group has BBC + 433 repost (1 collapsed); metadata_only ai_search is strictly isolated from public outputs
+  assert.equal(evSynd.credibility.syndicationCollapsedCount, 1);
+  assert.ok(!evSynd.originalSources.some((s) => s.providerKind === "ai_search"));
+  assert.ok(!evSynd.timeline.some((t) => t.sourceId === "gemini-search-grounding"));
   assert.equal(evSynd.credibility.grade, "credible");
   assert.equal(evSynd.credibility.labelZh, "具可信度");
   assert.ok(syndicationRes.rejected.some((r) => r.reason === "duplicate_observation"));

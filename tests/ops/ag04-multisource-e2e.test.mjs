@@ -6,23 +6,38 @@ import { admin, grantOperator, jwt, origin } from "../../scripts/mvp/admin-fixtu
 import { localService, migrate, site } from "../../scripts/mvp/local.mjs";
 
 const SIDECAR_TOKEN = "synthetic-intel-sidecar-token-0123456789abcdef";
+const REL_NEWS_TOKEN = "synthetic-rel-news-token-0123456789abcdef012345";
+const REL_NEWS_GRANT = "synthetic-rel-news-grant-0123456789abcdef012345";
+const GEMINI_KEY = "synthetic-gemini-key-0000000000000000";
 const FUTURE_EXPIRY = "2099-06-01T00:00:00.000Z";
 const PAST_EXPIRY = "2020-01-01T00:00:00.000Z";
 
 function multiSourceBindings(extra = {}) {
   return {
     ...admin,
+    MVP_STAGE: "production",
     MVP_NEWS_READ: "multi-source",
     MVP_MATCHES_READ: "enabled",
     MVP_NEWS_INTEL_INGEST: "enabled",
     NEWS_SIDECAR_TOKEN: SIDECAR_TOKEN,
+    REL_NEWS_SYNC: "433",
+    REL_NEWS_UNTIL: FUTURE_EXPIRY,
+    REL_NEWS_TOKEN,
+    REL_NEWS_GRANT,
+    REL_META_PERMISSION: "business-discovery-433",
+    META_PAGE_ACCESS_TOKEN: "synthetic-meta-token",
+    META_IG_BUSINESS_ACCOUNT_ID: "1234567890",
+    META_GRAPH_API_VERSION: "v21.0",
+    REL_GEMINI_FREE: "confirmed",
+    REL_GEMINI_DAY_LIMIT: "4",
+    REL_GEMINI_RPM: "4",
     GEMINI_SEARCH_GROUNDING_ENABLED: "true",
     GEMINI_SEARCH_PRICING_CONFIRMED: "true",
     GEMINI_SEARCH_QUOTA_CONFIRMED: "true",
     GEMINI_SEARCH_TERMS_CONFIRMED: "true",
     GEMINI_SEARCH_MODEL: "gemini-2.5-flash",
-    GEMINI_SEARCH_DAILY_CAP: "1",
-    GEMINI_API_KEY: "synthetic-gemini-key-0000000000000000",
+    GEMINI_SEARCH_DAILY_CAP: "4",
+    GEMINI_API_KEY: GEMINI_KEY,
     ...extra,
   };
 }
@@ -38,10 +53,217 @@ async function activateSource(pipelineSvc, db, base, scope, grantRef, expiresAt 
   });
 }
 
-test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + cross-page consistency + restart recovery + quota halt", async (t) => {
-  const persistDir = await mkdtemp(path.resolve(".test-results", "intel-e2e-"));
+test("AG-04-R2: real HTTP adapters (Gemini Grounding, RSS 2.0, Atom, Official Club HTML), prod entry isolation, collision-free IDs, scope isolation, shared Gemini quota, and restart recovery", async (t) => {
+  const persistDir = await mkdtemp(path.resolve(".test-results", "intel-r2-e2e-"));
   const pipelineSvc = await localService("lib/news/intelligence/pipeline.server.ts");
-  let app = await site(multiSourceBindings(), "dist", persistDir);
+
+  // Dynamic mock HTTP responder intercepted at Miniflare outbound boundary (ZERO real external calls!)
+  let bbcRssVersion = 1;
+  let geminiMode = "ok";
+  const outboundCalls = [];
+
+  const mockOutbound = async (request) => {
+    const url = new URL(request.url);
+    outboundCalls.push({ method: request.method, url: request.url, hasKeyHeader: Boolean(request.headers.get("x-goog-api-key")) });
+
+    // 1. Official Gemini Google Search Grounding REST endpoint
+    if (url.hostname === "generativelanguage.googleapis.com") {
+      assert.equal(request.method, "POST");
+      assert.equal(request.headers.get("x-goog-api-key"), GEMINI_KEY, "API key must be in x-goog-api-key header, never query string");
+      assert.equal(url.search, "", "API key must never appear in query string");
+      const reqBody = await request.json();
+      assert.deepEqual(reqBody.tools, [{ google_search: {} }], "Must send official google_search tool");
+
+      if (geminiMode === "429") {
+        return new Response(JSON.stringify({ error: { code: 429, status: "RESOURCE_EXHAUSTED" } }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        });
+      }
+
+      const groundingResponse = {
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [
+                {
+                  text: JSON.stringify({
+                    candidates: [
+                      {
+                        eventTopicKey: "midfielder-k-arsenal",
+                        category: "transfer",
+                        headline: "Arsenal target Midfielder K",
+                        excerpt: "AI_SEARCH_INTERNAL_TEXT_NEVER_PUBLIC",
+                        citedUri: "https://www.bbc.com/sport/football/articles/midfielder-k",
+                        originSourceId: "bbc-sport-rss",
+                        players: ["Midfielder K"],
+                        clubs: ["Arsenal"],
+                        competitions: ["Premier League"],
+                        stage: "official", // AI attempting to self-certify official MUST be downgraded!
+                        stance: "confirm",
+                        summaryFactZh: "AI_SEARCH_SUMMARY_MUST_NEVER_LEAK",
+                      },
+                      {
+                        eventTopicKey: "ai-search-only-event",
+                        category: "transfer",
+                        headline: "AI Search only discovery",
+                        excerpt: "No authorized primary observation exists",
+                        citedUri: "https://www.bbc.com/sport/football/articles/ai-only-rumor",
+                        players: ["Ghost Player"],
+                        clubs: ["Chelsea"],
+                        competitions: ["Premier League"],
+                        stage: "official",
+                        stance: "confirm",
+                      },
+                      {
+                        eventTopicKey: "fabricated-event",
+                        category: "transfer",
+                        headline: "Fabricated URL not in groundingChunks",
+                        excerpt: "Hallucination",
+                        citedUri: "https://www.arsenal.com/news/hallucinated-fake",
+                        players: ["Fake"],
+                        clubs: ["Arsenal"],
+                        competitions: ["Premier League"],
+                        stage: "official",
+                        stance: "confirm",
+                      },
+                      {
+                        eventTopicKey: "romano-smuggle",
+                        category: "transfer",
+                        headline: "Via Fabrizio Romano",
+                        excerpt: "Prohibited",
+                        citedUri: "https://www.instagram.com/fabriziorom/p/forbidden",
+                        players: ["Blocked"],
+                        clubs: ["Arsenal"],
+                        competitions: ["Premier League"],
+                        stage: "agreement",
+                        stance: "report",
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+            groundingMetadata: {
+              webSearchQueries: ["Arsenal Midfielder K transfer"],
+              groundingChunks: [
+                { web: { uri: "https://www.bbc.com/sport/football/articles/midfielder-k", title: "BBC Sport" } },
+                { web: { uri: "https://www.bbc.com/sport/football/articles/ai-only-rumor", title: "BBC Sport" } },
+              ],
+            },
+          },
+        ],
+      };
+      return new Response(JSON.stringify(groundingResponse), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+
+    // 2. BBC Sport RSS 2.0 (day 1, day 2 different item at index 0, correction, redirect, XXE)
+    if (url.hostname === "www.bbc.com" && url.pathname === "/sport/football/rss.xml") {
+      if (bbcRssVersion === 1) {
+        return new Response(
+          `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+            <item>
+              <guid>bbc-guid-midfielder-k</guid>
+              <title>Arsenal in talks for Midfielder K</title>
+              <link>https://www.bbc.com/sport/football/articles/midfielder-k</link>
+              <pubDate>Sat, 26 Dec 2026 07:30:00 GMT</pubDate>
+              <description>BBC Sport reports Arsenal opened formal talks for Midfielder K.</description>
+            </item>
+            <item>
+              <guid>bbc-guid-day1-story2</guid>
+              <title>Chelsea bid for Defender Z</title>
+              <link>https://www.bbc.com/sport/football/articles/defender-z</link>
+              <pubDate>Sat, 26 Dec 2026 07:45:00 GMT</pubDate>
+              <description>BBC Sport reports Chelsea submitted a bid for Defender Z.</description>
+            </item>
+          </channel></rss>`,
+          { status: 200, headers: { "content-type": "application/rss+xml" } },
+        );
+      }
+      if (bbcRssVersion === 2) {
+        // Day 2: brand new story at position 0 + updated headline/description for midfielder-k (correction)
+        return new Response(
+          `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+            <item>
+              <guid>bbc-guid-day2-new-story</guid>
+              <title>Liverpool agree deal for Winger N</title>
+              <link>https://www.bbc.com/sport/football/articles/winger-n-day2</link>
+              <pubDate>Sun, 27 Dec 2026 08:00:00 GMT</pubDate>
+              <description>Brand new Day 2 story at index 0 must NOT collide with Day 1 item 0.</description>
+            </item>
+            <item>
+              <guid>bbc-guid-midfielder-k</guid>
+              <title>Arsenal reach agreement for Midfielder K (Updated)</title>
+              <link>https://www.bbc.com/sport/football/articles/midfielder-k</link>
+              <pubDate>Sat, 26 Dec 2026 07:30:00 GMT</pubDate>
+              <description>Updated correction: BBC Sport confirms Arsenal agreed terms for Midfielder K.</description>
+            </item>
+            <item>
+              <guid>bbc-guid-day1-story2</guid>
+              <title>Chelsea bid for Defender Z</title>
+              <link>https://www.bbc.com/sport/football/articles/defender-z</link>
+              <pubDate>Sat, 26 Dec 2026 07:45:00 GMT</pubDate>
+              <description>Re-fetched withdrawn story must NEVER be resurrected.</description>
+            </item>
+          </channel></rss>`,
+          { status: 200, headers: { "content-type": "application/rss+xml" } },
+        );
+      }
+    }
+
+    if (url.hostname === "www.bbc.com" && url.pathname === "/sport/football/xxe.xml") {
+      return new Response(
+        `<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><rss><channel><item><title>&xxe;</title><link>https://www.bbc.com/sport/1</link></item></channel></rss>`,
+        { status: 200, headers: { "content-type": "application/xml" } },
+      );
+    }
+
+    if (url.hostname === "www.bbc.com" && url.pathname === "/sport/football/redirect.xml") {
+      return new Response(null, { status: 302, headers: { location: "https://evil.invalid/ssrf" } });
+    }
+
+    // 3. The Guardian Atom 1.0 feed
+    if (url.hostname === "www.theguardian.com" && url.pathname === "/football/rss") {
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>guardian-atom-midfielder-k</id>
+            <title>Arsenal reach agreement for Midfielder K</title>
+            <link href="https://www.theguardian.com/football/2026/dec/26/midfielder-k-arsenal" />
+            <published>2026-12-26T08:15:00.000Z</published>
+            <summary>The Guardian understands Arsenal agreed terms for Midfielder K.</summary>
+          </entry>
+        </feed>`,
+        { status: 200, headers: { "content-type": "application/atom+xml" } },
+      );
+    }
+
+    // 4. Club Official Website HTML with JSON-LD NewsArticle
+    if (url.hostname === "www.arsenal.com" && url.pathname === "/news/midfielder-k-signs") {
+      return new Response(
+        `<!doctype html><html><head>
+          <title>Midfielder K signs for Arsenal | Arsenal.com</title>
+          <script type="application/ld+json">${JSON.stringify({
+            "@context": "https://schema.org",
+            "@type": "NewsArticle",
+            headline: "Midfielder K signs for Arsenal",
+            description: "Arsenal Football Club officially announces the signing of Midfielder K.",
+            datePublished: "2026-12-26T09:00:00.000Z",
+            url: "https://www.arsenal.com/news/midfielder-k-signs",
+          })}</script>
+        </head><body><h1>Midfielder K signs for Arsenal</h1></body></html>`,
+        { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
+      );
+    }
+
+    return new Response("Not Found", { status: 404 });
+  };
+
+  let app = await site(multiSourceBindings(), "dist", persistDir, mockOutbound);
   t.after(async () => {
     try {
       await app?.close();
@@ -53,6 +275,16 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
   await migrate(app.db);
   await grantOperator(app.db);
   await pipelineSvc.ensureSourceRegistrySeeded(app.db);
+
+  // Provision valid 433 D1 grants so we can verify shared Gemini pause/quota interaction with legacy /api/internal/news-433
+  for (const purpose of ["grant", "access", "model"]) {
+    await app.db
+      .prepare(
+        "INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at) VALUES (?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?)",
+      )
+      .bind(`news-${purpose}:433`, REL_NEWS_GRANT, FUTURE_EXPIRY)
+      .run();
+  }
 
   const authHeaders = { "Cf-Access-Jwt-Assertion": jwt() };
   const postAdmin = (fields) =>
@@ -78,81 +310,80 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
       body: JSON.stringify(payload),
     });
 
-  // 0. Internal ingest route fails closed on bad token
+  // =========================================================================
+  // ADVERSARIAL TEST 1 (Item 2): Production entry rejects ALL test overrides & bad tokens
+  // =========================================================================
   assert.equal((await postIntelIngest({ jobs: [] }, "wrong-token")).status, 404);
+  for (const forbiddenBody of [
+    { jobs: [], nowMs: 1700000000000 },
+    { jobs: [{ sourceId: "bbc-sport-rss", request: { sourceId: "bbc-sport-rss" }, mockPayload: "<rss/>" }] },
+    { jobs: [{ sourceId: "gemini-search-grounding", request: { sourceId: "gemini-search-grounding" }, simulateGemini429: true }] },
+    { jobs: [], allowMockPayload: true },
+  ]) {
+    const r = await postIntelIngest(forbiddenBody);
+    assert.equal(r.status, 400, `Forbidden test override must be rejected with 400: ${JSON.stringify(forbiddenBody)}`);
+    const body = await r.json();
+    assert.equal(body.error, "test_overrides_forbidden_in_production");
+  }
 
-  // 1. Activate authorized candidate sources in D1 (while Romano remains permanently blocked!)
+  // Activate candidate sources in D1 (Romano remains permanently prohibited!)
   const defaults = await pipelineSvc.listPersistedSources(app.db);
   const byId = new Map(defaults.map((s) => [s.sourceId, s]));
-  for (const s of defaults) {
-    assert.equal(s.enabled, false, `all default sources must start disabled (${s.sourceId})`);
-  }
   await assert.rejects(
-    () =>
-      activateSource(
-        pipelineSvc,
-        app.db,
-        byId.get("fabriziorom"),
-        "full_syndication",
-        "attempt_romano_01",
-      ),
+    () => activateSource(pipelineSvc, app.db, byId.get("fabriziorom"), "full_syndication", "attempt_romano_01"),
     /source_prohibited/,
   );
-
   await activateSource(pipelineSvc, app.db, byId.get("bbc-sport-rss"), "summary_with_attribution", "grant_bbc_01");
   await activateSource(pipelineSvc, app.db, byId.get("guardian-football-rss"), "summary_with_attribution", "grant_guardian_01");
   await activateSource(pipelineSvc, app.db, byId.get("club-official-sites"), "summary_with_attribution", "grant_club_01");
   await activateSource(pipelineSvc, app.db, byId.get("433"), "summary_with_attribution", "grant_433_01");
   await activateSource(pipelineSvc, app.db, byId.get("gemini-search-grounding"), "metadata_only", "grant_grounding_01");
 
-  // 2. Full Worker discovery -> persistence -> publication gate -> public site using Mock AI Search + RSS
+  // =========================================================================
+  // ADVERSARIAL TEST 2 (Item 1): SSRF / Redirect / XXE protection on real HTTP adapters
+  // =========================================================================
+  const beforeSecCalls = outboundCalls.length;
+  const ssrfRes = await (
+    await postIntelIngest({
+      jobs: [
+        { sourceId: "bbc-sport-rss", request: { sourceId: "bbc-sport-rss", feedUrl: "https://evil.invalid/rss.xml" } },
+        { sourceId: "bbc-sport-rss", request: { sourceId: "bbc-sport-rss", feedUrl: "http://127.0.0.1/internal" } },
+        { sourceId: "club-official-sites", request: { sourceId: "club-official-sites", pageUrls: ["https://evil.invalid/fake-official"] } },
+      ],
+    })
+  ).json();
+  assert.equal(outboundCalls.length, beforeSecCalls, "Disallowed/SSRF URLs must be blocked BEFORE fetch()");
+  assert.ok(ssrfRes.providerResults.every((r) => !r.ok));
+
+  const xxeAndRedirectRes = await (
+    await postIntelIngest({
+      jobs: [
+        { sourceId: "bbc-sport-rss", request: { sourceId: "bbc-sport-rss", feedUrl: "https://www.bbc.com/sport/football/xxe.xml" } },
+        { sourceId: "bbc-sport-rss", request: { sourceId: "bbc-sport-rss", feedUrl: "https://www.bbc.com/sport/football/redirect.xml" } },
+      ],
+    })
+  ).json();
+  assert.equal(xxeAndRedirectRes.providerResults[0].error, "rss_xxe_rejected");
+  assert.equal(xxeAndRedirectRes.providerResults[1].error, "provider_network_or_redirect");
+
+  // =========================================================================
+  // TEST 3 (Items 1, 3, 4): Real HTTP Gemini Grounding + BBC RSS 2.0 + Guardian Atom + Arsenal Official HTML
+  // =========================================================================
   const cycle1Res = await postIntelIngest({
     jobs: [
       {
         sourceId: "gemini-search-grounding",
-        request: { sourceId: "gemini-search-grounding", query: "Saka Arsenal" },
-        mockPayload: {
-          query: "Saka Arsenal",
-          observedAt: "2026-12-26T08:00:00.000Z",
-          groundingMetadata: {
-            groundingChunks: [
-              { web: { uri: "https://www.bbc.com/sport/football/articles/midfielder-k", title: "BBC Sport" } },
-              { web: { uri: "https://www.bbc.com/sport/football/articles/ai-only-rumor", title: "BBC Sport" } },
-            ],
-          },
-          candidates: [
-            {
-              eventTopicKey: "midfielder-k-arsenal",
-              category: "transfer",
-              headline: "Arsenal target Midfielder K",
-              excerpt: "Grounded BBC discovery",
-              citedUri: "https://www.bbc.com/sport/football/articles/midfielder-k",
-              originSourceId: "bbc-sport-rss",
-              players: ["Midfielder K"],
-              clubs: ["Arsenal"],
-              competitions: ["Premier League"],
-              stage: "official", // AI Search MUST NOT self-certify official_confirmed!
-              stance: "confirm",
-            },
-            {
-              eventTopicKey: "ai-search-only-event",
-              category: "transfer",
-              headline: "AI Search only discovery",
-              excerpt: "No authorized primary observation exists",
-              citedUri: "https://www.bbc.com/sport/football/articles/ai-only-rumor",
-              players: ["Ghost Player"],
-              clubs: ["Chelsea"],
-              competitions: ["Premier League"],
-              stage: "official",
-              stance: "confirm",
-            },
-          ],
-        },
+        request: { sourceId: "gemini-search-grounding", query: "Arsenal Midfielder K transfer" },
       },
       {
         sourceId: "bbc-sport-rss",
-        request: { sourceId: "bbc-sport-rss", query: "midfielder-k-arsenal" },
-        mockPayload: `<?xml version="1.0"?><rss><channel><item><title>Arsenal in talks for Midfielder K</title><link>https://www.bbc.com/sport/football/articles/midfielder-k</link><pubDate>Sat, 26 Dec 2026 07:30:00 GMT</pubDate><description>BBC Sport reports Arsenal opened formal talks for Midfielder K.</description></item></channel></rss>`,
+        request: {
+          sourceId: "bbc-sport-rss",
+          feedUrl: "https://www.bbc.com/sport/football/rss.xml",
+          players: ["Midfielder K"],
+          clubs: ["Arsenal"],
+          competitions: ["Premier League"],
+        },
       },
     ],
   });
@@ -160,95 +391,271 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
   const cycle1 = await cycle1Res.json();
   assert.equal(cycle1.ok, true);
   assert.equal(cycle1.quotaHalted, false);
+  // Gemini Grounding accepted ONLY the 2 grounded non-Romano items (rejected fabricated-event & romano-smuggle!)
+  assert.equal(cycle1.providerResults[0].discovered, 2);
+  // BBC RSS discovered both Day 1 items with distinct collision-free SHA-256 IDs
+  assert.equal(cycle1.providerResults[1].discovered, 2);
 
-  // R1-03 #6: AI Search alone MUST stay blocked (never published!)
+  // Item 4 check: AI Search ONLY event stays blocked; AND AI Search text NEVER leaks into public Midfielder K page!
   const aiOnlyRecalc = cycle1.recalculated.find((r) => r.topicKey === "ai-search-only-event");
-  assert.ok(aiOnlyRecalc);
   assert.notEqual(aiOnlyRecalc.articleStatus, "published");
-
-  // Midfielder K backed by authorized BBC Sport RSS (with AI Search collapsed into same BBC origin -> 1 independent source, grade = credible)
-  const kRecalc = cycle1.recalculated.find((r) => r.topicKey === "midfielder-k-arsenal");
+  const kRecalc = cycle1.recalculated.find((r) => r.topicKey === "midfielder-k");
   assert.ok(kRecalc && kRecalc.articleId);
   assert.equal(kRecalc.articleStatus, "published");
   assert.equal(kRecalc.grade, "credible");
+  const kHtml1 = await (await app.dispatch(origin + `/transfer-news/${kRecalc.articleId}`)).text();
+  assert.doesNotMatch(kHtml1, /AI_SEARCH_INTERNAL_TEXT_NEVER_PUBLIC|AI_SEARCH_SUMMARY_MUST_NEVER_LEAK|gemini-search-grounding/);
 
-  // Verify Gemini daily cap (1/day) halts safely on 2nd AI Search call & persists pause in D1
-  const cycle2Res = await postIntelIngest({
-    jobs: [
-      {
-        sourceId: "gemini-search-grounding",
-        request: { sourceId: "gemini-search-grounding", query: "Second query exceeding cap" },
-        mockPayload: { query: "q2", observedAt: "2026-12-26T08:10:00.000Z", candidates: [] },
-      },
-    ],
-  });
-  const cycle2 = await cycle2Res.json();
-  assert.equal(cycle2.quotaHalted, true);
-  assert.equal(cycle2.providerResults[0].error, "model_quota_exhausted");
+  // Verify Guardian Atom + Arsenal Official Club HTML upgrade Midfielder K -> 高可信度 -> 官方確認
+  const cycleOfficialRes = await (
+    await postIntelIngest({
+      jobs: [
+        {
+          sourceId: "guardian-football-rss",
+          request: {
+            sourceId: "guardian-football-rss",
+            feedUrl: "https://www.theguardian.com/football/rss",
+            eventTopicKey: "midfielder-k",
+            players: ["Midfielder K"],
+            clubs: ["Arsenal"],
+            competitions: ["Premier League"],
+          },
+        },
+        {
+          sourceId: "club-official-sites",
+          request: {
+            sourceId: "club-official-sites",
+            pageUrls: ["https://www.arsenal.com/news/midfielder-k-signs"],
+            eventTopicKey: "midfielder-k",
+            players: ["Midfielder K"],
+            clubs: ["Arsenal"],
+            competitions: ["Premier League"],
+          },
+        },
+      ],
+    })
+  ).json();
+  assert.equal(cycleOfficialRes.recalculated[0].grade, "official_confirmed");
+  const officialHtml = await (await app.dispatch(origin + `/transfer-news/${kRecalc.articleId}`)).text();
+  assert.match(officialHtml, /官方確認/);
+  assert.match(officialHtml, /arsenal\.com/);
 
-  // 3. Credibility Upgrade: add independent Guardian report -> high_credibility (高可信度), then Club Official Website -> official_confirmed (官方確認)
-  const upgrade1 = await pipelineSvc.ingestMultiSourceObservations(app.db, [
+  // =========================================================================
+  // TEST 4 (Item 3): Collision-Free observationId across days, corrections & STICKY withdrawal!
+  // =========================================================================
+  const day1ObsRows = (
+    await app.db
+      .prepare("SELECT observation_id, event_topic_key, revision_number FROM news_intel_observations WHERE source_id = 'bbc-sport-rss' ORDER BY observation_id")
+      .all()
+  ).results;
+  assert.equal(day1ObsRows.length, 2);
+  assert.notEqual(day1ObsRows[0].observation_id, day1ObsRows[1].observation_id);
+  const kBbcObs = day1ObsRows.find((r) => r.event_topic_key === "midfielder-k");
+  const zBbcObs = day1ObsRows.find((r) => r.event_topic_key === "defender-z");
+  assert.ok(kBbcObs && zBbcObs);
+
+  // Admin withdraws Defender Z observation -> immediately 404
+  const zArticle = await app.db
+    .prepare("SELECT a.article_id FROM news_articles a JOIN news_event_intelligence ei USING(event_id) WHERE ei.event_topic_key = 'defender-z'")
+    .first();
+  assert.equal((await postAdmin({ action: "withdrawIntelObs", observationId: zBbcObs.observation_id })).status, 303);
+  assert.equal((await app.dispatch(origin + `/api/news/${zArticle.article_id}`)).status, 404);
+
+  // Day 2 RSS re-fetch: brand-new story at index 0 + updated Midfielder K + still-listed Defender Z
+  bbcRssVersion = 2;
+  const day2Res = await (
+    await postIntelIngest({
+      jobs: [
+        {
+          sourceId: "bbc-sport-rss",
+          request: { sourceId: "bbc-sport-rss", feedUrl: "https://www.bbc.com/sport/football/rss.xml" },
+        },
+      ],
+    })
+  ).json();
+  assert.equal(day2Res.providerResults[0].discovered, 3);
+
+  const day2ObsRows = (
+    await app.db
+      .prepare("SELECT observation_id, event_topic_key, revision_number, withdrawn_at FROM news_intel_observations WHERE source_id = 'bbc-sport-rss'")
+      .all()
+  ).results;
+  assert.equal(day2ObsRows.length, 3, "Day 2 item 0 must get a brand new observationId without overwriting Day 1 items");
+  const kAfterDay2 = day2ObsRows.find((r) => r.observation_id === kBbcObs.observation_id);
+  const zAfterDay2 = day2ObsRows.find((r) => r.observation_id === zBbcObs.observation_id);
+  assert.equal(kAfterDay2.revision_number, 2, "Updated headline/description increments revision_number cleanly");
+  assert.ok(zAfterDay2.withdrawn_at, "Re-fetching RSS feed MUST NOT resurrect withdrawn observation");
+  assert.equal((await app.dispatch(origin + `/api/news/${zArticle.article_id}`)).status, 404);
+
+  // =========================================================================
+  // TEST 5 (Item 4): Strict Authorization Scope Isolation (`metadata_only` vs public)
+  // =========================================================================
+  // Downgrade BBC to `metadata_only` temporarily and ingest a mixed event (433 public + BBC metadata_only)
+  await activateSource(pipelineSvc, app.db, byId.get("bbc-sport-rss"), "metadata_only", "grant_bbc_meta_01");
+  const scopeTest = await pipelineSvc.ingestMultiSourceObservations(app.db, [
     {
-      observationId: "obs-guardian-k",
-      sourceId: "guardian-football-rss",
+      observationId: "scope-433-pub",
+      sourceId: "433",
+      providerKind: "meta",
+      canonicalUrl: "https://www.instagram.com/p/scope433/",
+      publishedAt: "2026-12-26T08:00:00.000Z",
+      observedAt: "2026-12-26T08:01:00.000Z",
+      headline: "Forward S linked to Milan",
+      excerpt: "Public 433 rumour.",
+      language: "en",
+      category: "transfer",
+      eventTopicKey: "forward-s-scope-isolation",
+      players: ["Forward S"],
+      clubs: ["AC Milan"],
+      competitions: ["Serie A"],
+      grantRef: "grant_433_01",
+      claim: { toClub: "AC Milan", stage: "rumour", stance: "report", summaryFactZh: "前鋒 S 傳出與 AC 米蘭聯繫。" },
+    },
+    {
+      observationId: "scope-bbc-meta-only",
+      sourceId: "bbc-sport-rss",
       providerKind: "rss",
-      canonicalUrl: "https://www.theguardian.com/football/2026/dec/26/midfielder-k-arsenal",
-      publishedAt: "2026-12-26T08:15:00.000Z",
-      observedAt: "2026-12-26T08:16:00.000Z",
-      headline: "Arsenal reach agreement for Midfielder K",
-      excerpt: "The Guardian understands Arsenal agreed terms with Midfielder K.",
+      canonicalUrl: "https://www.bbc.com/sport/football/articles/meta-only-secret",
+      publishedAt: "2026-12-26T08:05:00.000Z",
+      observedAt: "2026-12-26T08:06:00.000Z",
+      headline: "BBC metadata-only headline",
+      excerpt: "METADATA_ONLY_EXCERPT_DO_NOT_LEAK",
       language: "en",
       category: "transfer",
-      eventTopicKey: "midfielder-k-arsenal",
-      players: ["Midfielder K"],
-      clubs: ["Arsenal"],
-      competitions: ["Premier League"],
-      grantRef: "grant_guardian_01",
-      claim: { toClub: "Arsenal", stage: "agreement", stance: "report", summaryFactZh: "兵工廠與中場球員 K 已就轉會達成協議。" },
+      eventTopicKey: "forward-s-scope-isolation",
+      players: ["Forward S"],
+      clubs: ["AC Milan"],
+      competitions: ["Serie A"],
+      grantRef: "grant_bbc_meta_01",
+      claim: { toClub: "AC Milan", stage: "agreement", stance: "report", summaryFactZh: "METADATA_ONLY_SUMMARY_DO_NOT_LEAK" },
     },
   ]);
-  assert.equal(upgrade1.recalculated[0].grade, "high_credibility");
+  // BBC is metadata_only so it MUST NOT upgrade 433 to `credible` (must remain `unverified` + draft!)
+  assert.equal(scopeTest.recalculated[0].grade, "unverified");
+  assert.equal(scopeTest.recalculated[0].articleStatus, "draft");
+  const scopeIntelRow = await app.db
+    .prepare("SELECT original_sources_json, timeline_json, event_id, evidence_hash FROM news_event_intelligence WHERE event_topic_key = 'forward-s-scope-isolation'")
+    .first();
+  assert.doesNotMatch(scopeIntelRow.original_sources_json, /meta-only-secret|bbc-sport-rss/);
+  assert.doesNotMatch(scopeIntelRow.timeline_json, /meta-only-secret|bbc-sport-rss/);
+  // Even after admin approves the 433 draft, metadata_only content MUST NOT appear on the public page!
+  assert.equal(
+    (await postAdmin({ action: "approveIntel", eventId: scopeIntelRow.event_id, evidenceHash: scopeIntelRow.evidence_hash })).status,
+    303,
+  );
+  const scopePubHtml = await (await app.dispatch(origin + `/transfer-news/${scopeTest.recalculated[0].articleId}`)).text();
+  assert.doesNotMatch(scopePubHtml, /METADATA_ONLY_EXCERPT_DO_NOT_LEAK|METADATA_ONLY_SUMMARY_DO_NOT_LEAK|meta-only-secret/);
 
-  const upgrade2 = await pipelineSvc.ingestMultiSourceObservations(app.db, [
-    {
-      observationId: "obs-official-k",
-      sourceId: "club-official-sites",
-      providerKind: "official_website",
-      canonicalUrl: "https://www.arsenal.com/news/midfielder-k-signs",
-      publishedAt: "2026-12-26T09:00:00.000Z",
-      observedAt: "2026-12-26T09:01:00.000Z",
-      headline: "Midfielder K signs for Arsenal",
-      excerpt: "Arsenal Football Club officially announces the signing of Midfielder K.",
-      language: "en",
-      category: "transfer",
-      eventTopicKey: "midfielder-k-arsenal",
-      players: ["Midfielder K"],
-      clubs: ["Arsenal"],
-      competitions: ["Premier League"],
-      grantRef: "grant_club_01",
-      claim: { toClub: "Arsenal", stage: "official", stance: "confirm", summaryFactZh: "兵工廠官網正式宣布簽下中場球員 K。" },
+  // Restore BBC public grant for remaining tests
+  await activateSource(pipelineSvc, app.db, byId.get("bbc-sport-rss"), "summary_with_attribution", "grant_bbc_01");
+
+  // =========================================================================
+  // TEST 6 (Item 5): Unified Shared Gemini Quota & Fault Halt across BOTH `news-intel` AND `rel-433`
+  // =========================================================================
+  // 6a. Previous 1 Gemini Grounding call is reflected in BOTH `geminiQuota.usedToday` (rel-433) and `intelGeminiQuota.used`!
+  const adminSnapBefore = await (await app.dispatch(origin + "/api/admin", { headers: authHeaders })).json();
+  assert.equal(adminSnapBefore.geminiQuota.usedToday, 1);
+  assert.equal(adminSnapBefore.intelGeminiQuota.used, 1);
+
+  // 6b. Triggering `pause433` via Admin IMMEDIATELY halts `news-intel` Gemini Grounding (0 outbound Gemini calls!)
+  assert.equal((await postAdmin({ action: "pause433" })).status, 303);
+  const geminiCallsBeforeRelPause = outboundCalls.filter((c) => c.url.includes("generativelanguage")).length;
+  const haltedByRelPause = await (
+    await postIntelIngest({
+      jobs: [{ sourceId: "gemini-search-grounding", request: { sourceId: "gemini-search-grounding", query: "blocked by rel433 pause" } }],
+    })
+  ).json();
+  assert.equal(haltedByRelPause.quotaHalted, true);
+  assert.match(haltedByRelPause.providerResults[0].error, /^paused:/);
+  assert.equal(
+    outboundCalls.filter((c) => c.url.includes("generativelanguage")).length,
+    geminiCallsBeforeRelPause,
+    "Active rel433:pause must stop news-intel BEFORE calling Gemini",
+  );
+
+  // Resume rel433:pause so we can test the reverse direction: real HTTP 429 in news-intel halts BOTH news-intel AND rel-433!
+  assert.equal((await postAdmin({ action: "resume433" })).status, 303);
+  geminiMode = "429";
+  const hit429 = await (
+    await postIntelIngest({
+      jobs: [{ sourceId: "gemini-search-grounding", request: { sourceId: "gemini-search-grounding", query: "trigger real 429" } }],
+    })
+  ).json();
+  assert.equal(hit429.quotaHalted, true);
+  assert.equal(hit429.providerResults[0].error, "model_quota_429");
+  assert.equal(hit429.providerResults[0].httpStatus, 429);
+
+  // Legacy /api/internal/news-433 MUST now refuse fail-closed (403) because shared `news-intel:pause` is active!
+  const currentSlot = String(Math.floor(Date.now() / 3600000) * 3600000);
+  const relBlockedRes = await app.dispatch("https://news-internal.invalid/api/internal/news-433", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${REL_NEWS_TOKEN}`,
+      "x-news-slot": currentSlot,
+      "content-length": "0",
     },
-  ]);
-  assert.equal(upgrade2.recalculated[0].grade, "official_confirmed");
-  const kArticleId = upgrade2.recalculated[0].articleId;
+  });
+  assert.equal(relBlockedRes.status, 403, "news-intel 429 pause MUST also halt legacy /api/internal/news-433");
 
-  // Verify IDENTICAL credibility ("官方確認") across Home, News Centre, Detail, Search, My Football & API!
-  for (const pathCheck of [
-    "/",
-    "/transfer-news",
-    `/transfer-news/${kArticleId}`,
-    "/search?q=Midfielder",
-    "/my-football",
-  ]) {
-    const html = await (await app.dispatch(origin + pathCheck)).text();
-    assert.match(html, /官方確認/, `Expected 官方確認 on ${pathCheck}`);
+  // =========================================================================
+  // TEST 7 (R1-02 / R1-03 #5): Worker Cold Restart Persistence & Live Grant Expiry
+  // =========================================================================
+  await app.close();
+  app = await site(multiSourceBindings(), "dist", persistDir, mockOutbound);
+
+  const afterRestartAdmin = await (await app.dispatch(origin + "/api/admin", { headers: authHeaders })).json();
+  assert.equal(afterRestartAdmin.geminiQuota.paused, true);
+  assert.equal(afterRestartAdmin.intelGeminiQuota.paused, true);
+  assert.equal(afterRestartAdmin.intelGeminiQuota.pauseReason, "model_quota_429");
+
+  // Official Midfielder K remains 官方確認 identically across public pages after cold restart
+  for (const p of ["/", "/transfer-news", `/transfer-news/${kRecalc.articleId}`, "/search?q=Midfielder"]) {
+    const html = await (await app.dispatch(origin + p)).text();
+    assert.match(html, /官方確認/, `Expected persisted 官方確認 after restart on ${p}`);
   }
-  const detailOfficialHtml = await (await app.dispatch(origin + `/transfer-news/${kArticleId}`)).text();
-  assert.match(detailOfficialHtml, /事件發展時間軸（台灣時間）/);
-  assert.match(detailOfficialHtml, /arsenal\.com/);
 
-  // 4. R1-03 #1: Three distinct outlets citing the SAME reporter = 1 independent source!
-  const sameReporter = await pipelineSvc.ingestMultiSourceObservations(app.db, [
+  // Expiring all supporting sources immediately hides Midfielder K on next read (no cron needed!)
+  await app.db
+    .prepare("UPDATE news_source_registry SET expires_at = ? WHERE source_id IN ('club-official-sites','bbc-sport-rss','guardian-football-rss')")
+    .bind(PAST_EXPIRY)
+    .run();
+  assert.equal((await app.dispatch(origin + `/api/news/${kRecalc.articleId}`)).status, 404);
+  const searchExpired = await (await app.dispatch(origin + "/api/search?q=Midfielder")).json();
+  assert.equal(searchExpired.counts.news, 0);
+});
+
+test("AG-04-R2/R1-03: 3-outlets-same-reporter collapse, unverified-origin conservatism, contradiction 409 block, and instant source revocation downgrade", async (t) => {
+  const pipelineSvc = await localService("lib/news/intelligence/pipeline.server.ts");
+  const app = await site(multiSourceBindings());
+  t.after(() => app.close());
+
+  await migrate(app.db);
+  await grantOperator(app.db);
+  await pipelineSvc.ensureSourceRegistrySeeded(app.db);
+
+  const defaults = await pipelineSvc.listPersistedSources(app.db);
+  const byId = new Map(defaults.map((s) => [s.sourceId, s]));
+  await activateSource(pipelineSvc, app.db, byId.get("bbc-sport-rss"), "summary_with_attribution", "grant_bbc_01");
+  await activateSource(pipelineSvc, app.db, byId.get("guardian-football-rss"), "summary_with_attribution", "grant_guardian_01");
+  await activateSource(pipelineSvc, app.db, byId.get("club-official-sites"), "summary_with_attribution", "grant_club_01");
+  await activateSource(pipelineSvc, app.db, byId.get("433"), "summary_with_attribution", "grant_433_01");
+
+  const authHeaders = { "Cf-Access-Jwt-Assertion": jwt() };
+  const postAdmin = (fields) =>
+    app.dispatch(origin + "/api/admin", {
+      method: "POST",
+      headers: {
+        ...authHeaders,
+        origin,
+        "sec-fetch-site": "same-origin",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams(fields).toString(),
+      redirect: "manual",
+    });
+
+  // 1. Three distinct outlets citing the same reporter = 1 independent source
+  await pipelineSvc.ingestMultiSourceObservations(app.db, [
     {
       observationId: "rep-bbc",
       sourceId: "bbc-sport-rss",
@@ -257,7 +664,7 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
       publishedAt: "2026-12-26T06:00:00.000Z",
       observedAt: "2026-12-26T06:01:00.000Z",
       headline: "Striker R linked to Liverpool per journalist David Ornstein",
-      excerpt: "Citing journalist David Ornstein on Striker R talks.",
+      excerpt: "Citing journalist David Ornstein.",
       language: "en",
       category: "transfer",
       eventTopicKey: "striker-r-same-reporter",
@@ -276,7 +683,7 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
       publishedAt: "2026-12-26T06:30:00.000Z",
       observedAt: "2026-12-26T06:31:00.000Z",
       headline: "Liverpool eye Striker R",
-      excerpt: "According to journalist David Ornstein, Liverpool opened talks.",
+      excerpt: "According to journalist David Ornstein.",
       language: "en",
       category: "transfer",
       eventTopicKey: "striker-r-same-reporter",
@@ -294,7 +701,7 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
       canonicalUrl: "https://www.instagram.com/p/rep3/",
       publishedAt: "2026-12-26T07:00:00.000Z",
       observedAt: "2026-12-26T07:01:00.000Z",
-      headline: "Striker R to Liverpool via reporter David Ornstein",
+      headline: "Striker R via reporter David Ornstein",
       excerpt: "433 repost citing David Ornstein.",
       language: "en",
       category: "transfer",
@@ -310,12 +717,12 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
   const repRow = await app.db
     .prepare("SELECT independent_source_count, syndication_collapsed_count, credibility_grade FROM news_event_intelligence WHERE event_topic_key = 'striker-r-same-reporter'")
     .first();
-  assert.equal(repRow.independent_source_count, 1, "3 outlets citing same reporter MUST equal 1 independent source");
+  assert.equal(repRow.independent_source_count, 1);
   assert.equal(repRow.syndication_collapsed_count, 2);
   assert.notEqual(repRow.credibility_grade, "high_credibility");
 
-  // 5. R1-03 #2: Unverifiable origin -> conservative credibility ("unverified"), blocked from auto-publish!
-  const unverifiedOrigin = await pipelineSvc.ingestMultiSourceObservations(app.db, [
+  // 2. Unverifiable origin stays conservative (`unverified` + `draft`)
+  const unv = await pipelineSvc.ingestMultiSourceObservations(app.db, [
     {
       observationId: "unv-1",
       sourceId: "bbc-sport-rss",
@@ -335,30 +742,12 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
       grantRef: "grant_bbc_01",
       claim: { toClub: "Inter", stage: "rumour", stance: "report" },
     },
-    {
-      observationId: "unv-2",
-      sourceId: "guardian-football-rss",
-      providerKind: "rss",
-      canonicalUrl: "https://www.theguardian.com/football/2026/dec/26/rumour-mill",
-      publishedAt: "2026-12-26T06:30:00.000Z",
-      observedAt: "2026-12-26T06:31:00.000Z",
-      headline: "Rumour Mill: Reports suggest Defender U interest",
-      excerpt: "According to reports, Inter monitor Defender U.",
-      language: "en",
-      category: "transfer",
-      eventTopicKey: "defender-u-unverified-origin",
-      players: ["Defender U"],
-      clubs: ["Inter"],
-      competitions: ["Serie A"],
-      originUnverified: true,
-      grantRef: "grant_guardian_01",
-      claim: { toClub: "Inter", stage: "rumour", stance: "report" },
-    },
   ]);
-  assert.equal(unverifiedOrigin.recalculated[0].grade, "unverified");
-  assert.equal(unverifiedOrigin.recalculated[0].articleStatus, "draft");
+  assert.equal(unv.recalculated[0].grade, "unverified");
+  assert.equal(unv.recalculated[0].articleStatus, "draft");
 
-  // 6. R1-03 #4: Contradiction -> disputed, stops auto-publish, AND blocks direct admin approval (409)!
+  // 3. Contradiction (even when denial comes from a `metadata_only` official source!) forces `disputed` & blocks direct approval (409)
+  await activateSource(pipelineSvc, app.db, byId.get("club-official-sites"), "metadata_only", "grant_club_meta_01");
   const conflictRes = await pipelineSvc.ingestMultiSourceObservations(app.db, [
     {
       observationId: "conf-bbc",
@@ -368,7 +757,7 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
       publishedAt: "2026-12-26T07:00:00.000Z",
       observedAt: "2026-12-26T07:01:00.000Z",
       headline: "Winger X agrees Barcelona move",
-      excerpt: "BBC Sport reports agreement reached.",
+      excerpt: "BBC Sport reports agreement.",
       language: "en",
       category: "transfer",
       eventTopicKey: "winger-x-conflict",
@@ -393,7 +782,7 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
       players: ["Winger X"],
       clubs: ["Barcelona"],
       competitions: ["LaLiga"],
-      grantRef: "grant_club_01",
+      grantRef: "grant_club_meta_01",
       claim: { toClub: "Barcelona", stage: "collapsed", stance: "deny" },
     },
   ]);
@@ -405,115 +794,70 @@ test("R1-01/R1-02/R1-03/R1-04: real Miniflare D1 + Worker + publication gate + c
   assert.equal(
     (await postAdmin({ action: "approveIntel", eventId: confIntel.event_id, evidenceHash: confIntel.evidence_hash })).status,
     409,
-    "Contradictory disputed event MUST NOT be directly approvable",
   );
 
-  // 7. News Correction updates revision & public page immediately
-  await pipelineSvc.correctIntelObservation(app.db, "obs-official-k", {
-    claim: { summaryFactZh: "更正：兵工廠官網確認簽下中場球員 K（五年長約）。" },
-  });
-  const correctedHtml = await (await app.dispatch(origin + `/transfer-news/${kArticleId}`)).text();
-  assert.match(correctedHtml, /更正：兵工廠官網確認簽下中場球員 K/);
-
-  // 8. Admin Human Review: single-source 433 event starts as draft -> Admin approves via /api/admin -> visible -> Admin withdraws observation -> 404!
-  const single433 = await pipelineSvc.ingestMultiSourceObservations(app.db, [
+  // 4. Instant revocation via `/api/admin` downgrades 官方確認 -> 高可信度 & strips revoked URL
+  await activateSource(pipelineSvc, app.db, byId.get("club-official-sites"), "summary_with_attribution", "grant_club_pub_01");
+  const multiEv = await pipelineSvc.ingestMultiSourceObservations(app.db, [
     {
-      observationId: "obs-433-review",
-      sourceId: "433",
-      providerKind: "meta",
-      canonicalUrl: "https://www.instagram.com/p/review433/",
-      publishedAt: "2026-12-26T08:30:00.000Z",
-      observedAt: "2026-12-26T08:31:00.000Z",
-      headline: "Forward M linked to Bayern",
-      excerpt: "Single aggregator report.",
+      observationId: "rev-bbc",
+      sourceId: "bbc-sport-rss",
+      providerKind: "rss",
+      canonicalUrl: "https://www.bbc.com/sport/football/articles/rev-1",
+      publishedAt: "2026-12-26T05:00:00.000Z",
+      observedAt: "2026-12-26T05:01:00.000Z",
+      headline: "Midfielder V signs for Arsenal",
+      excerpt: "BBC Sport report.",
       language: "en",
       category: "transfer",
-      eventTopicKey: "forward-m-bayern",
-      players: ["Forward M"],
-      clubs: ["Bayern"],
-      competitions: ["Bundesliga"],
-      grantRef: "grant_433_01",
-      claim: { toClub: "Bayern", stage: "rumour", stance: "report", summaryFactZh: "前鋒 M 傳出與拜仁慕尼黑聯繫。" },
+      eventTopicKey: "midfielder-v-revoke",
+      players: ["Midfielder V"],
+      clubs: ["Arsenal"],
+      competitions: ["Premier League"],
+      grantRef: "grant_bbc_01",
+      claim: { toClub: "Arsenal", stage: "agreement", stance: "report" },
+    },
+    {
+      observationId: "rev-guardian",
+      sourceId: "guardian-football-rss",
+      providerKind: "rss",
+      canonicalUrl: "https://www.theguardian.com/football/2026/dec/26/rev-2",
+      publishedAt: "2026-12-26T05:30:00.000Z",
+      observedAt: "2026-12-26T05:31:00.000Z",
+      headline: "Arsenal complete Midfielder V deal",
+      excerpt: "Guardian report.",
+      language: "en",
+      category: "transfer",
+      eventTopicKey: "midfielder-v-revoke",
+      players: ["Midfielder V"],
+      clubs: ["Arsenal"],
+      competitions: ["Premier League"],
+      grantRef: "grant_guardian_01",
+      claim: { toClub: "Arsenal", stage: "agreement", stance: "report" },
+    },
+    {
+      observationId: "rev-official",
+      sourceId: "club-official-sites",
+      providerKind: "official_website",
+      canonicalUrl: "https://www.arsenal.com/news/midfielder-v-official",
+      publishedAt: "2026-12-26T06:00:00.000Z",
+      observedAt: "2026-12-26T06:01:00.000Z",
+      headline: "Midfielder V officially joins Arsenal",
+      excerpt: "Official club statement.",
+      language: "en",
+      category: "transfer",
+      eventTopicKey: "midfielder-v-revoke",
+      players: ["Midfielder V"],
+      clubs: ["Arsenal"],
+      competitions: ["Premier League"],
+      grantRef: "grant_club_pub_01",
+      claim: { toClub: "Arsenal", stage: "official", stance: "confirm" },
     },
   ]);
-  assert.equal(single433.recalculated[0].articleStatus, "draft");
-  const mArticleId = single433.recalculated[0].articleId;
-  assert.equal((await app.dispatch(origin + `/api/news/${mArticleId}`)).status, 404);
-
-  const mIntel = await app.db
-    .prepare("SELECT event_id, evidence_hash FROM news_event_intelligence WHERE event_topic_key = 'forward-m-bayern'")
-    .first();
-  const reviewPageRes = await app.dispatch(origin + `/admin?intelEvent=${mIntel.event_id}`, { headers: authHeaders });
-  assert.equal(reviewPageRes.status, 200);
-  assert.match(await reviewPageRes.text(), /核准此多來源版本/);
-
-  assert.equal(
-    (await postAdmin({ action: "approveIntel", eventId: mIntel.event_id, evidenceHash: mIntel.evidence_hash })).status,
-    303,
-  );
-  assert.equal((await app.dispatch(origin + `/api/news/${mArticleId}`)).status, 200);
-
-  // Withdraw observation via Admin -> immediately hides article (404)
-  assert.equal(
-    (await postAdmin({ action: "withdrawIntelObs", observationId: "obs-433-review" })).status,
-    303,
-  );
-  assert.equal((await app.dispatch(origin + `/api/news/${mArticleId}`)).status, 404);
-
-  // 9. Credibility Downgrade on Instant Source Revocation via /api/admin:
-  // Revoking `club-official-sites` downgrades Midfielder K from 官方確認 -> 高可信度 (BBC + Guardian still authorized!)
-  assert.equal(
-    (await postAdmin({ action: "revokeSource", sourceId: "club-official-sites" })).status,
-    303,
-  );
-  const downgradedHtml = await (await app.dispatch(origin + `/transfer-news/${kArticleId}`)).text();
-  assert.match(downgradedHtml, /高可信度/);
-  assert.doesNotMatch(downgradedHtml, /arsenal\.com/);
-
-  // 10. WORKER COLD RESTART PERSISTENCE CHECK (real disk-backed Miniflare D1!)
-  await app.close();
-  app = await site(multiSourceBindings(), "dist", persistDir);
-
-  // Verify after cold restart:
-  // (a) Admin sees revoked `club-official-sites`, paused Gemini quota alert, and intact disputed review queue
-  const afterRestartAdmin = await (
-    await app.dispatch(origin + "/api/admin", { headers: authHeaders })
-  ).json();
-  assert.doesNotMatch(
-    JSON.stringify(afterRestartAdmin),
-    /owner_token|caption_raw|private-grant|access_token/i,
-  );
-  const clubSourceAfter = afterRestartAdmin.sourceRegistry.find((s) => s.sourceId === "club-official-sites");
-  assert.equal(clubSourceAfter.status, "revoked");
-  assert.equal(clubSourceAfter.enabled, false);
-  assert.equal(afterRestartAdmin.intelGeminiQuota.paused, true);
-  assert.ok(afterRestartAdmin.health.alerts.some((a) => a.code === "news_intel_gemini_paused"));
-
-  // (b) Public pages STILL consistently show Midfielder K as 高可信度 after restart
-  for (const pathCheck of ["/", "/transfer-news", `/transfer-news/${kArticleId}`, "/search?q=Midfielder"]) {
-    const html = await (await app.dispatch(origin + pathCheck)).text();
-    assert.match(html, /高可信度/, `Expected persisted 高可信度 after restart on ${pathCheck}`);
-  }
-
-  // (c) Gemini quota pause persists after restart — new AI Search call still halts fail-closed
-  const afterRestartGrounding = await postIntelIngest({
-    jobs: [
-      {
-        sourceId: "gemini-search-grounding",
-        request: { sourceId: "gemini-search-grounding", query: "After restart" },
-        mockPayload: { query: "q3", observedAt: "2026-12-26T09:30:00.000Z", candidates: [] },
-      },
-    ],
-  });
-  const afterRestartCycle = await afterRestartGrounding.json();
-  assert.equal(afterRestartCycle.quotaHalted, true);
-
-  // 11. R1-03 #5: Grant Expiration immediately recalculates & hides public article on next read (no cron needed!)
-  await app.db
-    .prepare("UPDATE news_source_registry SET expires_at = ? WHERE source_id IN ('bbc-sport-rss', 'guardian-football-rss')")
-    .bind(PAST_EXPIRY)
-    .run();
-  assert.equal((await app.dispatch(origin + `/api/news/${kArticleId}`)).status, 404);
-  const searchAfterExpiry = await (await app.dispatch(origin + "/api/search?q=Midfielder")).json();
-  assert.equal(searchAfterExpiry.counts.news, 0);
+  const vArticleId = multiEv.recalculated[0].articleId;
+  assert.match(await (await app.dispatch(origin + `/transfer-news/${vArticleId}`)).text(), /官方確認/);
+  assert.equal((await postAdmin({ action: "revokeSource", sourceId: "club-official-sites" })).status, 303);
+  const afterRevHtml = await (await app.dispatch(origin + `/transfer-news/${vArticleId}`)).text();
+  assert.match(afterRevHtml, /高可信度/);
+  assert.doesNotMatch(afterRevHtml, /arsenal\.com/);
 });

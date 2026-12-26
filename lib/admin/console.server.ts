@@ -204,7 +204,7 @@ async function snapshot(env: AdminEnv, auth: Lease) {
     db
       .prepare(
         `SELECT count(*) AS n FROM pipeline_leases
-        WHERE lease_name GLOB 'rel433:call:*'
+        WHERE (lease_name GLOB 'rel433:call:*' OR lease_name GLOB 'news-intel:call:*')
           AND acquired_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds')`,
       )
       .first<{ n: number }>(),
@@ -628,7 +628,7 @@ function dashboard(data: Awaited<ReturnType<typeof snapshot>>) {
     <span class="pill ${searchGrounding.ok ? "pill--ok" : "pill--warn"}">${searchGrounding.ok ? "前置條件已確認（仍待人工啟用）" : "預設停用（待確認費率／額度／條款）"}</span>
     ${
       intelGeminiQuota
-        ? `<p>多來源 AI 配額（${escape(intelGeminiQuota.day)} UTC）：已用 ${escape(intelGeminiQuota.used)} / 上限 ${escape(intelGeminiQuota.limit)}，剩餘 ${escape(intelGeminiQuota.remaining)}${intelGeminiQuota.paused ? ` · <span class="pill pill--halt">已安全停機（${escape(intelGeminiQuota.pauseReason)}）</span>` : ""}</p>`
+        ? `<p>共用 Gemini 配額（${escape(intelGeminiQuota.day)} 太平洋時間）：已用 ${escape(intelGeminiQuota.used)} / 上限 ${escape(intelGeminiQuota.limit)}，剩餘 ${escape(intelGeminiQuota.remaining)}（近 60 秒 ${escape(intelGeminiQuota.usedLastMinute)} / RPM ${escape(intelGeminiQuota.rpmLimit)}）${intelGeminiQuota.paused ? ` · <span class="pill pill--halt">已安全停機（${escape(intelGeminiQuota.pauseReason)}）</span>` : ""}</p>`
         : ""
     }
     <p>所有新增供應商預設停用；AI 搜尋僅作為原始出處探索輔助，禁止虛構來源、證據或可信度。433 已轉列為候選來源之一，Fabrizio Romano 維持永久禁止。</p>

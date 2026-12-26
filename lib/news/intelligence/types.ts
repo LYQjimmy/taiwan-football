@@ -130,6 +130,16 @@ export type RawNewsObservation = {
 export type ProviderFetchRequest = {
   sourceId: string;
   query?: string;
+  /** Allowlisted HTTPS RSS/Atom feed URL for `rss` or `official_website` providers. */
+  feedUrl?: string;
+  /** Allowlisted HTTPS article page URLs for first-party `official_website` ingestion. */
+  pageUrls?: readonly string[];
+  /** Optional explicit topic key binding for targeted search or club announcement checks. */
+  eventTopicKey?: string;
+  category?: "transfer" | "personnel" | "major_news";
+  players?: readonly string[];
+  clubs?: readonly string[];
+  competitions?: readonly string[];
   sinceIso?: string;
   limit?: number;
 };
@@ -147,21 +157,30 @@ export type ProviderFetchResult =
       kind: NewsProviderKind;
       observations: RawNewsObservation[];
       usedMock: boolean;
+      httpStatus?: number;
     }
   | {
       ok: false;
       providerId: string;
       kind: NewsProviderKind;
       error: string;
+      httpStatus?: number;
+      shouldPauseGemini?: boolean;
       missingRequirements?: string[];
     };
 
 export type ProviderExecutionContext = {
   nowMs?: number;
   env?: Record<string, string | undefined>;
+  /**
+   * Test-only offline fixture payload; strictly disabled (`allowMockPayload: false`)
+   * in production Worker and scheduled execution paths.
+   */
   mockPayload?: unknown;
-  /** Optional injected HTTP client for unit/integration tests only; real network calls stay disabled by default. */
+  allowMockPayload?: boolean;
+  /** HTTP client (defaults to global fetch in production; intercepted by Miniflare outboundService or mock fetchFn in tests). */
   fetchFn?: typeof fetch;
+  timeoutMs?: number;
 };
 
 export interface NewsProviderAdapter {

@@ -6,10 +6,8 @@ import { adminRequest } from "../lib/admin/console.server";
 import type { AdminEnv } from "../lib/admin/identity.server";
 
 import { news433, type ScheduleEnv } from "../lib/news/schedule.server";
-import {
-  runMultiSourceProviderCycle,
-  type ProviderDiscoveryJob,
-} from "../lib/news/intelligence/pipeline.server";
+import { runScheduledNewsIntelCycle } from "../lib/news/intelligence/pipeline.server";
+import type { ProviderFetchRequest } from "../lib/news/intelligence/types";
 
 interface Env extends AdminEnv, ScheduleEnv {
   ASSETS: Fetcher;
@@ -56,6 +54,75 @@ function timingSafeEqualString(a: string, b: string): boolean {
   return diff === 0;
 }
 
+const FORBIDDEN_PROD_KEYS = new Set([
+  "mockPayload",
+  "simulateGemini429",
+  "nowMs",
+  "fakeNow",
+  "overrideTime",
+  "allowMockPayload",
+]);
+
+function containsForbiddenTestField(value: unknown, depth = 0): boolean {
+  if (depth > 6 || !value || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => containsForbiddenTestField(item, depth + 1));
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_PROD_KEYS.has(k)) return true;
+    if (containsForbiddenTestField(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+function sanitizeProductionJob(
+  raw: unknown,
+): { sourceId: string; request: ProviderFetchRequest } | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.sourceId !== "string" || !obj.sourceId.trim()) return null;
+  const reqRaw = obj.request;
+  if (!reqRaw || typeof reqRaw !== "object") return null;
+  const r = reqRaw as Record<string, unknown>;
+  const request: ProviderFetchRequest = {
+    sourceId: typeof r.sourceId === "string" ? r.sourceId : obj.sourceId,
+    query: typeof r.query === "string" ? r.query.slice(0, 200) : undefined,
+    feedUrl: typeof r.feedUrl === "string" ? r.feedUrl.slice(0, 512) : undefined,
+    pageUrls: Array.isArray(r.pageUrls)
+      ? r.pageUrls
+          .filter((u): u is string => typeof u === "string")
+          .slice(0, 10)
+      : undefined,
+    eventTopicKey:
+      typeof r.eventTopicKey === "string"
+        ? r.eventTopicKey.slice(0, 120)
+        : undefined,
+    category:
+      r.category === "transfer" ||
+      r.category === "personnel" ||
+      r.category === "major_news"
+        ? r.category
+        : undefined,
+    players: Array.isArray(r.players)
+      ? r.players.filter((x): x is string => typeof x === "string").slice(0, 10)
+      : undefined,
+    clubs: Array.isArray(r.clubs)
+      ? r.clubs.filter((x): x is string => typeof x === "string").slice(0, 10)
+      : undefined,
+    competitions: Array.isArray(r.competitions)
+      ? r.competitions
+          .filter((x): x is string => typeof x === "string")
+          .slice(0, 10)
+      : undefined,
+    sinceIso: typeof r.sinceIso === "string" ? r.sinceIso.slice(0, 40) : undefined,
+    limit:
+      typeof r.limit === "number" && Number.isInteger(r.limit)
+        ? Math.max(1, Math.min(r.limit, 20))
+        : undefined,
+  };
+  return { sourceId: obj.sourceId.trim(), request };
+}
+
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -83,20 +150,35 @@ const worker = {
         return new Response(null, { status: 404, headers: privHeaders });
       }
       try {
-        const payload = (await request.json()) as {
-          jobs?: ProviderDiscoveryJob[];
-          nowMs?: number;
-        };
+        const payload = (await request.json()) as Record<string, unknown>;
+        if (containsForbiddenTestField(payload)) {
+          return Response.json(
+            { ok: false, error: "test_overrides_forbidden_in_production" },
+            { status: 400, headers: privHeaders },
+          );
+        }
         if (!Array.isArray(payload?.jobs) || payload.jobs.length > 20) {
           return Response.json(
             { ok: false, error: "invalid_jobs_payload" },
             { status: 400, headers: privHeaders },
           );
         }
-        const result = await runMultiSourceProviderCycle(env.DB, {
-          jobs: payload.jobs,
+        const jobs = payload.jobs
+          .map(sanitizeProductionJob)
+          .filter(
+            (j): j is { sourceId: string; request: ProviderFetchRequest } =>
+              j !== null,
+          );
+        if (jobs.length !== payload.jobs.length) {
+          return Response.json(
+            { ok: false, error: "invalid_jobs_payload" },
+            { status: 400, headers: privHeaders },
+          );
+        }
+        // Production entry strictly uses server time (`Date.now()`) and real HTTP adapters.
+        const result = await runScheduledNewsIntelCycle(env.DB, {
+          jobs,
           env: env as unknown as Record<string, string | undefined>,
-          nowMs: typeof payload.nowMs === "number" ? payload.nowMs : Date.now(),
         });
         return Response.json(
           {

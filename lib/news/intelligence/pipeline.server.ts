@@ -1,5 +1,13 @@
 import "server-only";
-import { liveExpiry } from "../observation-sql";
+import { liveExpiry, sqlNow } from "../observation-sql";
+import {
+  clearIntelGeminiPause,
+  getSharedGeminiQuotaStatus,
+  INTEL_PAUSE_LEASE,
+  reserveSharedIntelGeminiSlot,
+  setIntelGeminiPause,
+  type SharedGeminiQuotaStatus,
+} from "../gemini-quota.server";
 import type { Lease } from "../write-fence.server";
 import { aggregateNewsIntelligence } from "./engine";
 import { NewsProviderRouter } from "./providers";
@@ -22,7 +30,7 @@ import type {
 } from "./types";
 
 export const INTEL_ARTICLE_SCHEMA_VERSION = "news-intel-v1";
-export const INTEL_PAUSE_LEASE = "news-intel:pause";
+export { INTEL_PAUSE_LEASE };
 
 type SourceRegistryRow = {
   source_id: string;
@@ -142,10 +150,6 @@ function rowToObservation(row: IntelObservationRow): RawNewsObservation {
 
 function normalizeTopicKey(raw: string): string {
   return raw.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
-}
-
-function utcDayKey(nowMs: number): string {
-  return new Date(nowMs).toISOString().slice(0, 10);
 }
 
 /**
@@ -328,53 +332,14 @@ export async function revokePersistedSource(
   return { revoked: true, recalculatedTopics: affectedTopics };
 }
 
-export type IntelGeminiQuotaStatus = {
-  day: string;
-  limit: number;
-  used: number;
-  remaining: number;
-  paused: boolean;
-  pauseReason: string | null;
-};
+export type IntelGeminiQuotaStatus = SharedGeminiQuotaStatus;
 
 export async function getIntelGeminiQuotaStatus(
   db: D1Database,
   env?: Record<string, string | undefined>,
   nowMs: number = Date.now(),
 ): Promise<IntelGeminiQuotaStatus> {
-  const day = utcDayKey(nowMs);
-  const rawLimit = Number(
-    env?.GEMINI_SEARCH_DAILY_CAP ?? env?.REL_GEMINI_DAY_LIMIT ?? "20",
-  );
-  const limit =
-    Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 100
-      ? rawLimit
-      : 20;
-
-  const [pauseRow, usedRow] = await Promise.all([
-    db
-      .prepare(
-        "SELECT owner_token AS reason FROM pipeline_leases WHERE lease_name = ? LIMIT 1",
-      )
-      .bind(INTEL_PAUSE_LEASE)
-      .first<{ reason: string }>(),
-    db
-      .prepare(
-        "SELECT count(*) AS n FROM pipeline_leases WHERE lease_name GLOB ?",
-      )
-      .bind(`news-intel:call:${day}:*`)
-      .first<{ n: number }>(),
-  ]);
-
-  const used = usedRow?.n ?? 0;
-  return {
-    day,
-    limit,
-    used,
-    remaining: Math.max(0, limit - used),
-    paused: Boolean(pauseRow),
-    pauseReason: pauseRow?.reason ?? null,
-  };
+  return getSharedGeminiQuotaStatus(db, env, nowMs);
 }
 
 export async function pauseIntelGemini(
@@ -382,72 +347,23 @@ export async function pauseIntelGemini(
   reason: string,
   nowMs: number = Date.now(),
 ): Promise<void> {
-  const nowIso = new Date(nowMs).toISOString();
-  await db
-    .prepare(
-      `INSERT INTO pipeline_leases(lease_name, owner_token, acquired_at, expires_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(lease_name) DO UPDATE SET
-         owner_token = excluded.owner_token,
-         acquired_at = excluded.acquired_at,
-         expires_at = excluded.expires_at`,
-    )
-    .bind(INTEL_PAUSE_LEASE, reason.slice(0, 80), nowIso, nowIso)
-    .run();
+  return setIntelGeminiPause(db, reason, nowMs);
 }
 
 export async function resumeIntelGemini(db: D1Database): Promise<boolean> {
-  const res = await db
-    .prepare("DELETE FROM pipeline_leases WHERE lease_name = ?")
-    .bind(INTEL_PAUSE_LEASE)
-    .run();
-  return Boolean(res.meta?.changes);
+  return clearIntelGeminiPause(db);
 }
 
 /**
- * Reserves one Gemini quota unit in D1 `pipeline_leases` before AI search/synthesis.
- * When exhausted or paused, persists fail-closed `news-intel:pause` in D1 so
- * restarts remain safely stopped.
+ * Reserves one shared Gemini quota unit in D1 `pipeline_leases` before AI search/synthesis.
+ * Shares Pacific-day daily cap, 60s RPM cap, and pause leases with legacy `rel-433`.
  */
 export async function reserveIntelGeminiQuota(
   db: D1Database,
   env?: Record<string, string | undefined>,
   nowMs: number = Date.now(),
 ): Promise<{ ok: true; leaseName: string; remaining: number } | { ok: false; reason: string }> {
-  const status = await getIntelGeminiQuotaStatus(db, env, nowMs);
-  if (status.paused) {
-    return { ok: false, reason: `paused:${status.pauseReason ?? "unknown"}` };
-  }
-  if (status.used >= status.limit) {
-    await pauseIntelGemini(db, "model_quota_exhausted", nowMs);
-    return { ok: false, reason: "model_quota_exhausted" };
-  }
-  const nowIso = new Date(nowMs).toISOString();
-  const leaseName = `news-intel:call:${status.day}:${crypto.randomUUID()}`;
-  const res = await db
-    .prepare(
-      `INSERT INTO pipeline_leases(lease_name, owner_token, acquired_at, expires_at)
-       SELECT ?, 'intel-slot', ?, '2099-01-01T00:00:00.000Z'
-       WHERE NOT EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name = ?)
-         AND (SELECT count(*) FROM pipeline_leases WHERE lease_name GLOB ?) < ?`,
-    )
-    .bind(
-      leaseName,
-      nowIso,
-      INTEL_PAUSE_LEASE,
-      `news-intel:call:${status.day}:*`,
-      status.limit,
-    )
-    .run();
-  if (!res.meta?.changes) {
-    await pauseIntelGemini(db, "model_quota_exhausted", nowMs);
-    return { ok: false, reason: "model_quota_exhausted" };
-  }
-  return {
-    ok: true,
-    leaseName,
-    remaining: Math.max(0, status.limit - status.used - 1),
-  };
+  return reserveSharedIntelGeminiSlot(db, env, nowMs);
 }
 
 async function computeEventEvidenceHash(
@@ -950,7 +866,9 @@ export async function ingestMultiSourceObservations(
             THEN news_intel_observations.revision_number + 1
             ELSE news_intel_observations.revision_number
           END,
-          updated_at = excluded.updated_at`,
+          updated_at = excluded.updated_at
+        WHERE news_intel_observations.withdrawn_at IS NULL
+          AND news_intel_observations.revoked_at IS NULL`,
       )
       .bind(
         obs.observationId,
@@ -1001,13 +919,14 @@ export async function ingestMultiSourceObservations(
 export type ProviderDiscoveryJob = {
   sourceId: string;
   request: ProviderFetchRequest;
+  /** Test-only fields ignored unless `allowMockPayload: true` is passed by an internal test caller. */
   mockPayload?: unknown;
   simulateGemini429?: boolean;
 };
 
 /**
- * Full end-to-end discovery -> provider authorization -> Gemini quota guard ->
- * evidence validation -> D1 persistence -> credibility recalculation -> publication gate.
+ * Full end-to-end discovery -> provider authorization -> shared Gemini quota guard ->
+ * real HTTP fetch -> evidence validation -> D1 persistence -> credibility recalculation -> publication gate.
  */
 export async function runMultiSourceProviderCycle(
   db: D1Database,
@@ -1015,18 +934,24 @@ export async function runMultiSourceProviderCycle(
     jobs: readonly ProviderDiscoveryJob[];
     env?: Record<string, string | undefined>;
     nowMs?: number;
+    fetchFn?: typeof fetch;
+    /** Strictly false in production Worker & scheduled entrypoints. */
+    allowMockPayload?: boolean;
   },
 ): Promise<{
   providerResults: Array<{
     sourceId: string;
     ok: boolean;
     discovered: number;
+    httpStatus?: number;
     error?: string;
   }>;
   ingested: Awaited<ReturnType<typeof ingestMultiSourceObservations>>;
   quotaHalted: boolean;
 }> {
-  const nowMs = options.nowMs ?? Date.now();
+  const allowMock = options.allowMockPayload === true;
+  const nowMs =
+    allowMock && typeof options.nowMs === "number" ? options.nowMs : Date.now();
   const registry = await loadSourceRegistryFromD1(db);
   const router = new NewsProviderRouter();
   const collected: RawNewsObservation[] = [];
@@ -1034,6 +959,7 @@ export async function runMultiSourceProviderCycle(
     sourceId: string;
     ok: boolean;
     discovered: number;
+    httpStatus?: number;
     error?: string;
   }> = [];
   let quotaHalted = false;
@@ -1060,7 +986,7 @@ export async function runMultiSourceProviderCycle(
       continue;
     }
 
-    // Reserve Gemini quota atomically in D1 before any AI Search Grounding call
+    // Reserve shared Gemini quota atomically in D1 before any AI Search Grounding call
     if (entry.providerKind === "ai_search") {
       const reservation = await reserveIntelGeminiQuota(db, options.env, nowMs);
       if (!reservation.ok) {
@@ -1073,7 +999,7 @@ export async function runMultiSourceProviderCycle(
         });
         continue;
       }
-      if (job.simulateGemini429) {
+      if (allowMock && job.simulateGemini429) {
         await pauseIntelGemini(db, "model_quota_429", nowMs);
         quotaHalted = true;
         providerResults.push({
@@ -1089,14 +1015,21 @@ export async function runMultiSourceProviderCycle(
     const ctx: ProviderExecutionContext = {
       nowMs,
       env: options.env,
-      mockPayload: job.mockPayload,
+      allowMockPayload: allowMock,
+      mockPayload: allowMock ? job.mockPayload : undefined,
+      fetchFn: options.fetchFn,
     };
     const res = await adapter.fetchCandidates(job.request, entry, ctx);
     if (!res.ok) {
+      if (entry.providerKind === "ai_search" && res.shouldPauseGemini) {
+        await pauseIntelGemini(db, res.error, nowMs);
+        quotaHalted = true;
+      }
       providerResults.push({
         sourceId: job.sourceId,
         ok: false,
         discovered: 0,
+        httpStatus: res.httpStatus,
         error: res.error,
       });
       continue;
@@ -1106,6 +1039,7 @@ export async function runMultiSourceProviderCycle(
       sourceId: job.sourceId,
       ok: true,
       discovered: res.observations.length,
+      httpStatus: res.httpStatus,
     });
   }
 
@@ -1114,6 +1048,52 @@ export async function runMultiSourceProviderCycle(
     env: options.env,
   });
   return { providerResults, ingested, quotaHalted };
+}
+
+/**
+ * Production / schedulable multi-source search & feed runner.
+ * Strictly enforces server wall-clock time (`Date.now()`), disables mock payloads,
+ * honors shared Gemini quota/pause governance, and records `pipeline_health`.
+ */
+export async function runScheduledNewsIntelCycle(
+  db: D1Database,
+  options: {
+    jobs: ReadonlyArray<{ sourceId: string; request: ProviderFetchRequest }>;
+    env?: Record<string, string | undefined>;
+    fetchFn?: typeof fetch;
+  },
+) {
+  const sanitizedJobs: ProviderDiscoveryJob[] = options.jobs.map((job) => ({
+    sourceId: job.sourceId,
+    request: job.request,
+  }));
+  const result = await runMultiSourceProviderCycle(db, {
+    jobs: sanitizedJobs,
+    env: options.env,
+    fetchFn: options.fetchFn,
+    allowMockPayload: false,
+  });
+
+  const lastError = result.quotaHalted
+    ? "model_quota"
+    : result.providerResults.every((r) => !r.ok) && result.providerResults.length > 0
+      ? (result.providerResults[0].error ?? "cycle_failed")
+      : null;
+
+  await db
+    .prepare(
+      `INSERT INTO pipeline_health(pipeline_name, last_attempt_at, last_success_at, last_error_class, updated_at)
+       VALUES ('news-intel', ${sqlNow}, CASE WHEN ? IS NULL THEN ${sqlNow} END, ?, ${sqlNow})
+       ON CONFLICT(pipeline_name) DO UPDATE SET
+         last_attempt_at = excluded.last_attempt_at,
+         last_success_at = COALESCE(excluded.last_success_at, pipeline_health.last_success_at),
+         last_error_class = excluded.last_error_class,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(lastError, lastError)
+    .run();
+
+  return result;
 }
 
 /**

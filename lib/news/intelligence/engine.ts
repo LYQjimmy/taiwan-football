@@ -444,9 +444,14 @@ export function gradeCredibility(
   contradictions: readonly ContradictionFinding[],
   totalObservationCount: number,
 ): CredibilityAssessment {
-  // Only non-AI-discovery clusters with real journalistic/official origin count as independent sources
+  // Item 4: Only publicly publishable, non-AI journalistic clusters can contribute to public credibility upgrades.
+  // `metadata_only` and `ai_search` clusters may trigger fail-closed contradictions internally,
+  // but NEVER inflate public credibility or masquerade as independent media / official confirmation.
   const journalisticClusters = clusters.filter(
-    (c) => c.originReliabilityTier !== "ai_discovery",
+    (c) =>
+      c.originReliabilityTier !== "ai_discovery" &&
+      c.originProviderKind !== "ai_search" &&
+      c.authorizedForPublish,
   );
   const independentSourceCount = journalisticClusters.length;
   const syndicationCollapsedCount = Math.max(
@@ -839,16 +844,29 @@ export function aggregateNewsIntelligence(
 
   const events: AggregatedNewsEvent[] = [];
   for (const [topicKey, group] of byTopic.entries()) {
+    // Full authorized group (including metadata_only / ai_search) participates in
+    // internal syndication tracing and fail-closed contradiction detection.
     const clusters = buildIndependentClusters(group, registry);
     const contradictions = detectContradictions(clusters);
-    const credibility = gradeCredibility(clusters, contradictions, group.length);
-    const timeline = buildTransferTimeline(group, clusters);
-    const publicationGate = evaluatePublicationGate(clusters, credibility);
 
-    const players = [...new Set(group.flatMap((g) => g.obs.players))];
-    const clubs = [...new Set(group.flatMap((g) => g.obs.clubs))];
-    const competitions = [...new Set(group.flatMap((g) => g.obs.competitions))];
-    const publishedDates = group.map((g) => g.obs.publishedAt).sort();
+    // Item 4: Strictly isolate public outputs (summary, timeline, citations, credibility upgrades)
+    // to observations whose source holds public publication authorization (`canAutoPublish === true`).
+    const publicGroup = group.filter((g) => g.canAutoPublish);
+    const publicClusters = buildIndependentClusters(publicGroup, registry);
+
+    const credibility = gradeCredibility(
+      publicClusters,
+      contradictions,
+      publicGroup.length,
+    );
+    const timeline = buildTransferTimeline(publicGroup, publicClusters);
+    const publicationGate = evaluatePublicationGate(publicClusters, credibility);
+
+    const factBase = publicGroup.length > 0 ? publicGroup : group;
+    const players = [...new Set(factBase.flatMap((g) => g.obs.players))];
+    const clubs = [...new Set(factBase.flatMap((g) => g.obs.clubs))];
+    const competitions = [...new Set(factBase.flatMap((g) => g.obs.competitions))];
+    const publishedDates = factBase.map((g) => g.obs.publishedAt).sort();
     const publishedAt = publishedDates[0];
     const updatedAt = publishedDates[publishedDates.length - 1];
     const latestStage = timeline[timeline.length - 1]?.stage ?? null;
@@ -861,13 +879,13 @@ export function aggregateNewsIntelligence(
       clubs,
       latestStage,
       credibility,
-      group,
+      publicGroup,
     );
 
     const syndicatedIds = new Set(
-      clusters.flatMap((c) => c.syndicatedObservationIds),
+      publicClusters.flatMap((c) => c.syndicatedObservationIds),
     );
-    const originalSources: VerifiedSourceLink[] = group.map(({ obs, entry }) => ({
+    const originalSources: VerifiedSourceLink[] = publicGroup.map(({ obs, entry }) => ({
       sourceId: entry.sourceId,
       displayName: entry.displayName,
       displayNameZh: entry.displayNameZh,
@@ -883,7 +901,7 @@ export function aggregateNewsIntelligence(
 
     events.push({
       eventTopicKey: topicKey,
-      category: group[0].obs.category,
+      category: factBase[0].obs.category,
       titleZh,
       summaryZh,
       players,
@@ -894,7 +912,7 @@ export function aggregateNewsIntelligence(
       publishedAt,
       updatedAt,
       credibility,
-      independentClusters: clusters,
+      independentClusters: publicClusters,
       contradictions,
       timeline,
       originalSources,

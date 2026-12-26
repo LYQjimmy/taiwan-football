@@ -1,6 +1,11 @@
 import "server-only";
 import { AIProviderError, GeminiProvider } from "../ai/gemini.server";
 import { liveExpiry, sqlNow } from "./observation-sql";
+import {
+  geminiPacificDay,
+  SHARED_PAUSE_EXISTS_SQL,
+  SHARED_RPM_COUNT_SQL,
+} from "./gemini-quota.server";
 import { equalToken } from "./sidecar.server";
 import { runNewsSync } from "./sync.server";
 
@@ -14,7 +19,7 @@ export type ScheduleEnv = {
 const response=(status:number)=>new Response(null,{status,headers:{
   "Cache-Control":"private, no-store","X-Robots-Tag":"noindex, nofollow, noarchive",
 }});
-const day=()=>new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Los_Angeles"}).format(Date.now());
+const day=()=>geminiPacificDay();
 const format=/^[a-zA-Z0-9_-]{32,128}$/;
 const cap=(value:string|undefined,max:number)=>value && /^[1-9]\d?$/.test(value) && Number(value)<=max ? Number(value):0;
 const enabled=(env:ScheduleEnv)=>{
@@ -30,14 +35,16 @@ const enabled=(env:ScheduleEnv)=>{
 
 const authority=`? > ${sqlNow} AND (SELECT count(*) FROM pipeline_leases
   WHERE lease_name IN ('news-grant:433','news-access:433','news-model:433')
-  AND owner_token=? AND ${liveExpiry()})=3 AND NOT EXISTS
-  (SELECT 1 FROM pipeline_leases WHERE lease_name='rel433:pause')`;
+  AND owner_token=? AND ${liveExpiry()})=3 AND NOT ${SHARED_PAUSE_EXISTS_SQL}`;
 
 export async function modelStatus(env:ScheduleEnv) {
   const limit=cap(env.REL_GEMINI_DAY_LIMIT,96);
+  const today=day();
   const row=await env.DB.prepare(`SELECT count(*) used,
-    EXISTS(SELECT 1 FROM pipeline_leases WHERE lease_name='rel433:pause') paused
-    FROM pipeline_leases WHERE lease_name GLOB ?`).bind("rel433:call:"+day()+":*").first<{used:number;paused:number}>();
+    ${SHARED_PAUSE_EXISTS_SQL} paused
+    FROM pipeline_leases WHERE lease_name GLOB ? OR lease_name GLOB ?`)
+    .bind("rel433:call:"+today+":*","news-intel:call:"+today+":*")
+    .first<{used:number;paused:number}>();
   return {limit:limit||null,used:row?.used,paused:!!row?.paused,configured:!!enabled(env)};
 }
 
@@ -70,10 +77,9 @@ async function cycle(env:ScheduleEnv,slot:string) {
       // shared across runs and across all grant generations.
       const ok=await db.prepare(`INSERT INTO pipeline_leases(lease_name,owner_token,acquired_at,expires_at)
         SELECT ?,?,${sqlNow},strftime('%Y-%m-%dT%H:%M:%fZ','now','+8 days') WHERE ${current}
-        AND (SELECT count(*) FROM pipeline_leases WHERE lease_name GLOB ?) < ?
-        AND (SELECT count(*) FROM pipeline_leases WHERE lease_name GLOB 'rel433:call:*'
-          AND acquired_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds')) < ? RETURNING 1`)
-        .bind("rel433:call:"+today+":"+crypto.randomUUID(),slot,...args,"rel433:call:"+today+":*",
+        AND (SELECT count(*) FROM pipeline_leases WHERE lease_name GLOB ? OR lease_name GLOB ?) < ?
+        AND ${SHARED_RPM_COUNT_SQL} < ? RETURNING 1`)
+        .bind("rel433:call:"+today+":"+crypto.randomUUID(),slot,...args,"rel433:call:"+today+":*","news-intel:call:"+today+":*",
           cap(env.REL_GEMINI_DAY_LIMIT,96),cap(env.REL_GEMINI_RPM,6)).first();
       if (!ok || day()!==today) {
         stop="model_budget";
