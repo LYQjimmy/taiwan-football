@@ -59,7 +59,9 @@ function cookie(value,age) {
   return COOKIE+"="+value+"; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age="+age;
 }
 function form(status=401) {
-  return reply('<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>台灣足球人｜測試登入</title><main><h1>台灣足球人｜測試登入</h1><form method="post" action="'+LOGIN+'"><label>測試憑證 <input type="password" name="token" required autocomplete="off" maxlength="64"></label><button type="submit">登入</button></form></main></html>',status,{"Content-Type":"text/html; charset=utf-8"});
+  // no-referrer makes native Chromium POST forms send Origin: null.
+  // Allow same-origin referrers only on the credential form; never relax CSRF.
+  return reply('<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>台灣足球人｜測試登入</title><main><h1>台灣足球人｜測試登入</h1><form method="post" action="'+LOGIN+'"><label>測試憑證 <input type="password" name="token" required autocomplete="off" maxlength="64"></label><button type="submit">登入</button></form></main></html>',status,{"Content-Type":"text/html; charset=utf-8","Referrer-Policy":"same-origin"});
 }
 async function readToken(request) {
   if(request.headers.get("content-type")?.split(";")[0].trim().toLowerCase()!=="application/x-www-form-urlencoded"||!request.body) return null;
