@@ -3,6 +3,7 @@ import { AIProviderError, GeminiProvider } from "../ai/gemini.server";
 import { liveExpiry, sqlNow } from "./observation-sql";
 import {
   geminiPacificDay,
+  resolveSharedGeminiDailyLimit,
   SHARED_PAUSE_EXISTS_SQL,
   SHARED_RPM_COUNT_SQL,
 } from "./gemini-quota.server";
@@ -14,6 +15,7 @@ export type ScheduleEnv = {
   REL_NEWS_TOKEN?:string; REL_NEWS_GRANT?:string; REL_META_PERMISSION?:string;
   META_PAGE_ACCESS_TOKEN?:string; META_IG_BUSINESS_ACCOUNT_ID?:string; META_GRAPH_API_VERSION?:string;
   GEMINI_API_KEY?:string; REL_GEMINI_FREE?:string; REL_GEMINI_DAY_LIMIT?:string; REL_GEMINI_RPM?:string;
+  GEMINI_SEARCH_DAILY_CAP?:string;
 };
 
 const response=(status:number)=>new Response(null,{status,headers:{
@@ -22,6 +24,9 @@ const response=(status:number)=>new Response(null,{status,headers:{
 const day=()=>geminiPacificDay();
 const format=/^[a-zA-Z0-9_-]{32,128}$/;
 const cap=(value:string|undefined,max:number)=>value && /^[1-9]\d?$/.test(value) && Number(value)<=max ? Number(value):0;
+const sharedDayLimit=(env:ScheduleEnv)=>cap(env.REL_GEMINI_DAY_LIMIT,96) ? resolveSharedGeminiDailyLimit({
+  REL_GEMINI_DAY_LIMIT:env.REL_GEMINI_DAY_LIMIT,GEMINI_SEARCH_DAILY_CAP:env.GEMINI_SEARCH_DAILY_CAP,
+}) : 0;
 const enabled=(env:ScheduleEnv)=>{
   const expiry=Date.parse(env.REL_NEWS_UNTIL ?? "");
   return env.MVP_STAGE==="production" && env.REL_NEWS_SYNC==="433" && expiry>Date.now() &&
@@ -38,7 +43,7 @@ const authority=`? > ${sqlNow} AND (SELECT count(*) FROM pipeline_leases
   AND owner_token=? AND ${liveExpiry()})=3 AND NOT ${SHARED_PAUSE_EXISTS_SQL}`;
 
 export async function modelStatus(env:ScheduleEnv) {
-  const limit=cap(env.REL_GEMINI_DAY_LIMIT,96);
+  const limit=sharedDayLimit(env);
   const today=day();
   const row=await env.DB.prepare(`SELECT count(*) used,
     ${SHARED_PAUSE_EXISTS_SQL} paused
@@ -80,7 +85,7 @@ async function cycle(env:ScheduleEnv,slot:string) {
         AND (SELECT count(*) FROM pipeline_leases WHERE lease_name GLOB ? OR lease_name GLOB ?) < ?
         AND ${SHARED_RPM_COUNT_SQL} < ? RETURNING 1`)
         .bind("rel433:call:"+today+":"+crypto.randomUUID(),slot,...args,"rel433:call:"+today+":*","news-intel:call:"+today+":*",
-          cap(env.REL_GEMINI_DAY_LIMIT,96),cap(env.REL_GEMINI_RPM,6)).first();
+          sharedDayLimit(env),cap(env.REL_GEMINI_RPM,6)).first();
       if (!ok || day()!==today) {
         stop="model_budget";
         throw new AIProviderError("quota_exhausted",true);
