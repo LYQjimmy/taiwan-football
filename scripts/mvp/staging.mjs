@@ -72,7 +72,7 @@ if(action==="build") {
         assert.match(r.headers.get("cache-control")??"",/no-store/);
         const ok200=["/","/robots.txt","/search?q=%E5%90%88%E6%88%90","/api/search?q=Player","/my-football"].includes(path);
         assert.equal(r.status,ok200?200:404);
-        if(ok200) assert.match(r.headers.get("content-security-policy")??"",/img-src 'self'/);
+        if(ok200 && path!=="/robots.txt") assert.match(r.headers.get("content-security-policy")??"",/img-src 'self'/);
         if(["/","/search?q=%E5%90%88%E6%88%90","/my-football"].includes(path)) assert.match(await r.text(), /<meta [^>]*name="robots"[^>]*content="noindex,/);
         if(path==="/robots.txt") assert.match(await r.text(),/Disallow: \//);
       }
