@@ -1,0 +1,18 @@
+{
+  "name": "tw-football-mvp-staging-gateway",
+  "account_id": "62de04a2ef811663c77861fddfd535b0",
+  "main": "index.mjs",
+  "compatibility_date": "2026-05-15",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [],
+  "triggers": {"crons": []},
+  "observability": {"enabled": false},
+  "vars": {"GW_ENABLED": "disabled"},
+  "services": [
+    {"binding": "STAGE_SITE", "service": "tw-football-mvp-staging", "entrypoint": "PrivateStaging"}
+  ],
+  "ratelimits": [
+    {"name": "LOGIN_LIMIT", "namespace_id": "731009", "simple": {"limit": 8, "period": 60}}
+  ]
+}
