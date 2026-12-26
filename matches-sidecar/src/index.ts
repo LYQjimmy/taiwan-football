@@ -63,7 +63,19 @@ interface ExecutionContext {
 
 type ScheduledController = { scheduledTime: number; cron: string };
 
-type JsonResponse = { response: Response; body: unknown };
+type JsonResponse = { response: Response; body: unknown; readFailure?: "provider_timeout" | "provider_network" };
+
+// Keep the Response even on stream failure so quota headers and HTTP hard
+// stops still apply. A syntax error is a completed, malformed JSON payload.
+async function readJson(response: Response): Promise<JsonResponse> {
+  try {
+    return { response, body: await response.json() };
+  } catch (error) {
+    if (!response.ok || error instanceof SyntaxError) return { response, body: null };
+    const timedOut = error instanceof Error && error.name === "AbortError";
+    return { response, body: null, readFailure: timedOut ? "provider_timeout" : "provider_network" };
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -193,7 +205,8 @@ function providerApplicationErrorClass(errors: unknown): string | null {
  * still detected when the normal `response` array is missing, so a bad key is
  * never reported as an invalid response or as success.
  */
-function providerFailureClass(response: Response, body: unknown): string | null {
+function providerFailureClass({ response, body, readFailure }: JsonResponse): string | null {
+  if (readFailure) return readFailure;
   if (!response.ok) return safeErrorClass(response);
   if (!isRecord(body)) return "provider_invalid_response";
   return providerApplicationErrorClass(body.errors);
@@ -210,15 +223,10 @@ async function fetchJson(
     const response = await fetch(url, {
       headers,
       signal: controller.signal,
-      redirect: "error",
+      redirect: "manual",
     });
-    let body: unknown = null;
-    try {
-      body = await response.json();
-    } catch {
-      body = null;
-    }
-    return { response, body };
+    if (response.status >= 300 && response.status < 400) throw new Error("redirect_denied");
+    return await readJson(response);
   } finally {
     clearTimeout(timeout);
   }
@@ -383,7 +391,7 @@ async function apiFootballResults(
   try {
     const catalogUrl = new URL("https://v3.football.api-sports.io/leagues");
     const catalog = await fetchJson(catalogUrl, headers);
-    const catalogFailure = providerFailureClass(catalog.response, catalog.body);
+    const catalogFailure = providerFailureClass(catalog);
     if (catalogFailure) {
       return {
         requests: 1,
@@ -480,7 +488,7 @@ async function apiFootballResults(
       url.searchParams.set("to", to);
       url.searchParams.set("timezone", "UTC");
       const result = await fetchJson(url, headers);
-      const responseFailure = providerFailureClass(result.response, result.body);
+      const responseFailure = providerFailureClass(result);
       if (responseFailure) {
         for (const competitionId of task.competitionIds) {
           results.push(failure(
@@ -568,7 +576,7 @@ async function footballDataResults(env: Env, from: string, to: string) {  const 
       url.searchParams.set("dateTo", to);
       const result = await fetchJson(url, headers);
       if (!result.response.ok || !isRecord(result.body) || !Array.isArray(result.body.matches)) {
-        return failure(competition.id, "football_data", safeErrorClass(result.response));
+        return failure(competition.id, "football_data", result.readFailure ?? safeErrorClass(result.response));
       }
       const fixtures = result.body.matches.flatMap((fixture) => {
         const parsed = parseFootballDataFixture(fixture, competition.id);
@@ -744,6 +752,13 @@ async function governedRequest(
   if (ctx.env.MVP_STAGE && !matchGrant(ctx.env, ctx.clock().getTime())) {
     throw new GovernedStop("source_grant_expired");
   }
+  // A newer daily header can exhaust the buffer after claim B. Keep the
+  // settlement path open, but never spend another provider unit.
+  if (ctx.env.MVP_STAGE && url.origin === "https://v3.football.api-sports.io" &&
+      ctx.providerRemaining !== null &&
+      ctx.providerRemaining <= Number(ctx.env.MATCHES_QUOTA_SAFETY_BUFFER)) {
+    throw new GovernedStop("quota_provider_exhausted");
+  }
   const timeoutMs = options.timeoutMs ?? GOVERNED_TIMEOUT_MS;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -753,15 +768,10 @@ async function governedRequest(
       ...init,
       headers: init.headers,
       signal: controller.signal,
-      redirect: "error",
+      redirect: "manual",
     });
-    let body: unknown = null;
-    try {
-      body = await response.json();
-    } catch {
-      body = null;
-    }
-    return { response, body };
+    if (response.status >= 300 && response.status < 400) throw new Error("redirect_denied");
+    return await readJson(response);
   } finally {
     clearTimeout(timeout);
   }
@@ -783,13 +793,16 @@ function applyObservation(ctx: GovernedContext, observation: QuotaObservation) {
     // G-04: a sample attributed to another UTC day is not a transient error.
     throw new GovernedStop("day_mismatch");
   }
+  if (ctx.env.MVP_STAGE && observation.limit !== Number(ctx.env.MVP_FREE_DAILY_REQUESTS)) {
+    throw new GovernedStop("observation_invalid");
+  }
   if (ctx.observation && observation.used < ctx.observation.used) {
     // A newer same-day counter regression is anomalous, not a network failure.
     throw new GovernedStop("quota_counter_mismatch");
   }
   if (
     ctx.observation &&
-    observation.observedAt <= ctx.observation.observedAt
+    observation.observedAt < ctx.observation.observedAt
   ) {
     return;
   }
@@ -1240,7 +1253,7 @@ async function governedFootballData(
         return failure(competition.id, "football_data", code);
       }
       if (!isRecord(result.body) || !Array.isArray(result.body.matches)) {
-        return failure(competition.id, "football_data", "provider_invalid_response");
+        return failure(competition.id, "football_data", result.readFailure ?? "provider_invalid_response");
       }
       const fixtures = result.body.matches.flatMap((fixture) => {
         const parsed = parseFootballDataFixture(fixture, competition.id);
@@ -1320,6 +1333,7 @@ async function tryStatusObservation(ctx: GovernedContext) {
     { headers: apiFootballHeaders(ctx.env) },
     { tail: STATUS_TAIL },
   );
+  if (result.response.status === 429) throw new GovernedStop("quota_rate_limited");
   const applicationError = isRecord(result.body)
     ? providerApplicationErrorClass(result.body.errors)
     : null;
@@ -1336,11 +1350,13 @@ async function tryStatusObservation(ctx: GovernedContext) {
     throw new GovernedStop("quota_unknown");
   }
   if (!result.response.ok) {
+    if (ctx.env.MVP_STAGE) throw new GovernedStop("quota_unknown");
     ctx.tags.add("quota_observation_degraded");
     return;
   }
   const observation = parseStatusObservation(result.body, ctx.clock().toISOString());
   applyObservation(ctx, observation);
+  if (ctx.providerRemaining === 0) throw new GovernedStop("quota_provider_exhausted");
 }
 
 async function runGovernedMatchSync(
@@ -1420,6 +1436,7 @@ async function runGovernedMatchSync(
         ctx.tags.add(error.code);
         return unsuccessfulRun(error.code, from, to, { tags: [...ctx.tags] });
       }
+      if (env.MVP_STAGE) return unsuccessfulRun("quota_unknown", from, to);
       ctx.tags.add("quota_observation_degraded");
     }
   } else {
@@ -1500,7 +1517,7 @@ async function runGovernedMatchSync(
       observeDailyHeaders(ctx, result.response.headers, observedAt);
       observeMinuteHeaders(ctx, result.response.headers);
 
-      const failureClass = providerFailureClass(result.response, result.body);
+      const failureClass = providerFailureClass(result);
       if (failureClass) {
         catalogFailure = failureClass === "provider_quota"
           ? result.response.status === 429
@@ -1740,7 +1757,7 @@ async function runGovernedMatchSync(
         observeDailyHeaders(ctx, result.response.headers, observedAt);
         observeMinuteHeaders(ctx, result.response.headers);
 
-        const failureClass = providerFailureClass(result.response, result.body);
+        const failureClass = providerFailureClass(result);
         if (failureClass) {
           const code = failureClass === "provider_quota"
             ? result.response.status === 429
@@ -1774,6 +1791,14 @@ async function runGovernedMatchSync(
           );
           return parsed ? [parsed] : [];
         });
+        // A truncated or malformed page must not refresh the full-sync time.
+        const { paging, response, results: count } = result.body;
+        if (fixtures.length !== response.length ||
+            (count !== undefined && count !== response.length) ||
+            (paging !== undefined && (!isRecord(paging) || paging.current !== 1 || paging.total !== 1))) {
+          pushTaskResults(results, task, false, [], "provider_invalid_response");
+          continue;
+        }
         pushTaskResults(results, task, true, fixtures);
       } catch (error) {
         if (error instanceof GovernedStop) {
@@ -1812,7 +1837,10 @@ async function runGovernedMatchSync(
   // Football-data is audit-only: no claim, no daily counter. It is skipped
   // after a 429/auth/quota stop (§11.1) and when the budget cannot hold the
   // whole parallel batch plus the ingest POST.
-  if (stop === null) {
+  // The approved MVP has one source. An intentionally disabled audit
+  // provider must not turn six successful competitions into partial runs.
+  const includeAudit = env.MVP_STAGE !== "production";
+  if (includeAudit && stop === null) {
     if (ctx.budget.used + fdUpper + 1 <= limit) {
       await waitForPacing(ctx, 0);
       const footballData = await governedFootballData(ctx, from, to);
@@ -1826,7 +1854,7 @@ async function runGovernedMatchSync(
       // leave no room for the settlement POST; record the guard in the run tags.
       ctx.tags.add("subrequest_budget_exhausted");
     }
-  } else {
+  } else if (includeAudit) {
     results.push(
       ...COMPETITIONS
         .filter((competition) => competition.footballDataCode)
@@ -1945,7 +1973,7 @@ async function postToSites(env: Env, payload: MatchSyncPayload) {
         "content-type": "application/json; charset=utf-8",
       },
       body: JSON.stringify(payload),
-      redirect: "error",
+      redirect: "manual",
       signal: controller.signal,
     });
     if (!response.ok) throw new Error(`sites_http_${response.status}`);

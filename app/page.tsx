@@ -5,6 +5,8 @@ import {
   HOME_DESCRIPTION,
   SITE_NAME,
 } from "../lib/seo";
+import { listPublishedNews } from "../lib/news/public.server";
+import { COMPETITIONS } from "../lib/matches/catalog";
 import JsonLd from "./JsonLd";
 import SiteNav from "./SiteNav";
 
@@ -13,7 +15,10 @@ const organizationId = `${homeUrl}#organization`;
 const websiteId = `${homeUrl}#website`;
 
 export const metadata: Metadata = {
-  title: "職業足球賽制介紹",
+  // All homepage links are absolute. Preserve the root slash and title
+  // when Vinext applies same-segment metadata rules.
+  metadataBase: null,
+  title: { absolute: `職業足球賽制介紹｜${SITE_NAME}` },
   description: HOME_DESCRIPTION,
   alternates: { canonical: homeUrl },
   robots: getRobotsMetadata(),
@@ -79,7 +84,14 @@ const championsLeagueClubs = [
   ["義甲", "國際米蘭、拿坡里等球隊"],
 ];
 
-export default function Home() {
+export const dynamic = "force-dynamic";
+
+export default async function Home() {
+  const latest = await listPublishedNews({ limit: 3 }).catch(() => null);
+  const updated = new Intl.DateTimeFormat("zh-TW", {
+    timeZone: "Asia/Taipei", year: "numeric", month: "numeric", day: "numeric",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
   return (
     <>
       <JsonLd data={homeStructuredData} />
@@ -94,6 +106,28 @@ export default function Home() {
           </div>
         </div>
       </header>
+
+      <section className="home-digest" aria-label="足球快訊與賽程">
+        <div>
+          <h2>最新足球新聞</h2>
+          {!latest ? <p>新聞資料暫時無法載入，請稍後再試。</p>
+            : latest.articles.length === 0 ? <p>目前尚無已發布內容</p>
+            : <ul>{latest.articles.map(item => (
+              <li key={item.id}>
+                <a href={`/transfer-news/${item.id}`}>{item.title}</a>
+                <small>{item.sources.map(s => s.name).join("、")} · 台灣時間 <time dateTime={item.updated_at}>{updated.format(new Date(item.updated_at))}</time> 更新</small>
+              </li>
+            ))}</ul>}
+          <a className="digest-link" href="/transfer-news#latest-news">搜尋與瀏覽新聞 →</a>
+        </div>
+        <div>
+          <h2>五大聯賽賽程</h2>
+          <div className="digest-leagues">{COMPETITIONS.filter(c => c.category === "domestic_league").map(c =>
+            <a key={c.id} href={`/matches/${c.slug}`}>{c.shortName}</a>
+          )}</div>
+          <a className="digest-link" href="/matches">所有賽事 →</a>
+        </div>
+      </section>
 
       <article className="article-shell">
         <section className="chapter" aria-labelledby="clubs-and-leagues">

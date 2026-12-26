@@ -23,5 +23,24 @@ export async function smoke(url) {
 
 if(import.meta.main){
   const app=await site();
-  try {await seed(app.db);await smoke(app.url)} finally {await app.close()}
+  try {
+    await seed(app.db);
+    await smoke(app.url);
+    const read=async path=>{
+      const response=await fetch(new URL(path,app.url));
+      assert.equal(response.status,200);
+      assert.match(response.headers.get("cache-control"),/no-store/);
+      return response.text();
+    };
+    const [article]=(await (await fetch(new URL("/api/news",app.url))).json()).articles;
+    const date=new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Taipei"}).format(new Date(article.published_at));
+    assert.match(await read("/"),/Player A/);
+    assert.match(await read("/transfer-news?q=PLAYER&category=transfer&day="+date),/Player A/);
+    for(const filter of ["day=2000-01-01","category=personnel","league=unknown","q=unknown"]){
+      assert.match(await read("/transfer-news?"+filter),/沒有符合條件的新聞/);
+    }
+    await app.db.prepare("DELETE FROM pipeline_leases WHERE lease_name='news-grant:433'").run();
+    for (const path of ["/","/transfer-news?q=PLAYER"]) assert.doesNotMatch(await read(path),/Player A/);
+    console.log("home, search filters and warm withdrawal passed");
+  } finally {await app.close()}
 }

@@ -83,7 +83,10 @@ export async function startHarness(moduleNames = ["ingest", "publicServer"]) {
     configFile: false,
     appType: "custom",
     logLevel: "silent",
-    server: { middlewareMode: true },
+    // SSR module tests have no browser. Avoid parallel Vite clients scanning
+    // the checkout and contending for the same optimizer cache and HMR port.
+    optimizeDeps: { noDiscovery: true, include: [] },
+    server: { middlewareMode: true, watch: null, hmr: false },
     resolve: {
       alias: [{ find: /^server-only$/, replacement: SERVER_ONLY_STUB }],
     },

@@ -6,6 +6,13 @@ import { commit, leaseGuard, requireSQL, sqlNow, type Lease } from "./write-fenc
 import { sourceHealth } from "./source-health.server";
 import { NEWS_DUAL_PROTOCOL, NEWS_SINGLE_SOURCE_PROTOCOL, sourcesForProtocol, type NewsProtocol } from "./single-source";
 
+// The scope is chosen by the server route/protocol, never by received segments.
+export const SINGLE_SOURCE_ROUTE = "news-site-fetch-433";
+function fetchSources(parent: Lease, protocol: NewsProtocol = NEWS_DUAL_PROTOCOL): readonly InstagramSource[] {
+  if (protocol === NEWS_SINGLE_SOURCE_PROTOCOL || parent.name === SINGLE_SOURCE_ROUTE)
+    return sourcesForProtocol(NEWS_SINGLE_SOURCE_PROTOCOL);
+  return sourcesForProtocol(protocol);
+}
 type Checkpoint = {
   watermark_post_id: string | null; watermark_published_at: string | null;
   next_cursor: string | null; possible_gap: number;
@@ -37,16 +44,12 @@ function permissions(db:D1Database, source:string, receipt:Receipt) {
 function receiptProtocol(receipt: Receipt): NewsProtocol {
   return receipt.protocol === 3 ? 3 : NEWS_DUAL_PROTOCOL;
 }
-function permittedSources(protocol: NewsProtocol): readonly string[] {
-  return sourcesForProtocol(protocol);
-}
-
-// Acquire every lock in the same order before any provider call. Only
+// Acquire the required locks in the same order before any provider call. Only
 // digests of cursor-bearing checkpoints are stored in lease receipts.
 export async function beginFetch(db: D1Database, parent: Lease, limit: number, protocol: NewsProtocol = NEWS_DUAL_PROTOCOL) {
   const writes = [leaseGuard(db,parent)];
   const states = [];
-  for (const source of sourcesForProtocol(protocol)) {
+  for (const source of fetchSources(parent, protocol)) {
     const name = "news-fetch:"+source;
     const c = await db.prepare(pointSQL).bind(source).first<Checkpoint>();
     const auth = await db.prepare("SELECT owner_token FROM pipeline_leases WHERE lease_name=?")
@@ -75,7 +78,8 @@ export async function beginFetch(db: D1Database, parent: Lease, limit: number, p
 // A committed or superseded fetch cannot authorize another page.
 export async function authorizePage(db: D1Database, parent: Lease, source: string, fetchId: string,
   protocol: NewsProtocol = NEWS_DUAL_PROTOCOL) {
-  if (!permittedSources(protocol).includes(source)) throw new Error("lease_invalid");
+  const allowed: readonly string[] = fetchSources(parent, protocol);
+  if (!allowed.includes(source)) throw new Error("lease_invalid");
   const permitted = await db.prepare(`SELECT 1 FROM pipeline_leases f
     JOIN pipeline_leases route ON route.lease_name=? AND route.owner_token=?
     JOIN pipeline_leases g ON g.lease_name='news-grant:'||? AND g.owner_token=json_extract(f.owner_token,'$.grant')
@@ -91,13 +95,13 @@ export async function authorizePage(db: D1Database, parent: Lease, source: strin
 }
 
 export function releaseFetch(db: D1Database, parent: Lease, protocol: NewsProtocol = NEWS_DUAL_PROTOCOL) {
-  const names = permittedSources(protocol).map(source => "'news-fetch:" + source + "'").join(",");
+  const names = fetchSources(parent, protocol).map(source => "'news-fetch:" + source + "'").join(",");
   return db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN (${names})
     AND json_extract(owner_token,'$.parent')=? AND json_extract(owner_token,'$.route')=?`).bind(parent.owner,parent.name);
 }
 
 async function materialize(db: D1Database, parent: Lease, s: Segment, protocol: NewsProtocol) {
-  if (!permittedSources(protocol).includes(s.source)) throw new Error("lease_invalid");
+  if (!fetchSources(parent, protocol).includes(s.source)) throw new Error("lease_invalid");
   const name = "news-fetch:"+s.source;
   const row = await db.prepare("SELECT owner_token FROM pipeline_leases WHERE lease_name=?").bind(name).first<{owner_token:string}>();
   if (!row) throw new Error("lease_invalid");
@@ -185,7 +189,7 @@ async function settle(db:D1Database,parent:Lease,u:Unit) {
 }
 
 export async function acceptFetch(db:D1Database,parent:Lease,segments:Segment[], protocol: NewsProtocol = NEWS_DUAL_PROTOCOL) {
-  const expected = permittedSources(protocol);
+  const expected = fetchSources(parent, protocol);
   const units:Unit[]=[];
   for (const source of expected) {
     const s=segments.find(x=>x.source===source);

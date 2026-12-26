@@ -100,6 +100,8 @@ export default async function CompetitionMatchesPage({ params }: PageProps) {
   const competition = getCompetitionBySlug(slug);
   if (!competition) notFound();
   const result = await listUpcomingFixtures(competition.slug);
+  const stale = result.lastSyncedAt !== null &&
+    Date.now() - Date.parse(result.lastSyncedAt) > 24 * 60 * 60 * 1000;
   const lastSynced = result.lastSyncedAt
     ? formatTaipeiSync(result.lastSyncedAt)
     : null;
@@ -114,8 +116,8 @@ export default async function CompetitionMatchesPage({ params }: PageProps) {
   const emptyBody = result.unavailable
     ? "既有網站其他內容仍可正常使用，請稍後再試。"
     : result.lastSyncedAt === null
-      ? "此賽事尚未完成首次完整同步，官方資料更新後會自動顯示。"
-      : "官方公布或更新賽程後，這裡會自動顯示。";
+      ? "此賽事尚未完成首次完整同步，請先查看主辦單位的公告。"
+      : "上次同步未取得未來場次，請以主辦單位公布的賽程為準。";
 
   return (
     <main>
@@ -124,7 +126,7 @@ export default async function CompetitionMatchesPage({ params }: PageProps) {
         <div className="hero__inner">
           <p className="eyebrow">MATCH CENTRE · {competition.name.toUpperCase()}</p>
           <h1>{competition.shortName}比賽</h1>
-          <p className="matches-hero__intro">{competition.nameZh}未來賽程，時間已換算為台灣時間。</p>
+          <p className="matches-hero__intro">{competition.nameZh}未來賽程，時間已換算為台灣時間。賽程非即時更新。</p>
           <div className="hero__rule" aria-hidden="true"><span /></div>
         </div>
       </header>
@@ -153,6 +155,8 @@ export default async function CompetitionMatchesPage({ params }: PageProps) {
             <div className="match-list-meta">
               <p>{lastSynced ? `完整同步：${lastSynced}` : "完整同步：尚未同步"}</p>
               {lastDataReceived ? <p>資料更新：{lastDataReceived}</p> : null}
+              {stale ? <p>距上次完整同步已超過 24 小時，請以主辦單位公告為準。</p> : null}
+              {!lastSynced && result.fixtures.length > 0 ? <p>僅有部分資料，賽程可能不完整。</p> : null}
             </div>
           )}
         </div>

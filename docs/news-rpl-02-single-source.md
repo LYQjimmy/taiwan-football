@@ -9,7 +9,7 @@
 - **Protocol 3 單一來源模式預設停用**，只有在明確且有效的環境政策、即時 grant／access／model 租約與 sidecar 同意標頭同時成立時才會運作。
 - 單一來源模式只允許 **433** 作為候選來源。**Romano／`fabriziorom` 不在此候選授權內，維持永久停用；未取得未來明確新授權前不得納入、代理、繞過或抓取。** 本次未新增任何 proxy、scraping、查詢字串憑證或付費備援。
 - 沒有新增 migration，沒有更改資料表結構或公開文章 DTO 欄位（`news-public-snapshot-v2` 與既有精確欄位不變）；保留 `allowedEdition` 的 433-only 讀取篩選與既有雙來源防護。
-- 變更只限新聞模組、新聞 sidecar、新聞測試與新聞文件；未修改 matches、quota ledger、共用部署工具、CI／portable runner、migration、全域依賴或 lockfile。
+- 分支已同步當時的 `origin/development`（含已合併的 INT-02／REL 433-only 站內流程、私有排程與管理端權限）；本 PR 未改寫那些流程，且 `runNewsSync` 在 `NEWS_SINGLE_SOURCE_*` 政策啟用時仍 fail-closed，避免站內 legacy sync 與 sidecar Protocol 3 並行。本 PR 本身沒有修改 matches、quota ledger、共用部署工具、CI／portable runner、migration、全域依賴或 lockfile；PR diff 僅含新聞模組、新聞 sidecar、新聞路由／公開呈現、新聞測試與新聞文件。
 
 ## 啟用政策與同意閘門
 
@@ -43,10 +43,10 @@
 | 檔案 | 職責 |
 |---|---|
 | `lib/news/single-source.ts` | 共用政策解析、Protocol 2／3 來源集合、同意標頭與 `protocolForRequest` 閘門 |
-| `lib/news/fetch.server.ts` | fetch lease／receipt／digest 參數化 Protocol；Protocol 3 receipt 綁定 `protocol: 3`，拒絕外部來源與跨 Protocol 重播；只釋放 433 fetch lease |
-| `lib/news/pipeline.server.ts` | Protocol 3 只挑選 433 待處理列與任務；correction resume 只處理沒有非 433 證據連結的 433-only 事件 |
+| `lib/news/fetch.server.ts` | 保留 development 的 `SINGLE_SOURCE_ROUTE` 433-only 路由限制；fetch lease／receipt／digest 另參數化 Protocol，Protocol 3 receipt 綁定 `protocol: 3`，拒絕外部來源與跨 Protocol 重播；只釋放 433 fetch lease |
+| `lib/news/pipeline.server.ts` | 保留 development 的 `only433` 選項、mixed-event hold 與 writer 433-only 檢查；Protocol 3 只挑選 433 待處理列與任務並套用 `only433` 防護；correction resume 只處理沒有非 433 證據連結的 433-only 事件 |
 | `lib/news/sidecar.server.ts` | state／prepare／authorize／evidence／results 全部檢查目前政策與 Protocol 3；`prepare` 與每個 ingest action 驗證來源集合 |
-| `lib/news/sync.server.ts` | 只要偵測到任何單一來源設定，舊站內 sync 立即以 `single_source_requires_sidecar_protocol` 拒絕 |
+| `lib/news/sync.server.ts` | 保留 development 既有的 INT-02 `only433` 路徑與 beforePage 防護；只要偵測到任何 `NEWS_SINGLE_SOURCE_*` 設定，站內 sync 立即以 `single_source_requires_sidecar_protocol` 拒絕，避免與 Protocol 3 並行 |
 | `sidecar/src/index.ts` | 依 env 選擇 Protocol 3；對站方送 protocol／grant 標頭；state 必須 protocol 3 且恰為 433；只抓取 Meta `business_discovery.username(433)`；prepare 任務與 evidence assertion 只接受 433；狀態不符在 provider 呼叫前失敗 |
 | `app/api/internal/news-sidecar/state/route.ts`、`ingest/route.ts` | 先驗 sidecar token，再驗同意閘門，才解析 body／碰資料庫；`single_source_policy_invalid` 對應 403 |
 | `app/transfer-news/page.tsx`、`app/transfer-news/[id]/page.tsx` | 依不同來源名稱數量標示「單一來源」或來源數量；詳情頁顯示單一來源未經獨立確認的警語；`rumour` 標為「傳聞」、`official` 標為「來源稱已官宣」 |
@@ -96,12 +96,12 @@ node --test --test-name-pattern "RPL-02" tests/news-system.test.mjs
 
 結果摘要（2026-12-26，最新一次完整執行）：
 
-- `node --test tests/sidecar.test.mjs`：486 passed、0 failed（含 9 個 RPL-02 測試）。
+- `node --test tests/sidecar.test.mjs`：491 passed、0 failed（含 9 個 RPL-02 測試）。
 - `node --test tests/sidecar-cycle.test.mjs`：17 passed、0 failed（含 4 個 RPL-02 測試）。
 - `node --test tests/news-system.test.mjs`：27 passed、0 failed（含 3 個 RPL-02 測試）。
 - `node --test tests/meta-instagram.test.mjs`：6 passed、0 failed。
 - `npx tsc --noEmit --incremental false`：通過。
-- 完整 `node scripts/check-local.mjs`：9 個步驟全部 exit code 0；`existing-tests` 共 620 項、619 passed、0 failed、1 skipped（含全部 16 個 RPL-02 測試）。所有步驟僅本機建置與 mock 測試，`productionCalls: false`。
+- 完整 `node scripts/check-local.mjs`：9 個步驟全部 exit code 0；`existing-tests` 共 625 項、624 passed、0 failed、1 skipped（含全部 16 個 RPL-02 測試）。所有步驟僅本機建置與 mock 測試，`productionCalls: false`。
 
 ## 真實環境 Meta／Gemini 驗收步驟（尚未執行）
 

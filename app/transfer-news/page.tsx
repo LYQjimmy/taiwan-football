@@ -54,7 +54,15 @@ function NewsCard({ article }: { article: PublicNewsArticle }) {
   );
 }
 
-export default async function TransferNewsPage() {
+type Filters = Record<string, string | string[] | undefined>;
+
+export default async function TransferNewsPage({ searchParams }: { searchParams: Promise<Filters> }) {
+  const params = await searchParams;
+  const field = (key: string) => typeof params[key] === "string" ? params[key].trim().slice(0, 80) : "";
+  const q = field("q");
+  const day = field("day");
+  const category = field("category");
+  const league = field("league");
   let articles: PublicNewsArticle[] = [];
   let unavailable = false;
   try {
@@ -62,6 +70,16 @@ export default async function TransferNewsPage() {
   } catch {
     unavailable = true;
   }
+  const leagues = [...new Set(articles.flatMap(a => a.competitions))].sort();
+  const taipei = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Taipei" });
+  const normalize = (text: string) => text.normalize("NFKC").toLowerCase();
+  const term = normalize(q);
+  const matches = articles.filter(a =>
+    (!day || taipei.format(new Date(a.published_at)) === day) &&
+    (!category || category === a.category) &&
+    (!league || a.competitions.includes(league)) &&
+    (!term || [a.title, a.summary, ...a.clubs, ...a.players, ...a.competitions].some(text => normalize(text).includes(term)))
+  );
   return (
     <main>
       <SiteNav active="transfer-news" />
@@ -76,11 +94,33 @@ export default async function TransferNewsPage() {
         <div className="news-intro">
           <div><p className="eyebrow eyebrow--dark">VERIFIED SOURCE MATERIAL</p><h2 id="latest-news">最新消息</h2></div>
         </div>
+        {!unavailable && articles.length > 0 && <>
+          <form className="news-search" role="search" action="/transfer-news#latest-news" method="get">
+            <label>關鍵字<input type="search" name="q" maxLength={80} defaultValue={q} placeholder="標題、摘要、球隊或球員" /></label>
+            <label>分類<select name="category" defaultValue={category}>
+              <option value="">全部分類</option>
+              <option value="transfer">轉會</option>
+              <option value="personnel">人事</option>
+              <option value="major_news">重大新聞</option>
+            </select></label>
+            <label>發布日（台灣時間）<input name="day" type="date" defaultValue={day} /></label>
+            <label>聯賽／賽事<select name="league" defaultValue={league}>
+              <option value="">全部賽事</option>
+              {leagues.map(name => <option key={name} value={name}>{name}</option>)}
+              {league && !leagues.includes(league) && <option value={league}>已不在清單的賽事</option>}
+            </select></label>
+            <button type="submit">搜尋</button>
+            <a href="/transfer-news#latest-news">清除篩選</a>
+          </form>
+          <p className="news-count" role="status">僅搜尋最新 {articles.length} 則已發布新聞，符合 {matches.length} 則。賽事選項依新聞標註顯示。</p>
+        </>}
         {unavailable ? (
           <div className="news-state"><strong>新聞資料暫時無法載入</strong><p>既有網站其他功能不受影響，請稍後再試。</p></div>
         ) : articles.length === 0 ? (
           <div className="news-state"><strong>新聞正在整理中</strong><p>目前尚無已發布內容</p></div>
-        ) : <div className="news-grid">{articles.map((article) => <NewsCard key={article.id} article={article} />)}</div>}
+        ) : matches.length === 0 ? (
+          <div className="news-state"><strong>沒有符合條件的新聞</strong><p>請改用其他關鍵字，或清除篩選。</p></div>
+        ) : <div className="news-grid">{matches.map((article) => <NewsCard key={article.id} article={article} />)}</div>}
       </section>
     </main>
   );

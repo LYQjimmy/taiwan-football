@@ -27,11 +27,12 @@ React／TypeScript、Next 相容路由，透過 vinext／Vite 建置至 Cloudfla
 
 ## 安裝與驗證
 
-需要 Node ≥22.13.0；行為測試使用 `node:sqlite` 的 D1 shim，驗收測試另外啟動本機 Miniflare/workerd 的真實 D1，建議 Node 24。
+需要 Node ≥22.19.0；行為測試使用 `node:sqlite` 的 D1 shim，驗收測試另外啟動本機 Miniflare/workerd 的真實 D1，建議 Node 24。
 
 ```sh
-npm ci
+npm ci --ignore-scripts
 node scripts/check-local.mjs
+node scripts/mvp/check-rsc.mjs
 npx tsc --noEmit --incremental false
 ```
 

@@ -1,3 +1,4 @@
+import { importWorker } from "./import-worker.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -6,7 +7,7 @@ const productionUrl =
 const mode = process.env.SEO_TEST_MODE ?? "production";
 const workerUrl = new URL("../dist/server/index.js", import.meta.url);
 workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}`);
-const { default: worker } = await import(workerUrl.href);
+const { default: worker } = await importWorker(workerUrl.href);
 
 async function fetchPath(pathname) {
   return worker.fetch(

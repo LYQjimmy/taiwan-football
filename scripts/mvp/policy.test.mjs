@@ -71,3 +71,24 @@ for(const denied of ["status","claim"]) test("approved slot stops on denied "+de
   assert.equal((await pending).ok,false);
   assert.deepEqual(calls,denied==="status"?["/status"]:["/status","/api/internal/matches-sidecar/quota/claim"]);
 });
+
+test("INT02 direct Free plan rejects a mislabelled higher limit before dispatch", async t=>{
+  const {default:worker}=await import("../../matches-sidecar/dist/index.js");
+  const approved={...example,MVP_STAGE:"production",MVP_MATCHES_SYNC:"api-football",
+    MVP_MATCHES_GRANT_REF:"fixture-01",MVP_MATCHES_GRANT_UNTIL:new Date(Date.now()+60000).toISOString(),
+    API_FOOTBALL_KEY:"synthetic",MATCHES_SIDECAR_TOKEN:"synthetic".repeat(5),
+    SITES_INTERNAL_BASE_URL:"https://test.chatgpt.site"};
+  const calls=[];
+  t.mock.method(globalThis,"fetch",async url=>{
+    calls.push(new URL(url).pathname);
+    return new Response(null,{status:429});
+  });
+  const work=[];
+  const invalid={...approved,MVP_FREE_DAILY_REQUESTS:"101",MATCHES_QUOTA_LIMIT:"101",MATCHES_QUOTA_CAP_SCHEDULE:"91"};
+  await worker.scheduled({scheduledTime:Date.UTC(2026,0,1,0,17)},invalid,{waitUntil(p){work.push(p)}});
+  await Promise.all(work);
+  assert.deepEqual(calls,[]);
+  assert.equal(work.length,0);
+  assert.equal(withinBudget(invalid),false);
+  assert.equal(withinBudget({...approved,MVP_FREE_DAILY_REQUESTS:"100"}),true);
+});

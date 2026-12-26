@@ -44,3 +44,13 @@ test('dashboard omits identifiers and arbitrary HTML even in nested fields',()=>
  assert.match(html,/default-src 'none'/)
  assert.doesNotMatch(html,/CANARY|<script|<img|https?:|owner_token|reservationId/i)
 })
+
+test('UTC rollover, exhausted ledger, review counts and allowlisted guidance',()=>{
+ const data={...sample,quota:{...sample.quota,quotaDay:'2026-12-31',
+  providers:[{...sample.quota.providers[0],used:25,reserved:5,availableLedger:0}]},
+  runs:{...sample.runs,recorded:[{status:'failed',reason:'provider_auth'}]},
+  review:{events:[{conflict:1,event_id:'CANARY'}],runs:[{status:'needs_review',source_post_id:'CANARY'}]}}
+ const html=render(data)
+ for(const s of ['25 / 5','停止同步','2027-01-01 00:00:00 UTC','矛盾標記<b>1','核對憑證','1 / 0']) assert.ok(html.includes(s),s)
+ assert.doesNotMatch(html,/CANARY/)
+})

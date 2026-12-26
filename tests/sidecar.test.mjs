@@ -1,3 +1,4 @@
+import { importWorker } from "./import-worker.mjs";
 import Ajv from "ajv";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -13,7 +14,7 @@ const workerUrl = new URL("../dist/server/index.js", import.meta.url);
 workerUrl.searchParams.set("sidecar-test", `${process.pid}-${Date.now()}`);
 process.env.NODE_ENV = "test";
 process.env.NEWS_SIDECAR_TOKEN = token;
-const { default: worker } = await import(workerUrl.href);
+const { default: worker } = await importWorker(workerUrl.href);
 
 async function migrations(limit = Infinity) {
   const database = new DatabaseSync(":memory:");
@@ -2838,8 +2839,8 @@ for(const route of ["site","sidecar"]) for(const [loss,change] of [
 });
 
 async function runtimeDatabase(t) {
-  const { Miniflare } = await import("miniflare");
-  const mf = new Miniflare({
+  const { localRuntime } = await import("../scripts/mvp/miniflare.mjs");
+  const mf = localRuntime({
     modules: true, script: "export default { fetch() { return new Response(null) } }",
     d1Databases: ["DB"], d1Persist: false,
     outboundService() { throw new Error("unexpected network"); },
@@ -3948,4 +3949,137 @@ test("RPL-02 multiple 433 posts cannot render as multi-source independent confir
   const detail = await (await call(db, "/transfer-news/" + article.id, { auth: null })).text();
   assert.ok(detail.includes("目前僅有單一來源，尚未經其他來源獨立確認。"));
   assert.ok(!detail.includes("僅整理所列來源的陳述"));
+});
+
+test("INT02 433 only: Meta to Gemini to public D1, deduplication and revocation", async t => {
+  const database = await runtimeDatabase(t);
+  await database.prepare("DELETE FROM pipeline_leases WHERE lease_name LIKE '%:fabriziorom'").run();
+  const sync = await siteModule("lib/news/sync.server.ts");
+  const pub = await siteModule("lib/news/public.server.ts");
+  const calls = [];
+  const analysis = baseAnalysis();
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const u = new URL(url);
+    if (u.hostname === "graph.facebook.com") {
+      calls.push(u.searchParams.get("fields").split("{")[0]);
+      return Response.json({business_discovery:{media:{data:[synthetic("only433")]}}});
+    }
+    assert.equal(u.hostname, "generativelanguage.googleapis.com");
+    const body = JSON.parse(init.body);
+    const fields = body.generationConfig.responseJsonSchema.properties;
+    calls.push(Object.keys(fields)[0]);
+    let value;
+    if (fields.decision) value = {decision:"keep",reason_codes:["transfer_report"]};
+    else if (fields.assertions) value = {assertions:analysis.assertions};
+    else if (fields.event_candidates) value = {event_candidates:analysis.event_candidates};
+    else {
+      const [citation] = JSON.parse(body.contents[0].parts[0].text).assertions;
+      value = {title:citation.supported_claim,summary:citation.supported_claim,used_assertion_ids:[citation.assertion_id]};
+    }
+    return Response.json({candidates:[{finishReason:"STOP",content:{parts:[{text:JSON.stringify(value)}]}}]});
+  });
+  const run = () => sync.runNewsSync({database, only433:true});
+  const result = await run();
+  assert.deepEqual(calls, ["business_discovery.username(433)", "decision", "assertions", "event_candidates", "title"]);
+  assert.equal(result.processing.succeeded, 1);
+  const visible = () => pub.listPublishedNews({},database).then(r=>r.articles);
+  const articles = await visible();
+  assert.equal(articles.length,1);
+  assert.equal((await run()).processing.attempted,0);
+  assert.equal(calls.length,6);
+  assert.equal(await database.prepare("SELECT count(*) n FROM article_revisions").first("n"),1);
+  const admin = {name:"news-admin",owner:crypto.randomUUID()};
+  await database.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?, ?, '2099-01-01T00:00:00.000Z', 'now')").bind(admin.name,admin.owner).run();
+  await (await observationModule()).revokeSource(database,"433","mock","int02",admin);
+  assert.deepEqual(await visible(),[]);
+  assert.equal(await pub.getPublishedNewsArticle(articles[0].id,database),null);
+  await assert.rejects(run());
+  assert.equal(calls.length,6);
+  assert.deepEqual((await database.prepare("PRAGMA foreign_key_check").all()).results,[]);
+});
+
+test("INT02 isolated route blocks foreign pages, backlog and mixed-event writer input", async t => {
+  const db = await fixture(t);
+  const sync = await siteModule("lib/news/sync.server.ts");
+  await assert.rejects(sync.runNewsSync({...mockSync(db), only433:true}), /schema_invalid/);
+  assert.equal(count(db,"raw_posts"),0);
+  await report(db,1,"pending",{status:"rumour"});
+  const options = mockSync(db);
+  const result = await sync.runNewsSync({...options, only433:true, fetchPages:async ({beforePage})=>{
+    await beforePage("433");
+    return {failures:[],pages:[{source:"433",nextCursor:null,posts:[
+      {...synthetic("local433"),source:"433",timestamp:"2026-08-03T00:00:00.000Z"},
+    ]}]};
+  }});
+  assert.deepEqual(options.calls,["analysis"]);
+  assert.equal(result.processing.needsReview,1);
+  assert.equal(versions(db),1);
+});
+
+test("INT02 433 loss of access before page two stops without partial ingestion", async t => {
+  const db = await fixture(t);
+  const sync = await siteModule("lib/news/sync.server.ts");
+  const calls = [];
+  t.mock.method(globalThis,"fetch",async url=>{
+    calls.push(new URL(url).searchParams.get("fields").split("{")[0]);
+    db.exec("DELETE FROM pipeline_leases WHERE lease_name='news-access:433'");
+    return Response.json({business_discovery:{media:{data:[synthetic(1)],paging:{cursors:{after:"next"}}}}});
+  });
+  await assert.rejects(sync.runNewsSync({database:d1(db),only433:true}),/lease_invalid/);
+  assert.deepEqual(calls,["business_discovery.username(433)"]);
+  assert.equal(count(db,"raw_posts"),0);
+});
+
+test("INT02 admin rechecks scope, unresolved claims, decision version and withdrawal", async t => {
+  const db = await fixture(t), database = d1(db), authority = admin(db);
+  const adminApi = await siteModule("lib/news/review.server.ts");
+  const bad = {...authority, owner:"invalid"};
+  await report(db,1,"completed",{feed:"433"});
+  await report(db,2,"collapsed",{feed:"433"});
+  const eventId = current(db).event_id;
+  await assert.rejects(adminApi.reviewQueue(database,bad),/control_denied/);
+  // The historical SQLite shim discards SELECT results in batch().
+  const reader = {...database, batch:statements=>Promise.all(statements.map(stmt=>stmt.all()))};
+  const queue = await adminApi.reviewQueue(reader,authority);
+  assert.equal(queue.events[0].conflict,1);
+  assert.doesNotMatch(JSON.stringify(queue),/owner_token|caption|Player A/);
+  const target = () => adminApi.inspectEdition(database,authority,eventId);
+  const first = await target();
+  const act = (action,item,auth=authority) => adminApi.moderate(database,auth,{...item,action});
+  await assert.rejects(act("deny",first,bad),/control_denied/);
+  await act("approve",first).catch(e=>assert.match(e.message,/run_not_claimed|evidence_changed/));
+  assert.equal((await articles(db)).length,0);
+  const observationId = (await head(db,"fixture_1")).current_observation_id;
+  await act("withdraw",{observationId});
+  await assert.rejects(act("withdraw",{observationId}),/control_denied/);
+  await assert.rejects(act("approve",first),/control_denied/);
+  assert.equal(await act("approve",await target()),true);
+  assert.equal((await articles(db)).length,1);
+  assert.equal(await act("deny",await target()),true);
+  assert.equal((await articles(db)).length,0);
+  db.exec("DELETE FROM pipeline_leases WHERE lease_name='news-grant:433'");
+  await assert.rejects(target(),/control_denied/);
+});
+
+test("INT02 admin queues a malformed response once on real local D1, with no provider dispatch", async t => {
+  const db = await runtimeDatabase(t);
+  const {runNewsSync} = await siteModule("lib/news/sync.server.ts");
+  const {reviewQueue,moderate} = await siteModule("lib/news/review.server.ts");
+  const authority = {name:"news-admin",owner:crypto.randomUUID()};
+  await db.prepare("INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at) VALUES (?, ?, '2099-01-01T00:00:00.000Z', 'now')").bind(authority.name,authority.owner).run();
+  let dispatches = 0;
+  t.mock.method(globalThis,"fetch",async ()=>{dispatches++;return new Response("{")});
+  const result = await runNewsSync({database:db,only433:true,fetchPages:async()=>({
+    failures:[],pages:[{source:"433",nextCursor:null,posts:[{...synthetic("malformed"),source:"433"}]}],
+  })});
+  assert.equal(result.processing.needsReview,1);
+  const [run] = (await reviewQueue(db,authority)).runs;
+  assert.equal(run.reason,"schema_invalid");
+  const command = {action:"requeue",runId:run.run_id,observationId:run.current_observation_id,updatedAt:run.updated_at};
+  await assert.rejects(moderate(db,{...authority,owner:"wrong"},command),/control_denied/);
+  await assert.rejects(moderate(db,authority,{...command,updatedAt:"stale"}));
+  assert.equal(await moderate(db,authority,command),true);
+  await assert.rejects(moderate(db,authority,command));
+  assert.equal(await db.prepare("SELECT status FROM processing_runs").first("status"),"pending");
+  assert.equal(dispatches,1);
 });
