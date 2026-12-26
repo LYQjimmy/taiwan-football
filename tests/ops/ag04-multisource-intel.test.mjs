@@ -162,6 +162,21 @@ test("Extensible 5-kind provider adapters & Gemini Google Search Grounding enfor
   assert.equal(rssOk.observations.length, 1);
   assert.equal(rssOk.usedMock, true);
 
+  // A broad feed must not inherit one event key or unrelated team/player tags,
+  // even when the caller asks for a topic or limits the number of returned items.
+  const mixedFeed = `<rss><channel>
+    <item><guid>k</guid><title>Arsenal in talks for Player X</title><link>https://www.bbc.com/sport/football/articles/player-x</link><description>Arsenal talks</description></item>
+    <item><guid>z</guid><title>Chelsea bid for Defender Z</title><link>https://www.bbc.com/sport/football/articles/defender-z</link><description>Chelsea bid</description></item>
+  </channel></rss>`;
+  const targetedRequest = { sourceId: "bbc-sport-rss", query: "football-news", eventTopicKey: "shared-topic", players: ["Player X"], clubs: ["Arsenal"] };
+  const mixed = await rssAdapter.fetchCandidates(targetedRequest, activeReg.get("bbc-sport-rss"), { nowMs: NOW, mockPayload: mixedFeed });
+  assert.equal(mixed.ok, true);
+  assert.deepEqual(mixed.observations.map(o => o.eventTopicKey), ["player-x", "defender-z"]);
+  assert.deepEqual(mixed.observations[1].players, []);
+  assert.deepEqual(mixed.observations[1].clubs, []);
+  const limited = await rssAdapter.fetchCandidates({ ...targetedRequest, limit: 1 }, activeReg.get("bbc-sport-rss"), { nowMs: NOW, mockPayload: mixedFeed });
+  assert.equal(limited.observations[0].eventTopicKey, "player-x");
+
   const rssXxe = await rssAdapter.fetchCandidates(
     { sourceId: "bbc-sport-rss" },
     activeReg.get("bbc-sport-rss"),
