@@ -40,6 +40,7 @@ export async function GET(request: Request) {
     );
   }
   const result = await listUpcomingFixtures(competition.slug);
+  const noCache = result.unavailable || result.readState !== "ready";
   return Response.json(
     {
       competition: {
@@ -52,9 +53,11 @@ export async function GET(request: Request) {
       fixtures: result.fixtures,
       last_synced_at: result.lastSyncedAt,
       last_data_received_at: result.lastDataReceivedAt,
+      attribution: result.attribution,
+      read_state: result.readState,
       unavailable: result.unavailable,
     },
-    { status: result.unavailable ? 503 : 200, headers: result.unavailable ? unavailableHeaders : headers },
+    { status: result.unavailable ? 503 : 200, headers: noCache ? unavailableHeaders : headers },
   );
 }
 

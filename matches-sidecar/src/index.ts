@@ -46,6 +46,12 @@ type QuotaObservation = {
 interface Env extends BudgetEnv, MatchRelease {
   API_FOOTBALL_KEY?: string;
   FOOTBALL_DATA_KEY?: string;
+  /**
+   * Optional comma-separated football-data competition allowlist (code, slug,
+   * or competition id, e.g. "PL" or "premier-league") for single-league sync.
+   * When omitted, all catalog competitions with a `footballDataCode` are queried.
+   */
+  FOOTBALL_DATA_COMPETITIONS?: string;
   MATCHES_SIDECAR_TOKEN?: string;
   SITES_INTERNAL_BASE_URL: string;
   /**
@@ -749,8 +755,16 @@ async function governedRequest(
   options: { tail?: number; crossDay?: boolean; timeoutMs?: number } = {},
 ): Promise<JsonResponse> {
   assertCanFetch(ctx, options);
-  if (ctx.env.MVP_STAGE && !matchGrant(ctx.env, ctx.clock().getTime())) {
-    throw new GovernedStop("source_grant_expired");
+  if (ctx.env.MVP_STAGE) {
+    const requiredProvider =
+      url.origin === "https://v3.football.api-sports.io"
+        ? "api-football"
+        : url.origin === "https://api.football-data.org"
+          ? "football-data"
+          : undefined;
+    if (!matchGrant(ctx.env, ctx.clock().getTime(), requiredProvider)) {
+      throw new GovernedStop("source_grant_expired");
+    }
   }
   // A newer daily header can exhaust the buffer after claim B. Keep the
   // settlement path open, but never spend another provider unit.
@@ -1199,13 +1213,60 @@ function governedRunResult(
   };
 }
 
+function resolveFootballDataCompetitions(
+  env: Env,
+  explicit?: readonly string[],
+) {
+  const allSupported = COMPETITIONS.filter((competition) => competition.footballDataCode);
+  const rawTokens = explicit !== undefined
+    ? [...explicit]
+    : env.FOOTBALL_DATA_COMPETITIONS !== undefined
+      ? env.FOOTBALL_DATA_COMPETITIONS.split(",")
+      : null;
+  if (rawTokens === null) {
+    return { ok: true as const, selected: allSupported };
+  }
+  const normalized = rawTokens
+    .map((token) => token.trim().toLowerCase())
+    .filter(Boolean);
+  if (normalized.length === 0) {
+    return { ok: false as const, selected: [] as typeof allSupported };
+  }
+  const matched = new Map<string, (typeof allSupported)[number]>();
+  for (const token of normalized) {
+    const competition = allSupported.find(
+      (item) =>
+        item.footballDataCode?.toLowerCase() === token ||
+        item.slug.toLowerCase() === token ||
+        item.id.toLowerCase() === token,
+    );
+    if (!competition) {
+      return { ok: false as const, selected: [] as typeof allSupported };
+    }
+    matched.set(competition.id, competition);
+  }
+  return { ok: true as const, selected: [...matched.values()] };
+}
+
 async function governedFootballData(
   ctx: GovernedContext,
   from: string,
   to: string,
+  selectedCompetitions?: readonly (typeof COMPETITIONS)[number][],
 ): Promise<{ results: CompetitionSyncResult[]; stop: string | null }> {
-  const unsupported = unsupportedFootballDataResults();
-  const supported = COMPETITIONS.filter((competition) => competition.footballDataCode);
+  const supported = selectedCompetitions
+    ? selectedCompetitions.filter((competition) => competition.footballDataCode)
+    : COMPETITIONS.filter((competition) => competition.footballDataCode);
+  const selectedIds = new Set(supported.map((competition) => competition.id));
+  const unsupported = COMPETITIONS.filter((competition) => !selectedIds.has(competition.id)).map(
+    (competition) => ({
+      competitionId: competition.id,
+      provider: "football_data" as const,
+      supported: false,
+      success: true,
+      fixtures: [],
+    }),
+  );
   const key = ctx.env.FOOTBALL_DATA_KEY?.trim();
   if (!key) {
     return {
@@ -1385,6 +1446,15 @@ async function runGovernedMatchSync(
   }
   const hasApiFootballKey = Boolean(env.API_FOOTBALL_KEY?.trim());
   const hasFootballDataKey = Boolean(env.FOOTBALL_DATA_KEY?.trim());
+  if (env.MVP_STAGE === "production" && env.MVP_MATCHES_SYNC === "football-data") {
+    if (!matchGrant(env, clock().getTime(), "football-data")) {
+      return unsuccessfulRun("source_grant_expired", from, to);
+    }
+    if (!hasFootballDataKey) {
+      return unsuccessfulRun("missing_provider_credentials", from, to);
+    }
+    return runGovernedFootballDataOnly(env, runNow, clock, sleep, options, from, to);
+  }
   if (!hasApiFootballKey && !hasFootballDataKey) {
     return unsuccessfulRun("missing_provider_credentials", from, to);
   }
@@ -1890,7 +1960,7 @@ async function runGovernedMatchSync(
   return governedRunResult(ctx, from, to, posted, status, stop ?? undefined);
 }
 
-async function runGovernedFootballDataOnly(
+export async function runGovernedFootballDataOnly(
   env: Env,
   runNow: Date,
   clock: GovernedClock,
@@ -1899,9 +1969,16 @@ async function runGovernedFootballDataOnly(
   from: string,
   to: string,
 ) {
+  if (env.MVP_STAGE && !matchGrant(env, clock().getTime(), "football-data")) {
+    return unsuccessfulRun("source_grant_expired", from, to, { tags: ["football_data_only"] });
+  }
+  const scope = resolveFootballDataCompetitions(env, options.footballDataCompetitions);
+  if (!scope.ok) {
+    return unsuccessfulRun("invalid_competition_scope", from, to, { tags: ["football_data_only"] });
+  }
   const startedAt = runNow.toISOString();
   const limit = options.subrequestLimit ?? MAX_SUBREQUESTS;
-  const fdUpper = COMPETITIONS.filter((competition) => competition.footballDataCode).length;
+  const fdUpper = scope.selected.length;
   const ctx: GovernedContext = {
     env,
     clock,
@@ -1930,7 +2007,7 @@ async function runGovernedFootballDataOnly(
   // No API-Football claim is made: football-data is rate-only and the ledger
   // would refuse a claim for it. The same budget and pacing guards still apply.
   await waitForPacing(ctx, 0);
-  const footballData = await governedFootballData(ctx, from, to);
+  const footballData = await governedFootballData(ctx, from, to, scope.selected);
   if (footballData.stop) ctx.tags.add(footballData.stop);
   const status = summaryStatus(footballData.results);
   const posted = await postIngest(ctx, {
@@ -2004,6 +2081,8 @@ type RunOptions = {
    * tests inject a deterministic in-memory store.
    */
   catalogCache?: CatalogCacheStore | null;
+  /** Optional single/subset competition allowlist for football-data runs. */
+  footballDataCompetitions?: readonly string[];
 };
 
 function unsuccessfulRun(
@@ -2101,7 +2180,7 @@ const worker = {
     env: Env,
     ctx: ExecutionContext,
   ) {
-    if (!matchGrant(env) || !Number.isFinite(_controller.scheduledTime) ||
+    if (!matchGrant(env, Date.now(), "api-football") || !Number.isFinite(_controller.scheduledTime) ||
         !withinBudget(env, _controller.scheduledTime) || !env.API_FOOTBALL_KEY?.trim()) return;
     // This provider has no D1 daily reservation protocol. Never fall back to it.
     ctx.waitUntil(runScheduledMatchSync({ ...env, FOOTBALL_DATA_KEY: undefined }));

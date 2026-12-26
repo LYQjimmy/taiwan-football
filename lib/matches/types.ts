@@ -2,6 +2,11 @@ import type { QuotaSettlementEnvelopeShape } from "./quota-contract";
 
 export type FixtureProvider = "api_football" | "football_data";
 
+export type MatchReadState = "ready" | "disabled" | "error";
+
+export const FOOTBALL_DATA_ATTRIBUTION =
+  "Football data provided by the Football-Data.org API";
+
 export type FixtureStatus =
   | "scheduled"
   | "postponed"

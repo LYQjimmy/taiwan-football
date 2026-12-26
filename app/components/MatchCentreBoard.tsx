@@ -16,7 +16,10 @@ import {
   taipeiDateKey,
 } from "../../lib/matches/normalize";
 import { controlledChineseTeamName } from "../../lib/matches/team-names";
-import type { PublicOverviewFixture } from "../../lib/matches/types";
+import type {
+  MatchReadState,
+  PublicOverviewFixture,
+} from "../../lib/matches/types";
 import type { MatchFreshnessAssessment } from "../../lib/matches/freshness";
 import { OverviewMatchCard } from "./OverviewMatchCard";
 
@@ -25,6 +28,8 @@ export type ScheduleViewMode = "today" | "week" | "upcoming" | "date";
 type MatchCentreBoardProps = {
   fixtures: PublicOverviewFixture[];
   unavailable: boolean;
+  readState?: MatchReadState;
+  attribution?: string | null;
   todayKey: string;
   lastSyncedAt: string | null;
   lastDataReceivedAt: string | null;
@@ -38,6 +43,8 @@ type MatchCentreBoardProps = {
 export function MatchCentreBoard({
   fixtures,
   unavailable,
+  readState,
+  attribution = null,
   todayKey,
   lastSyncedAt,
   lastDataReceivedAt,
@@ -47,6 +54,8 @@ export function MatchCentreBoard({
   initialCompetition,
   initialTeam,
 }: MatchCentreBoardProps) {
+  const effectiveReadState: MatchReadState =
+    readState ?? (unavailable ? "error" : "ready");
   const [view, setView] = useState<ScheduleViewMode>(initialView);
   const [selectedDate, setSelectedDate] = useState<string>(
     isValidDateKey(initialDate) ? initialDate : todayKey,
@@ -178,7 +187,7 @@ export function MatchCentreBoard({
           <p className="eyebrow eyebrow--dark">CROSS-LEAGUE SCHEDULE</p>
           <h2 id="cross-league-heading">跨聯賽賽程總覽</h2>
         </div>
-        {!unavailable ? (
+        {!unavailable && effectiveReadState !== "disabled" ? (
           <div className="match-list-meta">
             <p>
               {lastSyncedAt
@@ -189,7 +198,10 @@ export function MatchCentreBoard({
               <p>最新資料更新：{formatTaipeiDateTime(lastDataReceivedAt)}</p>
             ) : null}
             <p>所有開賽時間統一換算為台灣時間（UTC+8）</p>
-            {freshness?.hintZh ? (
+            {attribution ? (
+              <p className="match-attribution">{attribution}</p>
+            ) : null}
+            {freshness?.hintZh && effectiveReadState === "ready" ? (
               <p className="freshness-hint" role="note">
                 {freshness.hintZh}
               </p>
@@ -350,18 +362,43 @@ export function MatchCentreBoard({
         ) : null}
       </div>
 
-      {unavailable ? (
-        <div className="match-empty" role="alert">
-          <strong>賽程資料暫時無法載入</strong>
+      {effectiveReadState === "disabled" ? (
+        <div className="match-empty">
+          <strong>賽程功能尚未啟用</strong>
           <p>
-            目前無法讀取賽程資料庫，既有網站其他導覽與聯賽目錄仍可正常瀏覽，請稍後再試。
+            目前為賽制指南模式，動態賽程同步尚未開放；你仍可瀏覽下方 13 項賽事專頁與使用 My Football 本機收藏。
+          </p>
+          <div className="empty-actions">
+            <Link className="btn-secondary" href="/my-football">
+              前往 My Football 管理收藏
+            </Link>
+            <a className="btn-secondary" href="#competition-directory">
+              瀏覽全部 13 項賽事
+            </a>
+          </div>
+        </div>
+      ) : unavailable || effectiveReadState === "error" ? (
+        <div className="match-empty" role="alert">
+          <strong>
+            {unavailable ? "賽程資料暫時無法載入" : "賽程同步失敗或資料異常"}
+          </strong>
+          <p>
+            {unavailable
+              ? "目前無法讀取賽程資料庫，既有網站其他導覽與聯賽目錄仍可正常瀏覽，請稍後再試。"
+              : "最近一次賽程同步未成功，目前暫無可顯示場次；既有入坑指南、全站搜尋與 My Football 收藏仍可正常使用，請稍後再試。"}
           </p>
         </div>
       ) : fixtures.length === 0 ? (
         <div className="match-empty">
-          <strong>目前尚無已同步的未來賽程</strong>
+          <strong>
+            {lastSyncedAt !== null
+              ? "此區間目前沒有排定賽事"
+              : "目前尚無已同步的未來賽程"}
+          </strong>
           <p>
-            賽程尚未完成同步或目前休賽中；你仍可先收藏想追蹤的聯賽，或瀏覽下方 13 項賽事專頁。
+            {lastSyncedAt !== null
+              ? "已完成最新賽程同步，目前查無未來排定場次；你仍可先收藏想追蹤的聯賽，或瀏覽下方 13 項賽事專頁。"
+              : "賽程尚未完成同步或目前休賽中；你仍可先收藏想追蹤的聯賽，或瀏覽下方 13 項賽事專頁。"}
           </p>
           <div className="empty-actions">
             <Link className="btn-secondary" href="/my-football">
