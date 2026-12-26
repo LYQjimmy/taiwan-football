@@ -1,0 +1,30 @@
+name: GW-01 stacked PR
+on:
+  pull_request:
+    branches:
+      - feat/ag-02-05-operational-readiness
+    paths:
+      - 'config/mvp/gateway/**'
+      - 'tests/ops/gw01-gateway.test.mjs'
+      - '.github/workflows/gw01-ci.yml'
+permissions:
+  contents: read
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test tests/ops/gw01-gateway.test.mjs
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Gateway packaging (no deployment)
+        env:
+          WRANGLER_SEND_METRICS: "false"
+          WRANGLER_WRITE_LOGS: "false"
+          CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false"
+        run: node node_modules/wrangler/bin/wrangler.js deploy --config config/mvp/gateway/wrangler.json --dry-run
