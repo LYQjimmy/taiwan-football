@@ -2,15 +2,30 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { COMPETITIONS, getCompetitionBySlug } from "../../../lib/matches/catalog";
-import { formatTaipeiKickoff } from "../../../lib/matches/normalize";
+import {
+  formatTaipeiDateHeading,
+  formatTaipeiKickoff,
+  isValidDateKey,
+  shiftTaipeiDateKey,
+  taipeiDateKey,
+} from "../../../lib/matches/normalize";
 import { listUpcomingFixtures } from "../../../lib/matches/public.server";
 import type { PublicFixture } from "../../../lib/matches/types";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../../lib/seo";
+import { CalendarExportButton } from "../../components/CalendarExportButton";
+import {
+  FavoriteCompetitionButton,
+  FavoriteTeamButton,
+} from "../../components/FavoriteButtons";
 import SiteNav from "../../SiteNav";
 
 export const dynamic = "force-dynamic";
 
-type PageProps = { params: Promise<{ competition: string }> };
+type SearchParams = Record<string, string | string[] | undefined>;
+type PageProps = {
+  params: Promise<{ competition: string }>;
+  searchParams: Promise<SearchParams>;
+};
 
 const statusLabels: Partial<Record<PublicFixture["status"], string>> = {
   postponed: "延期",
@@ -52,9 +67,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   };
 }
 
-function Team({ team }: {
-  team: PublicFixture["homeTeam"];
-}) {
+function Team({ team }: { team: PublicFixture["homeTeam"] }) {
   const displayName = team.nameZh ?? team.name;
   return (
     <div className="match-team">
@@ -64,13 +77,22 @@ function Team({ team }: {
       <span className="match-team__name">
         <strong>{displayName}</strong>
       </span>
+      <FavoriteTeamButton name={team.name} nameZh={team.nameZh} compact />
     </div>
   );
 }
 
-function MatchCard({ fixture }: { fixture: PublicFixture }) {
+function MatchCard({
+  fixture,
+  competition,
+}: {
+  fixture: PublicFixture;
+  competition: { slug: string; shortName: string; nameZh: string };
+}) {
   const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
   const status = statusLabels[fixture.status];
+  const homeDisplay = fixture.homeTeam.nameZh ?? fixture.homeTeam.name;
+  const awayDisplay = fixture.awayTeam.nameZh ?? fixture.awayTeam.name;
   return (
     <article className="match-card">
       <div className="match-card__teams">
@@ -80,6 +102,20 @@ function MatchCard({ fixture }: { fixture: PublicFixture }) {
       <div className="match-card__schedule">
         <time dateTime={fixture.kickoffAt}>{kickoff.date}</time>
         {status ? <strong className="match-status">{status}</strong> : <strong>{kickoff.time}</strong>}
+        <CalendarExportButton
+          compact
+          fixture={{
+            id: fixture.id,
+            kickoffAt: fixture.kickoffAt,
+            status: fixture.status,
+            round: fixture.round,
+            competitionNameZh: competition.nameZh,
+            competitionShortName: competition.shortName,
+            competitionSlug: competition.slug,
+            homeTeamName: homeDisplay,
+            awayTeamName: awayDisplay,
+          }}
+        />
       </div>
     </article>
   );
@@ -95,11 +131,36 @@ function formatTaipeiSync(value: string) {
   }).format(new Date(value));
 }
 
-export default async function CompetitionMatchesPage({ params }: PageProps) {
+export default async function CompetitionMatchesPage({
+  params,
+  searchParams,
+}: PageProps) {
   const { competition: slug } = await params;
+  const query = await searchParams;
   const competition = getCompetitionBySlug(slug);
   if (!competition) notFound();
+
   const result = await listUpcomingFixtures(competition.slug);
+  const todayKey = taipeiDateKey(new Date());
+  const weekEndKey = shiftTaipeiDateKey(todayKey, 6);
+  const rawRange = typeof query.range === "string" ? query.range.trim() : "";
+  const rawDate = typeof query.date === "string" ? query.date.trim() : "";
+  const selectedDate = isValidDateKey(rawDate) ? rawDate : "";
+  const activeRange = selectedDate
+    ? "date"
+    : rawRange === "today" || rawRange === "week"
+      ? rawRange
+      : "all";
+
+  const filteredFixtures = result.fixtures.filter((fixture) => {
+    const dayKey = taipeiDateKey(fixture.kickoffAt);
+    if (activeRange === "today") return dayKey === todayKey;
+    if (activeRange === "week") return dayKey >= todayKey && dayKey <= weekEndKey;
+    if (activeRange === "date" && selectedDate) return dayKey === selectedDate;
+    return true;
+  });
+
+  const hasActiveDateFilter = activeRange !== "all";
   const stale = result.lastSyncedAt !== null &&
     Date.now() - Date.parse(result.lastSyncedAt) > 24 * 60 * 60 * 1000;
   const lastSynced = result.lastSyncedAt
@@ -110,14 +171,22 @@ export default async function CompetitionMatchesPage({ params }: PageProps) {
     : null;
   const emptyTitle = result.unavailable
     ? "賽程資料暫時無法載入"
-    : result.lastSyncedAt === null
-      ? "尚未同步"
-      : "目前尚未有未來賽程";
+    : hasActiveDateFilter && result.fixtures.length > 0
+      ? activeRange === "today"
+        ? `今日（${formatTaipeiDateHeading(todayKey)}）沒有${competition.shortName}賽事`
+        : activeRange === "date" && selectedDate
+          ? `${formatTaipeiDateHeading(selectedDate)} 沒有${competition.shortName}賽事`
+          : `未來 7 天內沒有${competition.shortName}賽事`
+      : result.lastSyncedAt === null
+        ? "尚未同步"
+        : "目前尚未有未來賽程";
   const emptyBody = result.unavailable
     ? "既有網站其他內容仍可正常使用，請稍後再試。"
-    : result.lastSyncedAt === null
-      ? "此賽事尚未完成首次完整同步，請先查看主辦單位的公告。"
-      : "上次同步未取得未來場次，請以主辦單位公布的賽程為準。";
+    : hasActiveDateFilter && result.fixtures.length > 0
+      ? `目前共收錄 ${result.fixtures.length} 場未來賽程，請切換為全部未來賽程查看。`
+      : result.lastSyncedAt === null
+        ? "此賽事尚未完成首次完整同步，請先查看主辦單位的公告。"
+        : "上次同步未取得未來場次，請以主辦單位公布的賽程為準。";
 
   return (
     <main>
@@ -127,6 +196,15 @@ export default async function CompetitionMatchesPage({ params }: PageProps) {
           <p className="eyebrow">MATCH CENTRE · {competition.name.toUpperCase()}</p>
           <h1>{competition.shortName}比賽</h1>
           <p className="matches-hero__intro">{competition.nameZh}未來賽程，時間已換算為台灣時間。賽程非即時更新。</p>
+          <div className="hero-actions">
+            <FavoriteCompetitionButton
+              slug={competition.slug}
+              label={competition.shortName}
+            />
+            <Link className="hero-btn hero-btn--ghost" href="/matches">
+              跨聯賽總覽
+            </Link>
+          </div>
           <div className="hero__rule" aria-hidden="true"><span /></div>
         </div>
       </header>
@@ -161,14 +239,68 @@ export default async function CompetitionMatchesPage({ params }: PageProps) {
           )}
         </div>
 
-        {result.fixtures.length ? (
+        {!result.unavailable && result.fixtures.length > 0 ? (
+          <div className="comp-date-bar" aria-label="篩選比賽日期">
+            <div className="comp-date-bar__links">
+              <Link
+                className={activeRange === "all" ? "is-active" : undefined}
+                href={`/matches/${competition.slug}`}
+              >
+                全部未來 ({result.fixtures.length})
+              </Link>
+              <Link
+                className={activeRange === "today" ? "is-active" : undefined}
+                href={`/matches/${competition.slug}?range=today`}
+              >
+                今日賽事
+              </Link>
+              <Link
+                className={activeRange === "week" ? "is-active" : undefined}
+                href={`/matches/${competition.slug}?range=week`}
+              >
+                未來 7 天
+              </Link>
+            </div>
+            <form className="comp-date-bar__form" action={`/matches/${competition.slug}`} method="get">
+              <label>
+                <span className="sr-only">指定日期</span>
+                <input type="date" name="date" defaultValue={selectedDate || todayKey} />
+              </label>
+              <button type="submit">查詢日期</button>
+              {hasActiveDateFilter ? (
+                <Link className="comp-date-bar__clear" href={`/matches/${competition.slug}`}>
+                  清除
+                </Link>
+              ) : null}
+            </form>
+          </div>
+        ) : null}
+
+        {filteredFixtures.length ? (
           <div className="match-grid">
-            {result.fixtures.map((fixture) => <MatchCard fixture={fixture} key={fixture.id} />)}
+            {filteredFixtures.map((fixture) => (
+              <MatchCard
+                fixture={fixture}
+                competition={{
+                  slug: competition.slug,
+                  shortName: competition.shortName,
+                  nameZh: competition.nameZh,
+                }}
+                key={fixture.id}
+              />
+            ))}
           </div>
         ) : (
           <div className="match-empty">
             <strong>{emptyTitle}</strong>
             <p>{emptyBody}</p>
+            {hasActiveDateFilter && result.fixtures.length > 0 ? (
+              <div className="empty-actions">
+                <Link className="btn-primary" href={`/matches/${competition.slug}`}>
+                  顯示全部未來賽程
+                </Link>
+              </div>
+            ) : null}
           </div>
         )}
       </div>

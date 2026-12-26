@@ -197,6 +197,60 @@ export function formatTaipeiKickoff(value: string) {
   return { date: `${month}月${day}日 ${weekday}`, time };
 }
 
+export function taipeiDateKey(value: string | Date): string {
+  const date = value instanceof Date ? value : new Date(value);
+  return new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Asia/Taipei",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+export function isValidDateKey(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split("-").map(Number);
+  const check = new Date(Date.UTC(y, m - 1, d));
+  return (
+    check.getUTCFullYear() === y &&
+    check.getUTCMonth() === m - 1 &&
+    check.getUTCDate() === d
+  );
+}
+
+export function shiftTaipeiDateKey(dateKey: string, deltaDays: number): string {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const shifted = new Date(Date.UTC(y, m - 1, d + deltaDays, 12, 0, 0));
+  return shifted.toISOString().slice(0, 10);
+}
+
+const ZH_WEEKDAYS = ["週日", "週一", "週二", "週三", "週四", "週五", "週六"] as const;
+
+export function formatTaipeiDateHeading(dateKey: string): string {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const probe = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const weekday = ZH_WEEKDAYS[probe.getUTCDay()] ?? "";
+  return `${m}月${d}日 ${weekday}`;
+}
+
+export function formatTaipeiDateTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const taipei = new Date(date.getTime() + 8 * 60 * 60 * 1_000);
+  const year = taipei.getUTCFullYear();
+  const month = taipei.getUTCMonth() + 1;
+  const day = taipei.getUTCDate();
+  const hours = String(taipei.getUTCHours()).padStart(2, "0");
+  const minutes = String(taipei.getUTCMinutes()).padStart(2, "0");
+  return `${year}/${month}/${day} ${hours}:${minutes}`;
+}
+
+export const FIXTURE_STATUS_LABELS: Readonly<Partial<Record<FixtureStatus, string>>> = {
+  postponed: "延期",
+  cancelled: "取消",
+  suspended: "暫停",
+};
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }

@@ -58,7 +58,7 @@ const worker = {
     const response = await handler.fetch(request, env, ctx);
     // Include framework-generated not-found pages and RSC responses.
     if (url.pathname === "/" || url.pathname === "/index.rsc" || url.pathname === "/.rsc" ||
-        /^\/(?:matches|transfer-news|api\/news)(?:\/|\.rsc$|$)/.test(url.pathname)) {
+        /^\/(?:matches|transfer-news|search|my-football|api\/news|api\/search)(?:\/|\.rsc$|$)/.test(url.pathname)) {
       const headers = new Headers(response.headers);
       headers.set("Cache-Control", "private, no-store");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });

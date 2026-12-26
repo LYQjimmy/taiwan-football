@@ -80,3 +80,26 @@ export type PublicFixture = {
   };
 };
 
+export type PublicFixtureCompetition = {
+  id: string;
+  slug: string;
+  shortName: string;
+  name: string;
+  nameZh: string;
+  category: "domestic_league" | "uefa_club" | "national_team";
+};
+
+export type PublicOverviewFixture = PublicFixture & {
+  competition: PublicFixtureCompetition;
+};
+
+export type PublicTeamSummary = {
+  id: string | null;
+  canonicalKey: string;
+  name: string;
+  nameZh: string | null;
+  upcomingCount: number;
+  competitionSlugs: string[];
+  source: "database" | "catalog";
+};
+
