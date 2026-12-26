@@ -33,6 +33,7 @@ import {
 } from "./rules";
 
 import { liveExpiry, modelInput, modelGrant } from "./observation-sql";
+import { NEWS_DUAL_PROTOCOL, NEWS_SINGLE_SOURCE_PROTOCOL, type NewsProtocol } from "./single-source";
 
 export type PendingRevision = {
   observation_id: string;
@@ -94,13 +95,14 @@ const ready = `(pr.status IN ('pending','retryable') AND (pr.next_retry_at IS NU
     (EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name='news-task:'||pr.run_id)
       OR pr.started_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes')))`;
 
-async function pendingRows(database: D1Database, limit: number) {
+async function pendingRows(database: D1Database, limit: number, source?: "433") {
   const rows = await database.prepare(`SELECT p.raw_post_id, r.revision_id, r.content_hash, p.source,
     o.observation_id,o.seq observation_seq,g.owner_token grant_id,
     r.caption_raw, r.source_published_at FROM raw_posts p ${modelInput}
     LEFT JOIN processing_runs pr ON pr.revision_id=r.revision_id AND pr.pipeline_version=?
     WHERE (pr.run_id IS NULL OR (pr.input_observation_id IS NOT o.observation_id AND NOT ${liveTask}) OR ${ready})
-    ORDER BY r.source_published_at ASC LIMIT ?`).bind(NEWS_PIPELINE_VERSION, limit).all<PendingRevision>();
+    ${source ? "AND p.source=?" : ""}
+    ORDER BY r.source_published_at ASC LIMIT ?`).bind(NEWS_PIPELINE_VERSION, ...(source ? [source] : []), limit).all<PendingRevision>();
   return rows.results ?? [];
 }
 
@@ -695,12 +697,15 @@ export async function prepareSidecarTasks(options: {
   database: D1Database;
   provider: Pick<AIProvider, "provider" | "model">;
   limit?: number;
+  protocol?: NewsProtocol;
 }): Promise<{ tasks: SidecarPreparedTask[]; rejected: number }> {
+  const protocol = options.protocol ?? NEWS_DUAL_PROTOCOL;
+  const singleSource = protocol === NEWS_SINGLE_SOURCE_PROTOCOL;
   const limit = Math.max(1, Math.min(options.limit ?? 1, 3));
-  await resumeCorrections(options.database);
+  await resumeCorrections(options.database, singleSource ? "433" : undefined);
   const tasks: SidecarPreparedTask[] = [];
   let rejected = 0;
-  for (const row of await pendingRows(options.database, limit)) {
+  for (const row of await pendingRows(options.database, limit, singleSource ? "433" : undefined)) {
     const claim = await claimProcessingRun(options.database, row, options.provider, options.lease);
     if (!claim) continue;
     const input: RawPostAIInput = { source: row.source, source_post_timestamp: row.source_published_at, caption: row.caption_raw ?? "" };
@@ -790,7 +795,7 @@ export async function mergeNewsEvents(options: {
 
 // Discover interrupted withdrawals from durable rows. Do not replay an
 // older edition while replacement content is still under analysis.
-async function resumeCorrections(db:D1Database) {
+async function resumeCorrections(db:D1Database, source?: "433") {
   const rows=await db.prepare(`SELECT e.event_id FROM news_articles a JOIN news_events e USING(event_id)
     WHERE a.article_status='superseded' AND ${PUBLIC_EVENT} AND NOT EXISTS (${PENDING_ARTICLE})
       AND EXISTS (SELECT 1 ${evidenceRelations} WHERE es.event_id=e.event_id AND ${eligibleEvidence})
@@ -799,7 +804,9 @@ async function resumeCorrections(db:D1Database) {
         WHERE old.event_id=e.event_id AND o.kind IN ('withdrawn','unavailable','revoked'))
       AND NOT EXISTS (SELECT 1 FROM event_sources linked JOIN raw_posts p USING(raw_post_id)
         WHERE linked.event_id=e.event_id AND p.processed=0 AND p.unavailable_at IS NULL)
-    ORDER BY a.updated_at,e.event_id LIMIT 3`).all<{event_id:string}>();
+      ${source ? `AND NOT EXISTS (SELECT 1 FROM event_sources foreign_link JOIN raw_posts foreign_post USING(raw_post_id)
+        WHERE foreign_link.event_id=e.event_id AND foreign_post.source<>?)` : ""}
+    ORDER BY a.updated_at,e.event_id LIMIT 3`).bind(...(source ? [source] : [])).all<{event_id:string}>();
   for (const {event_id} of rows.results ?? []) {
     try { await recheckEdition(db,event_id); }
     catch (error) {

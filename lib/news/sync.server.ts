@@ -6,9 +6,11 @@ import { getInstagramSourcePages, INSTAGRAM_SOURCES, type InstagramSource } from
 import { authorizePage, beginFetch, acceptFetch, releaseFetch, type Segment } from "./fetch.server";
 import { processPendingNews } from "./pipeline.server";
 import { commit, sqlNow } from "./write-fence.server";
+import { singleSourcePolicy } from "./single-source";
 
 export async function runNewsSync(options: { maxPages?: number; processLimit?: number; database?:D1Database;
   fetchPages?:typeof getInstagramSourcePages; provider?:import("./types").AIProvider } = {}) {
+  if (singleSourcePolicy(process.env).status !== "disabled") throw new Error("single_source_requires_sidecar_protocol");
   const database = options.database ?? await getD1();
   const parent = {name:"news-site-fetch",owner:crypto.randomUUID()};
   const limit=Math.max(1,Math.min(5,options.maxPages ?? 3));

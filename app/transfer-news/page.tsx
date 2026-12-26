@@ -34,6 +34,9 @@ function date(value: string) {
 function NewsCard({ article }: { article: PublicNewsArticle }) {
   const outcome = article.transfer?.outcome;
   const status = outcome && outcome !== "pending" ? outcome : article.transfer?.status;
+  const sourceNames = article.sources.length
+    ? [...new Set(article.sources.map((source) => source.name))]
+    : [article.source];
   return (
     <article className="news-card">
       <div className="news-card__meta">
@@ -43,7 +46,8 @@ function NewsCard({ article }: { article: PublicNewsArticle }) {
       <h2><Link href={`/transfer-news/${article.id}`}>{article.title}</Link></h2>
       <p>{article.summary}</p>
       <div className="news-card__footer">
-        <span>來源：{article.sources.map((source) => source.name).join("、") || article.source}</span>
+        <span>來源：{article.sources.map((source) => source.name).join("、") || article.source}
+          {sourceNames.length === 1 ? "（單一來源）" : sourceNames.length > 1 ? `（${sourceNames.length} 個來源）` : ""}</span>
         {status ? <strong className={`status status--${status}`}>{statusLabels[status] ?? status}</strong> : null}
       </div>
     </article>
