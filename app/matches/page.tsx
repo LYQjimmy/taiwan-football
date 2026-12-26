@@ -9,6 +9,7 @@ import {
   isValidDateKey,
   taipeiDateKey,
 } from "../../lib/matches/normalize";
+import { evaluateMatchFreshness } from "../../lib/matches/freshness";
 import { listAllUpcomingFixtures } from "../../lib/matches/public.server";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
 import { FavoriteCompetitionButton } from "../components/FavoriteButtons";
@@ -66,6 +67,11 @@ export default async function MatchesPage({
   const validDate = isValidDateKey(rawDate) ? rawDate : todayKey;
 
   const result = await listAllUpcomingFixtures(200);
+  const freshness = evaluateMatchFreshness(
+    result.lastSyncedAt,
+    result.lastDataReceivedAt,
+    Date.now(),
+  );
   const hasTodayFixtures = result.fixtures.some(
     (fixture) => taipeiDateKey(fixture.kickoffAt) === todayKey,
   );
@@ -113,6 +119,7 @@ export default async function MatchesPage({
           todayKey={todayKey}
           lastSyncedAt={result.lastSyncedAt}
           lastDataReceivedAt={result.lastDataReceivedAt}
+          freshness={freshness}
           initialView={initialView}
           initialDate={validDate}
           initialCompetition={validCompetition}

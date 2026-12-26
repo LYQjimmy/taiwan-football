@@ -1,0 +1,86 @@
+CREATE TABLE `news_event_intelligence` (
+	`event_id` text PRIMARY KEY NOT NULL,
+	`event_topic_key` text NOT NULL,
+	`credibility_grade` text NOT NULL,
+	`independent_source_count` integer NOT NULL,
+	`total_observation_count` integer NOT NULL,
+	`syndication_collapsed_count` integer NOT NULL,
+	`has_official_confirmation` integer DEFAULT false NOT NULL,
+	`has_contradiction` integer DEFAULT false NOT NULL,
+	`is_single_source` integer DEFAULT true NOT NULL,
+	`publication_decision` text NOT NULL,
+	`independent_clusters_json` text NOT NULL,
+	`contradictions_json` text NOT NULL,
+	`timeline_json` text NOT NULL,
+	`original_sources_json` text NOT NULL,
+	`credibility_json` text NOT NULL,
+	`publication_gate_json` text NOT NULL,
+	`evidence_hash` text NOT NULL,
+	`evaluated_at` text NOT NULL,
+	FOREIGN KEY (`event_id`) REFERENCES `news_events`(`event_id`) ON UPDATE no action ON DELETE no action,
+	CONSTRAINT "news_event_intelligence_grade_check" CHECK("news_event_intelligence"."credibility_grade" IN ('official_confirmed','high_credibility','credible','unverified','disputed')),
+	CONSTRAINT "news_event_intelligence_decision_check" CHECK("news_event_intelligence"."publication_decision" IN ('auto_publish_eligible','human_review_required','blocked'))
+);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `news_event_intelligence_topic_unique` ON `news_event_intelligence` (`event_topic_key`);--> statement-breakpoint
+CREATE TABLE `news_intel_observations` (
+	`observation_id` text PRIMARY KEY NOT NULL,
+	`event_id` text,
+	`event_topic_key` text NOT NULL,
+	`source_id` text NOT NULL,
+	`provider_kind` text NOT NULL,
+	`canonical_url` text NOT NULL,
+	`content_hash` text NOT NULL,
+	`published_at` text NOT NULL,
+	`observed_at` text NOT NULL,
+	`headline` text NOT NULL,
+	`excerpt` text NOT NULL,
+	`language` text DEFAULT 'en' NOT NULL,
+	`category` text NOT NULL,
+	`players_json` text DEFAULT '[]' NOT NULL,
+	`clubs_json` text DEFAULT '[]' NOT NULL,
+	`competitions_json` text DEFAULT '[]' NOT NULL,
+	`origin_source_id` text,
+	`cited_primary_url` text,
+	`cited_reporter` text,
+	`repost_of_observation_id` text,
+	`origin_unverified` integer DEFAULT false NOT NULL,
+	`grant_ref` text,
+	`claim_json` text NOT NULL,
+	`revision_number` integer DEFAULT 1 NOT NULL,
+	`withdrawn_at` text,
+	`revoked_at` text,
+	`created_at` text DEFAULT CURRENT_TIMESTAMP NOT NULL,
+	`updated_at` text DEFAULT CURRENT_TIMESTAMP NOT NULL,
+	FOREIGN KEY (`event_id`) REFERENCES `news_events`(`event_id`) ON UPDATE no action ON DELETE no action,
+	FOREIGN KEY (`source_id`) REFERENCES `news_source_registry`(`source_id`) ON UPDATE no action ON DELETE no action,
+	CONSTRAINT "news_intel_observations_category_check" CHECK("news_intel_observations"."category" IN ('transfer','personnel','major_news'))
+);
+--> statement-breakpoint
+CREATE INDEX `news_intel_observations_topic_idx` ON `news_intel_observations` (`event_topic_key`,`published_at`);--> statement-breakpoint
+CREATE INDEX `news_intel_observations_source_idx` ON `news_intel_observations` (`source_id`,`published_at`);--> statement-breakpoint
+CREATE INDEX `news_intel_observations_event_idx` ON `news_intel_observations` (`event_id`);--> statement-breakpoint
+CREATE TABLE `news_source_registry` (
+	`source_id` text PRIMARY KEY NOT NULL,
+	`display_name` text NOT NULL,
+	`display_name_zh` text NOT NULL,
+	`provider_kind` text NOT NULL,
+	`reliability_tier` text NOT NULL,
+	`authorization_scope` text NOT NULL,
+	`grant_ref` text,
+	`expires_at` text,
+	`enabled` integer DEFAULT false NOT NULL,
+	`status` text DEFAULT 'candidate' NOT NULL,
+	`prohibited` integer DEFAULT false NOT NULL,
+	`allowed_domains_json` text DEFAULT '[]' NOT NULL,
+	`is_syndication_risk` integer DEFAULT false NOT NULL,
+	`notes_zh` text DEFAULT '' NOT NULL,
+	`revoked_at` text,
+	`revoked_reason` text,
+	`updated_at` text DEFAULT CURRENT_TIMESTAMP NOT NULL,
+	CONSTRAINT "news_source_registry_provider_kind_check" CHECK("news_source_registry"."provider_kind" IN ('official_website','rss','licensed_api','meta','ai_search')),
+	CONSTRAINT "news_source_registry_reliability_check" CHECK("news_source_registry"."reliability_tier" IN ('official','tier_1_media','tier_2_media','aggregator','ai_discovery')),
+	CONSTRAINT "news_source_registry_scope_check" CHECK("news_source_registry"."authorization_scope" IN ('none','metadata_only','summary_with_attribution','full_syndication')),
+	CONSTRAINT "news_source_registry_status_check" CHECK("news_source_registry"."status" IN ('disabled','candidate','active','suspended','revoked','prohibited'))
+);
+

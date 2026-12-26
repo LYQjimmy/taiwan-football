@@ -3,7 +3,11 @@ import "server-only";
 import { COMPETITIONS, type Competition } from "./matches/catalog";
 import { listAllUpcomingFixtures, listSyncedTeams } from "./matches/public.server";
 import type { PublicOverviewFixture, PublicTeamSummary } from "./matches/types";
-import { listPublishedNews, type PublicNewsArticle } from "./news/public.server";
+import {
+  listPublishedNewsWithIntelligence,
+  type PublicNewsArticle,
+} from "./news/public.server";
+import type { ArticleIntelligenceSummary } from "./news/intelligence/presentation";
 import {
   searchCompetitions,
   searchFixtures,
@@ -28,6 +32,7 @@ export type SiteSearchResponse = {
   teams: PublicTeamSummary[];
   fixtures: PublicOverviewFixture[];
   news: PublicNewsArticle[];
+  newsIntelligence: Record<string, ArticleIntelligenceSummary>;
   counts: {
     competitions: number;
     teams: number;
@@ -65,9 +70,17 @@ export async function runSiteSearch(
 
   const [fixturesResult, newsResult] = await Promise.all([
     listAllUpcomingFixtures(200),
-    listPublishedNews({ limit: 24 })
-      .then((data) => ({ articles: data.articles, unavailable: false }))
-      .catch(() => ({ articles: [] as PublicNewsArticle[], unavailable: true })),
+    listPublishedNewsWithIntelligence({ limit: 24 })
+      .then((data) => ({
+        articles: data.articles,
+        intelligenceByArticleId: data.intelligenceByArticleId,
+        unavailable: false,
+      }))
+      .catch(() => ({
+        articles: [] as PublicNewsArticle[],
+        intelligenceByArticleId: {} as Record<string, ArticleIntelligenceSummary>,
+        unavailable: true,
+      })),
   ]);
 
   const syncedTeamsResult = fixturesResult.unavailable
@@ -91,6 +104,7 @@ export async function runSiteSearch(
       teams: [],
       fixtures: [],
       news: [],
+      newsIntelligence: {},
       counts: { competitions: 0, teams: 0, fixtures: 0, news: 0, total: 0 },
       visibleCount: 0,
       scope,
@@ -107,6 +121,12 @@ export async function runSiteSearch(
   const visibleTeams = type === "all" || type === "teams" ? teams : [];
   const visibleFixtures = type === "all" || type === "fixtures" ? fixtures : [];
   const visibleNews = type === "all" || type === "news" ? news : [];
+  const visibleNewsIntelligence: Record<string, ArticleIntelligenceSummary> = {};
+  for (const item of visibleNews) {
+    if (newsResult.intelligenceByArticleId[item.id]) {
+      visibleNewsIntelligence[item.id] = newsResult.intelligenceByArticleId[item.id];
+    }
+  }
 
   return {
     query,
@@ -115,6 +135,7 @@ export async function runSiteSearch(
     teams: visibleTeams,
     fixtures: visibleFixtures,
     news: visibleNews,
+    newsIntelligence: visibleNewsIntelligence,
     counts: {
       competitions: competitions.length,
       teams: teams.length,

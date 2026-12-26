@@ -13,7 +13,17 @@ export async function deployedReads() {
   try {
     const { env } = await import("cloudflare:workers");
     const flags = env as { MVP_NEWS_READ?: string; MVP_MATCHES_READ?: string };
-    return { news: flags.MVP_NEWS_READ === "433", matches: flags.MVP_MATCHES_READ === "enabled" };
+    const newsMode =
+      flags.MVP_NEWS_READ === "multi-source"
+        ? ("multi-source" as const)
+        : flags.MVP_NEWS_READ === "433"
+          ? ("433" as const)
+          : ("off" as const);
+    return {
+      news: newsMode !== "off",
+      newsMode,
+      matches: flags.MVP_MATCHES_READ === "enabled",
+    };
   } catch {
     return null;
   }

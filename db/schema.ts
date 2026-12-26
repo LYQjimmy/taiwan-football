@@ -674,3 +674,141 @@ export const quotaLedgerAssertions = sqliteTable(
   // a SQLite table needs one.
   () => [check("quota_ledger_assertions_no_rows_check", sql`1 = 0`)],
 );
+
+// Additive multi-source news intelligence persistence (migration 0008).
+// Preserves 0000-0007 history and shares news_events / news_articles /
+// article_revisions as the single unified public publishing system.
+export const newsSourceRegistry = sqliteTable(
+  "news_source_registry",
+  {
+    sourceId: text("source_id").primaryKey(),
+    displayName: text("display_name").notNull(),
+    displayNameZh: text("display_name_zh").notNull(),
+    providerKind: text("provider_kind").notNull(),
+    reliabilityTier: text("reliability_tier").notNull(),
+    authorizationScope: text("authorization_scope").notNull(),
+    grantRef: text("grant_ref"),
+    expiresAt: text("expires_at"),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(false),
+    status: text("status").notNull().default("candidate"),
+    prohibited: integer("prohibited", { mode: "boolean" }).notNull().default(false),
+    allowedDomainsJson: text("allowed_domains_json").notNull().default("[]"),
+    isSyndicationRisk: integer("is_syndication_risk", { mode: "boolean" }).notNull().default(false),
+    notesZh: text("notes_zh").notNull().default(""),
+    revokedAt: text("revoked_at"),
+    revokedReason: text("revoked_reason"),
+    updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+  },
+  (table) => [
+    check(
+      "news_source_registry_provider_kind_check",
+      sql`${table.providerKind} IN ('official_website','rss','licensed_api','meta','ai_search')`,
+    ),
+    check(
+      "news_source_registry_reliability_check",
+      sql`${table.reliabilityTier} IN ('official','tier_1_media','tier_2_media','aggregator','ai_discovery')`,
+    ),
+    check(
+      "news_source_registry_scope_check",
+      sql`${table.authorizationScope} IN ('none','metadata_only','summary_with_attribution','full_syndication')`,
+    ),
+    check(
+      "news_source_registry_status_check",
+      sql`${table.status} IN ('disabled','candidate','active','suspended','revoked','prohibited')`,
+    ),
+  ],
+);
+
+export const newsIntelObservations = sqliteTable(
+  "news_intel_observations",
+  {
+    observationId: text("observation_id").primaryKey(),
+    eventId: text("event_id").references(() => newsEvents.eventId),
+    eventTopicKey: text("event_topic_key").notNull(),
+    sourceId: text("source_id")
+      .notNull()
+      .references(() => newsSourceRegistry.sourceId),
+    providerKind: text("provider_kind").notNull(),
+    canonicalUrl: text("canonical_url").notNull(),
+    contentHash: text("content_hash").notNull(),
+    publishedAt: text("published_at").notNull(),
+    observedAt: text("observed_at").notNull(),
+    headline: text("headline").notNull(),
+    excerpt: text("excerpt").notNull(),
+    language: text("language").notNull().default("en"),
+    category: text("category").notNull(),
+    playersJson: text("players_json").notNull().default("[]"),
+    clubsJson: text("clubs_json").notNull().default("[]"),
+    competitionsJson: text("competitions_json").notNull().default("[]"),
+    originSourceId: text("origin_source_id"),
+    citedPrimaryUrl: text("cited_primary_url"),
+    citedReporter: text("cited_reporter"),
+    repostOfObservationId: text("repost_of_observation_id"),
+    originUnverified: integer("origin_unverified", { mode: "boolean" }).notNull().default(false),
+    grantRef: text("grant_ref"),
+    claimJson: text("claim_json").notNull(),
+    revisionNumber: integer("revision_number").notNull().default(1),
+    withdrawnAt: text("withdrawn_at"),
+    revokedAt: text("revoked_at"),
+    createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+    updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+  },
+  (table) => [
+    index("news_intel_observations_topic_idx").on(
+      table.eventTopicKey,
+      table.publishedAt,
+    ),
+    index("news_intel_observations_source_idx").on(
+      table.sourceId,
+      table.publishedAt,
+    ),
+    index("news_intel_observations_event_idx").on(table.eventId),
+    check(
+      "news_intel_observations_category_check",
+      sql`${table.category} IN ('transfer','personnel','major_news')`,
+    ),
+  ],
+);
+
+export const newsEventIntelligence = sqliteTable(
+  "news_event_intelligence",
+  {
+    eventId: text("event_id")
+      .primaryKey()
+      .references(() => newsEvents.eventId),
+    eventTopicKey: text("event_topic_key").notNull(),
+    credibilityGrade: text("credibility_grade").notNull(),
+    independentSourceCount: integer("independent_source_count").notNull(),
+    totalObservationCount: integer("total_observation_count").notNull(),
+    syndicationCollapsedCount: integer("syndication_collapsed_count").notNull(),
+    hasOfficialConfirmation: integer("has_official_confirmation", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    hasContradiction: integer("has_contradiction", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    isSingleSource: integer("is_single_source", { mode: "boolean" })
+      .notNull()
+      .default(true),
+    publicationDecision: text("publication_decision").notNull(),
+    independentClustersJson: text("independent_clusters_json").notNull(),
+    contradictionsJson: text("contradictions_json").notNull(),
+    timelineJson: text("timeline_json").notNull(),
+    originalSourcesJson: text("original_sources_json").notNull(),
+    credibilityJson: text("credibility_json").notNull(),
+    publicationGateJson: text("publication_gate_json").notNull(),
+    evidenceHash: text("evidence_hash").notNull(),
+    evaluatedAt: text("evaluated_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("news_event_intelligence_topic_unique").on(table.eventTopicKey),
+    check(
+      "news_event_intelligence_grade_check",
+      sql`${table.credibilityGrade} IN ('official_confirmed','high_credibility','credible','unverified','disputed')`,
+    ),
+    check(
+      "news_event_intelligence_decision_check",
+      sql`${table.publicationDecision} IN ('auto_publish_eligible','human_review_required','blocked')`,
+    ),
+  ],
+);

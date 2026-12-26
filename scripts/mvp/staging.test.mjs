@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { checkPackage, digestTree, stagingConfig } from "./staging-artifact.mjs";
@@ -65,10 +65,22 @@ function fixture(action="deploy") {
     run:()=>guardedRun({...input,envelope:input.envelope??signed(approval)},ops),calls:()=>calls};
 }
 
-test("no real trust root was configured for this release",async()=>{
-  assert.throws(()=>checkPins({}),/trusted identity/);
+test("configured Staging trust root matches the approved isolated account, D1 and Ed25519 public key",async()=>{
   const {pins:config}=await stagingConfig();
-  assert.throws(()=>checkPins(config),/trusted identity/);
+  assert.deepEqual(config,{
+    "accountId": "62de04a2ef811663c77861fddfd535b0",
+    "databaseId": "190bf9d4-128e-4dcb-906d-681833855425",
+    "approvalKeySpki": "MCowBQYDK2VwAyEANcVeMyk5D4sDvx1PEl69G2KQoKp9Jyz6J9glG1cS4Kw="
+  });
+  assert.doesNotThrow(()=>checkPins(config));
+  const key=createPublicKey({key:Buffer.from(config.approvalKeySpki,"base64"),type:"spki",format:"der"});
+  assert.equal(key.asymmetricKeyType,"ed25519");
+  assert.equal(key.export({type:"spki",format:"der"}).toString("base64"),config.approvalKeySpki);
+  assert.throws(()=>checkPins({}),/trusted identity/);
+  for(const field of ["accountId","databaseId","approvalKeySpki"]){
+    assert.throws(()=>checkPins({...config,[field]:null}),/trusted identity/);
+  }
+  assert.throws(()=>checkPins({...config,databaseId:"00000000-0000-4000-8000-000000000000"}),/trusted identity/);
 });
 
 test("signed inspection performs only the 14 GETs and cannot authorize a write",async()=>{

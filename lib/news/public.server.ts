@@ -6,6 +6,15 @@ import { citedFacts, claimBinding, supportedClaim, eligibleEvidence, evidenceRel
 import { READABLE_EVENT, PENDING_ARTICLE } from "./publication";
 import { deployedReads, getD1 } from "../../db";
 import { allowedEdition } from "../mvp-release";
+import {
+  INTEL_ARTICLE_SCHEMA_VERSION,
+  reverifyIntelEventForPublicRead,
+} from "./intelligence/pipeline.server";
+import {
+  articleIntelligenceFromEvent,
+  assessPublishedArticleIntelligence,
+  type ArticleIntelligenceSummary,
+} from "./intelligence/presentation";
 
 export type PublicNewsSource = {
   name: string;
@@ -179,63 +188,315 @@ function encodeCursor(row: PublicNewsArticle): string {
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-export type NewsQuery = {
-  category?: PublicNewsArticle["category"];
-  source?: "fabriziorom" | "433";
-  limit?: number;
-  cursor?: string | null;
+type IntelPublicRow = {
+  article_id: string;
+  event_id: string;
+  review_state: string;
+  published_at: string;
+  updated_at: string;
+  category: PublicNewsArticle["category"];
 };
 
-export async function listPublishedNews(query: NewsQuery = {}, database?: D1Database): Promise<{ articles: PublicNewsArticle[]; next_cursor: string | null }> {
+async function verifiedIntelArticle(
+  db: D1Database,
+  row: IntelPublicRow,
+  nowMs: number,
+): Promise<{
+  article: PublicNewsArticle;
+  intelligence: ArticleIntelligenceSummary;
+} | null> {
+  const verified = await reverifyIntelEventForPublicRead(
+    db,
+    row.event_id,
+    row.review_state,
+    nowMs,
+  );
+  if (!verified) return null;
+  const { event } = verified;
+  const latestStage = event.latestStage;
+  const outcome =
+    latestStage === "completed" ||
+    latestStage === "collapsed" ||
+    latestStage === "cancelled" ||
+    latestStage === "staying"
+      ? latestStage
+      : event.category === "transfer"
+        ? "pending"
+        : null;
+  const status =
+    latestStage &&
+    [
+      "rumour",
+      "interest",
+      "contact",
+      "negotiations",
+      "bid",
+      "agreement",
+      "official",
+    ].includes(latestStage)
+      ? latestStage
+      : latestStage === "medical"
+        ? "agreement"
+        : null;
+
+  const sources: PublicNewsSource[] = event.originalSources.map((src) => ({
+    name: src.displayName,
+    permalink: src.url,
+    published_at: src.publishedAt,
+  }));
+
+  const article: PublicNewsArticle = {
+    id: row.article_id,
+    title: event.titleZh,
+    summary: event.summaryZh,
+    category: event.category,
+    subcategory: null,
+    source:
+      event.independentClusters[0]?.originSourceId ??
+      event.originalSources[0]?.sourceId ??
+      "multi-source",
+    published_at: row.published_at,
+    updated_at: event.updatedAt > row.updated_at ? event.updatedAt : row.updated_at,
+    players: event.players,
+    clubs: event.clubs,
+    competitions: event.competitions,
+    transfer:
+      event.category === "transfer"
+        ? {
+            from_club: null,
+            to_club: event.clubs[0] ?? null,
+            status,
+            bid_status: null,
+            outcome,
+            agreement_scope: null,
+            official_basis: event.credibility.hasOfficialConfirmation
+              ? "first_party_official_website"
+              : null,
+            fee: null,
+            contract_length: null,
+          }
+        : null,
+    sources,
+  };
+
+  return {
+    article,
+    intelligence: articleIntelligenceFromEvent(event),
+  };
+}
+
+export type NewsQuery = {
+  category?: PublicNewsArticle["category"];
+  source?: string;
+  limit?: number;
+  cursor?: string | null;
+  nowMs?: number;
+};
+
+export async function listPublishedNewsWithIntelligence(
+  query: NewsQuery = {},
+  database?: D1Database,
+): Promise<{
+  articles: PublicNewsArticle[];
+  intelligenceByArticleId: Record<string, ArticleIntelligenceSummary>;
+  next_cursor: string | null;
+}> {
   const reads = await deployedReads();
-  if (reads && !reads.news) return { articles: [], next_cursor: null };
-  const db = database ?? await getD1();
+  if (reads && !reads.news) {
+    return { articles: [], intelligenceByArticleId: {}, next_cursor: null };
+  }
+  const newsMode = reads?.newsMode === "multi-source" ? "multi-source" : "433";
+  const db = database ?? (await getD1());
   const limit = Math.max(1, Math.min(query.limit ?? 12, 24));
   const cursor = decodeCursor(query.cursor ?? null);
   if (query.cursor && !cursor) throw new Error("invalid_cursor");
+  const nowMs = query.nowMs ?? Date.now();
+
   const conditions: string[] = [];
   const binds: D1Value[] = [];
-  if (query.category) { conditions.push("e.category = ?"); binds.push(query.category); }
+  if (query.category) {
+    conditions.push("e.category = ?");
+    binds.push(query.category);
+  }
   if (query.source) {
     conditions.push(`EXISTS (SELECT 1 ${cited} AND s.source=?)`);
     binds.push(query.source);
   }
-  // Verify before counting rows toward a page. A damaged first batch must not
-  // hide subsequent valid articles or cause an empty page with a stale cursor.
-  const rows: PublicNewsArticle[] = [];
+
+  // 1. Existing V1 / 433 verified editions
+  const combined: Array<{
+    article: PublicNewsArticle;
+    intelligence: ArticleIntelligenceSummary;
+  }> = [];
   let after = cursor;
   const batchSize = limit + 1;
-  while (rows.length <= limit) {
+  while (combined.length <= limit) {
     const filters = [...conditions];
     const values = [...binds];
     if (after) {
-      filters.push("(a.published_at < ? OR (a.published_at = ? AND a.article_id < ?))");
+      filters.push(
+        "(a.published_at < ? OR (a.published_at = ? AND a.article_id < ?))",
+      );
       values.push(after.publishedAt, after.publishedAt, after.id);
     }
     const sql = `${BASE_SELECT} ${filters.length ? `AND ${filters.join(" AND ")}` : ""}
       ORDER BY a.published_at DESC, a.article_id DESC LIMIT ?`;
-    const batch: PublicRow[] = (await db.prepare(sql).bind(...values, batchSize).all<PublicRow>()).results ?? [];
+    const batch: PublicRow[] =
+      (await db.prepare(sql).bind(...values, batchSize).all<PublicRow>())
+        .results ?? [];
     for (const row of batch) {
       const verified = verifiedRow(row);
-      if (verified && (!reads || allowedEdition(verified))) rows.push(verified);
+      if (verified && (!reads || allowedEdition(verified, newsMode))) {
+        combined.push({
+          article: verified,
+          intelligence: assessPublishedArticleIntelligence(verified),
+        });
+      }
     }
     if (batch.length < batchSize) break;
     const last = batch[batch.length - 1];
     after = { publishedAt: last.published_at, id: last.article_id };
   }
-  const page = rows.slice(0, limit);
+
+  // 2. Unified multi-source `news-intel-v1` editions in the SAME `news_articles` table
+  if (!reads || newsMode === "multi-source") {
+    const intelFilters: string[] = [
+      "r.schema_version = ?",
+      "a.article_status = 'published'",
+      "r.article_status = 'published'",
+      "a.published_at IS NOT NULL",
+      "e.merged_into_event_id IS NULL",
+    ];
+    const intelBinds: D1Value[] = [INTEL_ARTICLE_SCHEMA_VERSION];
+    if (query.category) {
+      intelFilters.push("e.category = ?");
+      intelBinds.push(query.category);
+    }
+    if (cursor) {
+      intelFilters.push(
+        "(a.published_at < ? OR (a.published_at = ? AND a.article_id < ?))",
+      );
+      intelBinds.push(cursor.publishedAt, cursor.publishedAt, cursor.id);
+    }
+    const intelRows =
+      (
+        await db
+          .prepare(
+            `SELECT a.article_id, a.event_id, e.review_state, a.published_at, a.updated_at, e.category
+             FROM news_articles a
+             JOIN article_revisions r ON r.article_id = a.article_id AND r.revision_number = a.current_revision_number
+             JOIN news_events e ON e.event_id = a.event_id
+             WHERE ${intelFilters.join(" AND ")}
+             ORDER BY a.published_at DESC, a.article_id DESC LIMIT ?`,
+          )
+          .bind(...intelBinds, batchSize * 2)
+          .all<IntelPublicRow>()
+      ).results ?? [];
+
+    for (const row of intelRows) {
+      const verified = await verifiedIntelArticle(db, row, nowMs);
+      if (!verified) continue;
+      if (
+        query.source &&
+        verified.article.source !== query.source &&
+        !verified.article.sources.some((s) => s.name === query.source)
+      ) {
+        continue;
+      }
+      if (!reads || allowedEdition(verified.article, newsMode)) {
+        combined.push(verified);
+      }
+    }
+  }
+
+  combined.sort((a, b) => {
+    const t = b.article.published_at.localeCompare(a.article.published_at);
+    return t !== 0 ? t : b.article.id.localeCompare(a.article.id);
+  });
+
+  const pageItems = combined.slice(0, limit);
+  const intelligenceByArticleId: Record<string, ArticleIntelligenceSummary> = {};
+  for (const item of pageItems) {
+    intelligenceByArticleId[item.article.id] = item.intelligence;
+  }
+
   return {
-    articles: page,
-    next_cursor: rows.length > limit ? encodeCursor(page[page.length - 1]) : null,
+    articles: pageItems.map((i) => i.article),
+    intelligenceByArticleId,
+    next_cursor:
+      combined.length > limit
+        ? encodeCursor(pageItems[pageItems.length - 1].article)
+        : null,
   };
 }
 
-export async function getPublishedNewsArticle(id: string, database?: D1Database): Promise<PublicNewsArticle | null> {
+export async function listPublishedNews(
+  query: NewsQuery = {},
+  database?: D1Database,
+): Promise<{ articles: PublicNewsArticle[]; next_cursor: string | null }> {
+  const { articles, next_cursor } = await listPublishedNewsWithIntelligence(
+    query,
+    database,
+  );
+  return { articles, next_cursor };
+}
+
+export async function getPublishedNewsArticleWithIntelligence(
+  id: string,
+  database?: D1Database,
+  nowMs: number = Date.now(),
+): Promise<{
+  article: PublicNewsArticle;
+  intelligence: ArticleIntelligenceSummary;
+} | null> {
   const reads = await deployedReads();
   if (reads && !reads.news) return null;
+  const newsMode = reads?.newsMode === "multi-source" ? "multi-source" : "433";
   if (!/^[0-9a-f-]{20,64}$/i.test(id)) return null;
-  const db = database ?? await getD1();
-  const row = await db.prepare(`${BASE_SELECT} AND a.article_id = ? LIMIT 1`).bind(id).first<PublicRow>();
+  const db = database ?? (await getD1());
+
+  // 1. Try existing V1 / 433 edition
+  const row = await db
+    .prepare(`${BASE_SELECT} AND a.article_id = ? LIMIT 1`)
+    .bind(id)
+    .first<PublicRow>();
   const article = row && verifiedRow(row);
-  return article && (!reads || allowedEdition(article)) ? article : null;
+  if (article && (!reads || allowedEdition(article, newsMode))) {
+    return {
+      article,
+      intelligence: assessPublishedArticleIntelligence(article),
+    };
+  }
+
+  // 2. Try unified multi-source `news-intel-v1` edition
+  if (!reads || newsMode === "multi-source") {
+    const intelRow = await db
+      .prepare(
+        `SELECT a.article_id, a.event_id, e.review_state, a.published_at, a.updated_at, e.category
+         FROM news_articles a
+         JOIN article_revisions r ON r.article_id = a.article_id AND r.revision_number = a.current_revision_number
+         JOIN news_events e ON e.event_id = a.event_id
+         WHERE a.article_id = ? AND r.schema_version = ?
+           AND a.article_status = 'published' AND r.article_status = 'published'
+           AND a.published_at IS NOT NULL AND e.merged_into_event_id IS NULL
+         LIMIT 1`,
+      )
+      .bind(id, INTEL_ARTICLE_SCHEMA_VERSION)
+      .first<IntelPublicRow>();
+    if (intelRow) {
+      const verified = await verifiedIntelArticle(db, intelRow, nowMs);
+      if (verified && (!reads || allowedEdition(verified.article, newsMode))) {
+        return verified;
+      }
+    }
+  }
+  return null;
+}
+
+export async function getPublishedNewsArticle(
+  id: string,
+  database?: D1Database,
+): Promise<PublicNewsArticle | null> {
+  const res = await getPublishedNewsArticleWithIntelligence(id, database);
+  return res?.article ?? null;
 }

@@ -66,12 +66,14 @@ if(action==="build") {
         assert.equal(r.status,404);
         assert.match(r.headers.get("cache-control")??"",/no-store/);
       }
-      for(const path of ["/","/admin","/admin.rsc","/api/admin","/api/admin.rsc","/api/internal/news-433","/robots.txt","/sitemap.xml","/api/internal/news-sidecar/state"]){
+      for(const path of ["/","/search?q=%E5%90%88%E6%88%90","/api/search?q=Player","/my-football","/admin","/admin.rsc","/api/admin","/api/admin.rsc","/api/internal/news-433","/robots.txt","/sitemap.xml","/api/internal/news-sidecar/state"]){
         const r=await fetch(new URL(path,app.url),{redirect:"error"});
         assert.match(r.headers.get("x-robots-tag")??"",/noindex/);
         assert.match(r.headers.get("cache-control")??"",/no-store/);
-        assert.equal(r.status,path==="/"||path==="/robots.txt"?200:404);
-        if(path==="/") assert.match(await r.text(), /<meta [^>]*name="robots"[^>]*content="noindex,/);
+        const ok200=["/","/robots.txt","/search?q=%E5%90%88%E6%88%90","/api/search?q=Player","/my-football"].includes(path);
+        assert.equal(r.status,ok200?200:404);
+        if(ok200 && path!=="/robots.txt") assert.match(r.headers.get("content-security-policy")??"",/img-src 'self'/);
+        if(["/","/search?q=%E5%90%88%E6%88%90","/my-football"].includes(path)) assert.match(await r.text(), /<meta [^>]*name="robots"[^>]*content="noindex,/);
         if(path==="/robots.txt") assert.match(await r.text(),/Disallow: \//);
       }
     } finally {await app.close()}

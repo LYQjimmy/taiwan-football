@@ -9,7 +9,7 @@ const json = async name=>JSON.parse(await readFile("drizzle/meta/"+name+".json",
 test("official journal, SQL, snapshot chain and live Drizzle schema agree",async()=>{
   const {entries,dialect} = await json("_journal");
   assert.equal(dialect,"sqlite");
-  assert.deepEqual(entries.map(e=>e.idx),[0,1,2,3,4,5,6,7]);
+  assert.deepEqual(entries.map(e=>e.idx),[0,1,2,3,4,5,6,7,8]);
   const files=(await readdir("drizzle")).filter(n=>n.endsWith(".sql")).sort();
   assert.deepEqual(files,entries.map(e=>e.tag+".sql"));
   const db = new DatabaseSync(":memory:");

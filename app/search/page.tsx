@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { getCompetitionBySlug } from "../../lib/matches/catalog";
 import { formatTaipeiDateTime } from "../../lib/matches/normalize";
+import { assessPublishedArticleIntelligence } from "../../lib/news/intelligence/presentation";
 import {
   runSiteSearch,
   sanitizeSearchQuery,
@@ -359,38 +360,49 @@ export default async function SearchPage({
                       </Link>
                     </div>
                     <div className="news-grid">
-                      {result.news.map((article) => (
-                        <article className="news-card" key={article.id}>
-                          <div className="news-card__meta">
-                            <span>
-                              {article.category === "transfer"
-                                ? "轉會"
-                                : article.category === "personnel"
-                                  ? "人事"
-                                  : "重大新聞"}
-                            </span>
-                            <time dateTime={article.published_at}>
-                              {formatTaipeiDateTime(article.published_at)}
-                            </time>
-                          </div>
-                          <h3>
-                            <Link href={`/transfer-news/${article.id}`}>
-                              {article.title}
-                            </Link>
-                          </h3>
-                          <p>{article.summary}</p>
-                          <div className="news-card__footer">
-                            <span>
-                              來源：
-                              {article.sources.map((s) => s.name).join("、") ||
-                                article.source}
-                            </span>
-                            <Link href={`/transfer-news/${article.id}`}>
-                              閱讀詳情 →
-                            </Link>
-                          </div>
-                        </article>
-                      ))}
+                      {result.news.map((article) => {
+                        const intel =
+                          result.newsIntelligence[article.id] ??
+                          assessPublishedArticleIntelligence(article);
+                        return (
+                          <article className="news-card" key={article.id}>
+                            <div className="news-card__meta">
+                              <span>
+                                {article.category === "transfer"
+                                  ? "轉會"
+                                  : article.category === "personnel"
+                                    ? "人事"
+                                    : "重大新聞"}
+                              </span>
+                              <span
+                                className={`credibility-badge credibility-badge--${intel.grade}`}
+                              >
+                                {intel.gradeLabelZh}
+                              </span>
+                              <time dateTime={article.published_at}>
+                                {formatTaipeiDateTime(article.published_at)}
+                              </time>
+                            </div>
+                            <h3>
+                              <Link href={`/transfer-news/${article.id}`}>
+                                {article.title}
+                              </Link>
+                            </h3>
+                            <p>{article.summary}</p>
+                            <div className="news-card__footer">
+                              <span>
+                                來源：
+                                {article.sources.map((s) => s.name).join("、") ||
+                                  article.source}
+                                （{intel.sourceCountBadgeZh}）
+                              </span>
+                              <Link href={`/transfer-news/${article.id}`}>
+                                閱讀詳情 →
+                              </Link>
+                            </div>
+                          </article>
+                        );
+                      })}
                     </div>
                   </section>
                 ) : null}

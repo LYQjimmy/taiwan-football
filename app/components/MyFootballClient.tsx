@@ -19,6 +19,10 @@ import type {
   PublicTeamSummary,
 } from "../../lib/matches/types";
 import type { PublicNewsArticle } from "../../lib/news/public.server";
+import {
+  assessPublishedArticleIntelligence,
+  type ArticleIntelligenceSummary,
+} from "../../lib/news/intelligence/presentation";
 import { normalizeSearchText } from "../../lib/search-utils";
 import { OverviewMatchCard } from "./OverviewMatchCard";
 import { useFavorites } from "./useFavorites";
@@ -27,6 +31,7 @@ type MyFootballClientProps = {
   fixtures: PublicOverviewFixture[];
   syncedTeams: PublicTeamSummary[];
   news: PublicNewsArticle[];
+  newsIntelligence?: Record<string, ArticleIntelligenceSummary>;
   todayKey: string;
   matchesUnavailable: boolean;
   newsUnavailable: boolean;
@@ -38,6 +43,7 @@ export function MyFootballClient({
   fixtures,
   syncedTeams,
   news,
+  newsIntelligence,
   todayKey,
   matchesUnavailable,
   newsUnavailable,
@@ -403,36 +409,47 @@ export function MyFootballClient({
             </Link>
           </div>
           <div className="news-grid">
-            {relatedNews.map((article) => (
-              <article className="news-card" key={article.id}>
-                <div className="news-card__meta">
-                  <span>
-                    {article.category === "transfer"
-                      ? "轉會"
-                      : article.category === "personnel"
-                        ? "人事"
-                        : "重大新聞"}
-                  </span>
-                  <time dateTime={article.published_at}>
-                    {formatTaipeiDateTime(article.published_at)}
-                  </time>
-                </div>
-                <h3>
-                  <Link href={`/transfer-news/${article.id}`}>
-                    {article.title}
-                  </Link>
-                </h3>
-                <p>{article.summary}</p>
-                <div className="news-card__footer">
-                  <span>
-                    來源：
-                    {article.sources.map((s) => s.name).join("、") ||
-                      article.source}
-                  </span>
-                  <Link href={`/transfer-news/${article.id}`}>閱讀詳情 →</Link>
-                </div>
-              </article>
-            ))}
+            {relatedNews.map((article) => {
+              const intel =
+                newsIntelligence?.[article.id] ??
+                assessPublishedArticleIntelligence(article);
+              return (
+                <article className="news-card" key={article.id}>
+                  <div className="news-card__meta">
+                    <span>
+                      {article.category === "transfer"
+                        ? "轉會"
+                        : article.category === "personnel"
+                          ? "人事"
+                          : "重大新聞"}
+                    </span>
+                    <span
+                      className={`credibility-badge credibility-badge--${intel.grade}`}
+                    >
+                      {intel.gradeLabelZh}
+                    </span>
+                    <time dateTime={article.published_at}>
+                      {formatTaipeiDateTime(article.published_at)}
+                    </time>
+                  </div>
+                  <h3>
+                    <Link href={`/transfer-news/${article.id}`}>
+                      {article.title}
+                    </Link>
+                  </h3>
+                  <p>{article.summary}</p>
+                  <div className="news-card__footer">
+                    <span>
+                      來源：
+                      {article.sources.map((s) => s.name).join("、") ||
+                        article.source}
+                      （{intel.sourceCountBadgeZh}）
+                    </span>
+                    <Link href={`/transfer-news/${article.id}`}>閱讀詳情 →</Link>
+                  </div>
+                </article>
+              );
+            })}
           </div>
         </section>
       ) : null}

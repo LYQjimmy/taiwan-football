@@ -1,6 +1,13 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { listPublishedNews, type PublicNewsArticle } from "../../lib/news/public.server";
+import {
+  listPublishedNewsWithIntelligence,
+  type PublicNewsArticle,
+} from "../../lib/news/public.server";
+import {
+  assessPublishedArticleIntelligence,
+  type ArticleIntelligenceSummary,
+} from "../../lib/news/intelligence/presentation";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
 import SiteNav from "../SiteNav";
 
@@ -31,19 +38,27 @@ function date(value: string) {
   return new Intl.DateTimeFormat("zh-TW", { year: "numeric", month: "short", day: "numeric", timeZone: "Asia/Taipei" }).format(new Date(value));
 }
 
-function NewsCard({ article }: { article: PublicNewsArticle }) {
+function NewsCard({
+  article,
+  intelligence,
+}: {
+  article: PublicNewsArticle;
+  intelligence?: ArticleIntelligenceSummary;
+}) {
   const outcome = article.transfer?.outcome;
   const status = outcome && outcome !== "pending" ? outcome : article.transfer?.status;
+  const intel = intelligence ?? assessPublishedArticleIntelligence(article);
   return (
     <article className="news-card">
       <div className="news-card__meta">
         <span>{article.category === "transfer" ? "轉會" : article.category === "personnel" ? "人事" : "重大新聞"}</span>
+        <span className={`credibility-badge credibility-badge--${intel.grade}`}>{intel.gradeLabelZh}</span>
         <time dateTime={article.published_at}>{date(article.published_at)}</time>
       </div>
       <h2><Link href={`/transfer-news/${article.id}`}>{article.title}</Link></h2>
       <p>{article.summary}</p>
       <div className="news-card__footer">
-        <span>來源：{article.sources.map((source) => source.name).join("、") || article.source}</span>
+        <span>來源：{article.sources.map((source) => source.name).join("、") || article.source}（{intel.sourceCountBadgeZh}）</span>
         {status ? <strong className={`status status--${status}`}>{statusLabels[status] ?? status}</strong> : null}
       </div>
     </article>
@@ -59,10 +74,14 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
   const day = field("day");
   const category = field("category");
   const league = field("league");
+  const credibility = field("credibility");
   let articles: PublicNewsArticle[] = [];
+  let intelligenceByArticleId: Record<string, ArticleIntelligenceSummary> = {};
   let unavailable = false;
   try {
-    articles = (await listPublishedNews({ limit: 18 })).articles;
+    const res = await listPublishedNewsWithIntelligence({ limit: 18 });
+    articles = res.articles;
+    intelligenceByArticleId = res.intelligenceByArticleId;
   } catch {
     unavailable = true;
   }
@@ -70,12 +89,16 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
   const taipei = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Taipei" });
   const normalize = (text: string) => text.normalize("NFKC").toLowerCase();
   const term = normalize(q);
-  const matches = articles.filter(a =>
-    (!day || taipei.format(new Date(a.published_at)) === day) &&
-    (!category || category === a.category) &&
-    (!league || a.competitions.includes(league)) &&
-    (!term || [a.title, a.summary, ...a.clubs, ...a.players, ...a.competitions].some(text => normalize(text).includes(term)))
-  );
+  const matches = articles.filter(a => {
+    const intel = intelligenceByArticleId[a.id] ?? assessPublishedArticleIntelligence(a);
+    return (
+      (!day || taipei.format(new Date(a.published_at)) === day) &&
+      (!category || category === a.category) &&
+      (!league || a.competitions.includes(league)) &&
+      (!credibility || intel.grade === credibility) &&
+      (!term || [a.title, a.summary, ...a.clubs, ...a.players, ...a.competitions].some(text => normalize(text).includes(term)))
+    );
+  });
   return (
     <main>
       <SiteNav active="transfer-news" />
@@ -105,6 +128,14 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
               {leagues.map(name => <option key={name} value={name}>{name}</option>)}
               {league && !leagues.includes(league) && <option value={league}>已不在清單的賽事</option>}
             </select></label>
+            <label>可信度分級<select name="credibility" defaultValue={credibility}>
+              <option value="">全部等級</option>
+              <option value="official_confirmed">官方確認</option>
+              <option value="high_credibility">高可信度</option>
+              <option value="credible">具可信度</option>
+              <option value="unverified">尚待證實</option>
+              <option value="disputed">存疑</option>
+            </select></label>
             <button type="submit">搜尋</button>
             <a href="/transfer-news#latest-news">清除篩選</a>
           </form>
@@ -116,7 +147,7 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
           <div className="news-state"><strong>新聞正在整理中</strong><p>目前尚無已發布內容</p></div>
         ) : matches.length === 0 ? (
           <div className="news-state"><strong>沒有符合條件的新聞</strong><p>請改用其他關鍵字，或清除篩選。</p></div>
-        ) : <div className="news-grid">{matches.map((article) => <NewsCard key={article.id} article={article} />)}</div>}
+        ) : <div className="news-grid">{matches.map((article) => <NewsCard key={article.id} article={article} intelligence={intelligenceByArticleId[article.id]} />)}</div>}
       </section>
     </main>
   );

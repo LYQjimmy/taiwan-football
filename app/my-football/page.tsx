@@ -6,9 +6,10 @@ import {
 } from "../../lib/matches/public.server";
 import type { PublicTeamSummary } from "../../lib/matches/types";
 import {
-  listPublishedNews,
+  listPublishedNewsWithIntelligence,
   type PublicNewsArticle,
 } from "../../lib/news/public.server";
+import type { ArticleIntelligenceSummary } from "../../lib/news/intelligence/presentation";
 import { absoluteUrl, SITE_NAME } from "../../lib/seo";
 import { MyFootballClient } from "../components/MyFootballClient";
 import SiteNav from "../SiteNav";
@@ -38,9 +39,17 @@ export const metadata: Metadata = {
 export default async function MyFootballPage() {
   const [fixturesResult, newsResult] = await Promise.all([
     listAllUpcomingFixtures(200),
-    listPublishedNews({ limit: 18 })
-      .then((data) => ({ articles: data.articles, unavailable: false }))
-      .catch(() => ({ articles: [] as PublicNewsArticle[], unavailable: true })),
+    listPublishedNewsWithIntelligence({ limit: 18 })
+      .then((data) => ({
+        articles: data.articles,
+        intelligenceByArticleId: data.intelligenceByArticleId,
+        unavailable: false,
+      }))
+      .catch(() => ({
+        articles: [] as PublicNewsArticle[],
+        intelligenceByArticleId: {} as Record<string, ArticleIntelligenceSummary>,
+        unavailable: true,
+      })),
   ]);
 
   const syncedTeamsResult = fixturesResult.unavailable
@@ -69,6 +78,7 @@ export default async function MyFootballPage() {
         fixtures={fixturesResult.fixtures}
         syncedTeams={syncedTeamsResult.teams}
         news={newsResult.articles}
+        newsIntelligence={newsResult.intelligenceByArticleId}
         todayKey={todayKey}
         matchesUnavailable={fixturesResult.unavailable}
         newsUnavailable={newsResult.unavailable}
