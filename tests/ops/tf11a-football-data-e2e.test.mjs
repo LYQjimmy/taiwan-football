@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -8,6 +8,7 @@ import worker, {
   runScheduledMatchSync,
 } from "../../matches-sidecar/dist/index.js";
 import { localService, site, migrate, seed } from "../../scripts/mvp/local.mjs";
+import { localRuntime } from "../../scripts/mvp/miniflare.mjs";
 import { installFetchMock } from "../matches/support/harness.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -665,4 +666,245 @@ test("TF-11A single-league football-data E2E: runGovernedFootballDataOnly -> D1 
   const p0HomeHtml = await p0Home.text();
   assert.match(p0HomeHtml, /賽程功能尚未啟用/);
   assert.doesNotMatch(p0HomeHtml, /切爾西|托特納姆熱刺|Football-Data\.org|class="match-card/);
+});
+
+function minimalFootballDataIngestBody() {
+  const now = new Date();
+  const from = now.toISOString().slice(0, 10);
+  const to = new Date(now.getTime() + 42 * 86400_000).toISOString().slice(0, 10);
+  return JSON.stringify({
+    startedAt: now.toISOString(),
+    completedAt: now.toISOString(),
+    windowFrom: from,
+    windowTo: to,
+    requestCounts: { apiFootball: 0, footballData: 1 },
+    runId: `run_${crypto.randomUUID().replace(/-/g, "")}`,
+    tags: ["football_data_only"],
+    results: [
+      {
+        competitionId: "cmp_premier_league",
+        provider: "football_data",
+        supported: true,
+        success: true,
+        fixtures: [],
+      },
+    ],
+  });
+}
+
+async function launchWorkerWithoutDb(pkgDir, bindings) {
+  const base = path.resolve(pkgDir, "server");
+  const config = JSON.parse(await readFile(path.resolve(base, "wrangler.json"), "utf8"));
+  const paths = (await readdir(base, { recursive: true })).filter(
+    (p) => p.endsWith(".js") && p !== config.main,
+  );
+  const mf = localRuntime({
+    host: "127.0.0.1",
+    port: 0,
+    modulesRoot: base,
+    modules: [config.main, ...paths].map((p) => ({
+      type: "ESModule",
+      path: path.resolve(base, p),
+    })),
+    compatibilityFlags: config.compatibility_flags,
+    compatibilityDate: config.compatibility_date,
+    assets: {
+      directory: path.resolve(pkgDir, "client"),
+      binding: "ASSETS",
+      routerConfig: { has_user_worker: true },
+    },
+    d1Databases: [],
+    bindings,
+    outboundService: () => new Response(null, { status: 403 }),
+  });
+  const url = await mf.ready;
+  return {
+    url,
+    dispatch: (target, init) => mf.dispatchFetch(target, init),
+    close: () => mf.dispose(),
+  };
+}
+
+test("TF-11A fail-closed auth: missing DB binding refuses /api/internal/matches-sidecar/ingest", async (t) => {
+  const authSvc = await localService("lib/matches/auth.server.ts");
+  const bindings = v11Bindings();
+  assert.equal(
+    await authSvc.resolveExpectedMatchSidecarToken(bindings),
+    null,
+    "missing DB binding must resolve to null token (fail-closed)",
+  );
+
+  const pkgDir = await createProductionPackage(t);
+  const app = await launchWorkerWithoutDb(pkgDir, bindings);
+  t.after(() => app.close());
+
+  const res = await app.dispatch(new URL(INGEST_PATH, app.url), {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${bindings.MATCHES_SIDECAR_TOKEN}`,
+      "content-type": "application/json",
+    },
+    body: minimalFootballDataIngestBody(),
+  });
+  assert.equal(res.status, 401, "ingest must reject when DB binding is missing");
+  assert.match(res.headers.get("cache-control") ?? "", /no-store/);
+  assert.equal((await res.json()).error, "unauthorized");
+});
+
+test("TF-11A fail-closed auth: D1 revocation query error refuses even when process.env.MATCHES_SIDECAR_TOKEN matches", async (t) => {
+  const authSvc = await localService("lib/matches/auth.server.ts");
+  const bindings = v11Bindings();
+  const prevToken = process.env.MATCHES_SIDECAR_TOKEN;
+  process.env.MATCHES_SIDECAR_TOKEN = bindings.MATCHES_SIDECAR_TOKEN;
+  t.after(() => {
+    if (prevToken === undefined) delete process.env.MATCHES_SIDECAR_TOKEN;
+    else process.env.MATCHES_SIDECAR_TOKEN = prevToken;
+  });
+
+  // 1. Direct helper: throwing D1 revocation query must return null (no process.env fallback)
+  const throwingDb = {
+    prepare() {
+      return {
+        bind() {
+          return {
+            async first() {
+              throw new Error("d1_revocation_query_failed");
+            },
+          };
+        },
+      };
+    },
+  };
+  assert.equal(
+    await authSvc.resolveExpectedMatchSidecarToken({ ...bindings, DB: throwingDb }),
+    null,
+    "D1 error must fail closed without falling back to process.env",
+  );
+
+  // 2. api-football withinBudget() check remains strictly enforced
+  const apiFootballEnv = {
+    ...bindings,
+    MVP_MATCHES_SYNC: "api-football",
+    DB: {
+      prepare() {
+        return {
+          bind() {
+            return { async first() { return null; } };
+          },
+        };
+      },
+    },
+  };
+  assert.equal(
+    await authSvc.resolveExpectedMatchSidecarToken(apiFootballEnv, "api-football"),
+    null,
+    "api-football without valid withinBudget() must still be rejected",
+  );
+
+  // 3. Real Miniflare Worker: unmigrated DB throws on pipeline_leases query -> must return 401
+  const pkgDir = await createProductionPackage(t);
+  const app = await site(bindings, pkgDir);
+  t.after(() => app.close());
+
+  const res = await app.dispatch(new URL(INGEST_PATH, app.url), {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${bindings.MATCHES_SIDECAR_TOKEN}`,
+      "content-type": "application/json",
+    },
+    body: minimalFootballDataIngestBody(),
+  });
+  assert.equal(
+    res.status,
+    401,
+    "ingest must fail closed when D1 revocation query throws even with matching token",
+  );
+  assert.match(res.headers.get("cache-control") ?? "", /no-store/);
+  assert.equal((await res.json()).error, "unauthorized");
+});
+
+test("TF-11A Clause 9.1 cache & post-revocation verification: raw /api/matches and public readers stay no-store and empty after revocation", async (t) => {
+  // Run directly against raw dist/server (without production-entry.js header override)
+  // to prove /api/matches itself emits Cache-Control: no-store for football-data & revocation.
+  const bindings = v11Bindings();
+  const app = await site(bindings, "dist");
+  t.after(() => app.close());
+  await migrate(app.db);
+
+  const kickoff = new Date(Date.now() + 48 * 3600_000).toISOString();
+  const nowIso = new Date().toISOString();
+  await app.db.batch([
+    app.db
+      .prepare(
+        "INSERT INTO teams(team_id, canonical_key, name, name_zh, logo_url, football_data_id, translation_status, created_at, updated_at) VALUES ('t_ars', 'arsenal', 'Arsenal FC', '兵工廠', 'https://crests.football-data.org/57.png', '57', 'verified', ?, ?), ('t_che', 'chelsea', 'Chelsea FC', '切爾西', 'https://crests.football-data.org/61.png', '61', 'verified', ?, ?)",
+      )
+      .bind(nowIso, nowIso, nowIso, nowIso),
+    app.db
+      .prepare(
+        "INSERT INTO fixtures(fixture_id, football_data_match_id, competition_id, home_team_id, away_team_id, kickoff_at, status, primary_provider, provider_updated_at, last_synced_at, created_at, updated_at) VALUES ('fx_fd_1', '990001', 'cmp_premier_league', 't_ars', 't_che', ?, 'scheduled', 'football_data', ?, ?, ?, ?)",
+      )
+      .bind(kickoff, nowIso, nowIso, nowIso, nowIso),
+    app.db
+      .prepare(
+        "INSERT INTO competition_sync_state(competition_id, last_attempted_at, last_succeeded_at, last_data_received_at, last_attempt_status, updated_at) VALUES ('cmp_premier_league', ?, ?, ?, 'succeeded', ?)",
+      )
+      .bind(nowIso, nowIso, nowIso, nowIso),
+  ]);
+
+  // 1. Active football-data output on raw Worker must NOT be publicly cached
+  const activeRes = await app.dispatch(
+    new URL("/api/matches?competition=premier-league", app.url),
+  );
+  assert.equal(activeRes.status, 200);
+  const activeCache = activeRes.headers.get("cache-control") ?? "";
+  assert.match(activeCache, /no-store/);
+  assert.doesNotMatch(activeCache, /max-age|s-maxage|stale-while-revalidate/);
+  const activeJson = await activeRes.json();
+  assert.equal(activeJson.fixtures.length, 1);
+  assert.equal(activeJson.attribution, ATTRIBUTION);
+
+  // 2. After D1 revocation, raw /api/matches returns empty fixtures + disabled + no-store
+  await app.db
+    .prepare(
+      "INSERT INTO pipeline_leases(lease_name, owner_token, acquired_at, expires_at) VALUES ('matches-grant-revoked:football-data', 'revoked', ?, '2099-01-01T00:00:00.000Z')",
+    )
+    .bind(nowIso)
+    .run();
+
+  const revokedRes = await app.dispatch(
+    new URL("/api/matches?competition=premier-league", app.url),
+  );
+  assert.equal(revokedRes.status, 200);
+  const revokedCache = revokedRes.headers.get("cache-control") ?? "";
+  assert.match(revokedCache, /no-store/);
+  assert.doesNotMatch(revokedCache, /max-age|s-maxage|stale-while-revalidate/);
+  const revokedJson = await revokedRes.json();
+  assert.deepEqual(revokedJson.fixtures, []);
+  assert.equal(revokedJson.read_state, "disabled");
+  assert.equal(revokedJson.attribution, null);
+
+  // 3. Also verify public read functions directly via localService + D1 shim return noStore: true
+  const publicSvc = await localService("lib/matches/public.server.ts");
+  const prevGlobalDb = globalThis.__SITES_D1_TEST_DATABASE__;
+  globalThis.__SITES_D1_TEST_DATABASE__ = app.db;
+  t.after(() => {
+    if (prevGlobalDb === undefined) delete globalThis.__SITES_D1_TEST_DATABASE__;
+    else globalThis.__SITES_D1_TEST_DATABASE__ = prevGlobalDb;
+  });
+  const directUpcoming = await publicSvc.listUpcomingFixtures("premier-league");
+  assert.equal(directUpcoming.noStore, true);
+  const directOverview = await publicSvc.listAllUpcomingFixtures(50);
+  assert.equal(directOverview.noStore, true);
+
+  // 4. Verify search & dynamic pages also return empty fixtures + no-store after revocation
+  const [searchApi, plPage] = await Promise.all([
+    app.dispatch(new URL("/api/search?q=Arsenal", app.url)),
+    app.dispatch(new URL("/matches/premier-league", app.url)),
+  ]);
+  assert.equal(searchApi.status, 200);
+  assert.match(searchApi.headers.get("cache-control") ?? "", /no-store/);
+  assert.deepEqual((await searchApi.json()).fixtures, []);
+  assert.equal(plPage.status, 200);
+  assert.match(plPage.headers.get("cache-control") ?? "", /no-store/);
+  assert.doesNotMatch(await plPage.text(), /切爾西|Football-Data\.org API/);
 });

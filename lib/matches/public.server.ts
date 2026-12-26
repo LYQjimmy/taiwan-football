@@ -35,6 +35,7 @@ export type UpcomingFixtureResult = {
   providers: FixtureProvider[];
   attribution: string | null;
   readState: MatchReadState;
+  noStore: boolean;
   unavailable: boolean;
 };
 
@@ -60,23 +61,52 @@ function projectPublicTeamLogoUrl(
   return logoUrl;
 }
 
+function revocationLeaseName(provider: FixtureProvider): string {
+  return provider === "football_data"
+    ? "matches-grant-revoked:football-data"
+    : "matches-grant-revoked:api-football";
+}
+
 async function isProviderRevokedInD1(
   database: D1Database,
   provider: FixtureProvider,
   nowIso: string,
 ): Promise<boolean> {
-  const leaseName =
-    provider === "football_data"
-      ? "matches-grant-revoked:football-data"
-      : "matches-grant-revoked:api-football";
   const row = await database.prepare(`
     SELECT 1 AS revoked
     FROM pipeline_leases
     WHERE lease_name = ?
       AND (expires_at IS NULL OR expires_at > ?)
     LIMIT 1
-  `).bind(leaseName, nowIso).first<{ revoked: number }>();
+  `).bind(revocationLeaseName(provider), nowIso).first<{ revoked: number }>();
   return row != null;
+}
+
+async function isProductionProviderStillAuthorized(
+  database: D1Database,
+  provider: FixtureProvider,
+): Promise<boolean> {
+  const freshReads = await deployedReads();
+  if (
+    freshReads &&
+    (!freshReads.matches || !freshReads.allowedMatchProviders.includes(provider))
+  ) {
+    return false;
+  }
+  return !(await isProviderRevokedInD1(database, provider, new Date().toISOString()));
+}
+
+function disabledUpcomingResult(unavailable: boolean): UpcomingFixtureResult {
+  return {
+    fixtures: [],
+    lastSyncedAt: null,
+    lastDataReceivedAt: null,
+    providers: [],
+    attribution: null,
+    readState: "disabled",
+    noStore: true,
+    unavailable,
+  };
 }
 
 export async function listUpcomingFixtures(
@@ -86,26 +116,10 @@ export async function listUpcomingFixtures(
   try {
     const reads = await deployedReads();
     if (reads && !reads.matches) {
-      return {
-        fixtures: [],
-        lastSyncedAt: null,
-        lastDataReceivedAt: null,
-        providers: [],
-        attribution: null,
-        readState: "disabled",
-        unavailable: true,
-      };
+      return disabledUpcomingResult(true);
     }
     if (reads && reads.allowedMatchProviders.length === 0) {
-      return {
-        fixtures: [],
-        lastSyncedAt: null,
-        lastDataReceivedAt: null,
-        providers: [],
-        attribution: null,
-        readState: "disabled",
-        unavailable: false,
-      };
+      return disabledUpcomingResult(false);
     }
     const database = await getD1();
     const now = new Date();
@@ -114,17 +128,11 @@ export async function listUpcomingFixtures(
       reads && reads.allowedMatchProviders.length === 1
         ? reads.allowedMatchProviders[0]
         : null;
-    if (reads?.stage === "production" && singleProvider) {
+    const enforceProductionRevocation =
+      reads?.stage === "production" && singleProvider !== null;
+    if (enforceProductionRevocation) {
       if (await isProviderRevokedInD1(database, singleProvider, nowIso)) {
-        return {
-          fixtures: [],
-          lastSyncedAt: null,
-          lastDataReceivedAt: null,
-          providers: [],
-          attribution: null,
-          readState: "disabled",
-          unavailable: false,
-        };
+        return disabledUpcomingResult(false);
       }
     }
     const disruptionCutoff = new Date(
@@ -132,6 +140,12 @@ export async function listUpcomingFixtures(
     ).toISOString();
     const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
     const providerClause = singleProvider ? "AND f.primary_provider = ?" : "";
+    const revocationClause = enforceProductionRevocation
+      ? `AND NOT EXISTS (
+          SELECT 1 FROM pipeline_leases
+          WHERE lease_name = ? AND (expires_at IS NULL OR expires_at > ?)
+        )`
+      : "";
     const fixtureBindings: Array<string | number> = [
       competitionSlug,
       // Shared lower bound lets the existing composite index skip old rows.
@@ -139,6 +153,9 @@ export async function listUpcomingFixtures(
       nowIso,
     ];
     if (singleProvider) fixtureBindings.push(singleProvider);
+    if (enforceProductionRevocation) {
+      fixtureBindings.push(revocationLeaseName(singleProvider), nowIso);
+    }
     fixtureBindings.push(safeLimit);
 
     const rows = (await database.prepare(`
@@ -161,6 +178,7 @@ export async function listUpcomingFixtures(
           OR f.status IN ('postponed','cancelled','suspended')
         )
         ${providerClause}
+        ${revocationClause}
       ORDER BY f.kickoff_at ASC, f.fixture_id ASC
       LIMIT ?
     `).bind(...fixtureBindings).all<PublicFixtureRow>()).results ?? [];
@@ -184,6 +202,15 @@ export async function listUpcomingFixtures(
       last_attempt_status: string | null;
     }>();
 
+    // Post-read Clause 9.1 re-verification closes any race window between
+    // fixture query and response assembly.
+    if (
+      enforceProductionRevocation &&
+      !(await isProductionProviderStillAuthorized(database, singleProvider))
+    ) {
+      return disabledUpcomingResult(false);
+    }
+
     const crestAllowed = reads ? reads.footballDataCrestAllowed : false;
     const providers = [...new Set(rows.map((row) => row.primary_provider))].sort() as FixtureProvider[];
     const attribution = providers.includes("football_data")
@@ -195,6 +222,10 @@ export async function listUpcomingFixtures(
       syncState?.last_attempt_status === "failed"
         ? "error"
         : "ready";
+    const noStore =
+      readState !== "ready" ||
+      singleProvider === "football_data" ||
+      providers.includes("football_data");
 
     return {
       fixtures: rows.map((row) => ({
@@ -220,6 +251,7 @@ export async function listUpcomingFixtures(
       providers,
       attribution,
       readState,
+      noStore,
       unavailable: false,
     };
   } catch {
@@ -230,6 +262,7 @@ export async function listUpcomingFixtures(
       providers: [],
       attribution: null,
       readState: "error",
+      noStore: true,
       unavailable: true,
     };
   }
@@ -251,6 +284,7 @@ export type AllUpcomingFixturesResult = {
   providers: FixtureProvider[];
   attribution: string | null;
   readState: MatchReadState;
+  noStore: boolean;
   unavailable: boolean;
 };
 
@@ -258,34 +292,30 @@ const COMPETITION_BY_SLUG = new Map(
   COMPETITIONS.map((competition) => [competition.slug, competition]),
 );
 
+function disabledOverviewResult(unavailable: boolean): AllUpcomingFixturesResult {
+  return {
+    fixtures: [],
+    lastSyncedAt: null,
+    lastDataReceivedAt: null,
+    syncedCompetitionCount: 0,
+    providers: [],
+    attribution: null,
+    readState: "disabled",
+    noStore: true,
+    unavailable,
+  };
+}
+
 export async function listAllUpcomingFixtures(
   limit = 200,
 ): Promise<AllUpcomingFixturesResult> {
   try {
     const reads = await deployedReads();
     if (reads && !reads.matches) {
-      return {
-        fixtures: [],
-        lastSyncedAt: null,
-        lastDataReceivedAt: null,
-        syncedCompetitionCount: 0,
-        providers: [],
-        attribution: null,
-        readState: "disabled",
-        unavailable: true,
-      };
+      return disabledOverviewResult(true);
     }
     if (reads && reads.allowedMatchProviders.length === 0) {
-      return {
-        fixtures: [],
-        lastSyncedAt: null,
-        lastDataReceivedAt: null,
-        syncedCompetitionCount: 0,
-        providers: [],
-        attribution: null,
-        readState: "disabled",
-        unavailable: false,
-      };
+      return disabledOverviewResult(false);
     }
     const database = await getD1();
     const now = new Date();
@@ -294,18 +324,11 @@ export async function listAllUpcomingFixtures(
       reads && reads.allowedMatchProviders.length === 1
         ? reads.allowedMatchProviders[0]
         : null;
-    if (reads?.stage === "production" && singleProvider) {
+    const enforceProductionRevocation =
+      reads?.stage === "production" && singleProvider !== null;
+    if (enforceProductionRevocation) {
       if (await isProviderRevokedInD1(database, singleProvider, nowIso)) {
-        return {
-          fixtures: [],
-          lastSyncedAt: null,
-          lastDataReceivedAt: null,
-          syncedCompetitionCount: 0,
-          providers: [],
-          attribution: null,
-          readState: "disabled",
-          unavailable: false,
-        };
+        return disabledOverviewResult(false);
       }
     }
     const disruptionCutoff = new Date(
@@ -313,8 +336,17 @@ export async function listAllUpcomingFixtures(
     ).toISOString();
     const safeLimit = Math.max(1, Math.min(300, Math.trunc(limit)));
     const providerClause = singleProvider ? "AND f.primary_provider = ?" : "";
+    const revocationClause = enforceProductionRevocation
+      ? `AND NOT EXISTS (
+          SELECT 1 FROM pipeline_leases
+          WHERE lease_name = ? AND (expires_at IS NULL OR expires_at > ?)
+        )`
+      : "";
     const overviewBindings: Array<string | number> = [disruptionCutoff, nowIso];
     if (singleProvider) overviewBindings.push(singleProvider);
+    if (enforceProductionRevocation) {
+      overviewBindings.push(revocationLeaseName(singleProvider), nowIso);
+    }
     overviewBindings.push(safeLimit);
 
     const rows = (await database.prepare(`
@@ -341,6 +373,7 @@ export async function listAllUpcomingFixtures(
           OR f.status IN ('postponed','cancelled','suspended')
         )
         ${providerClause}
+        ${revocationClause}
       ORDER BY f.kickoff_at ASC, c.display_order ASC, f.fixture_id ASC
       LIMIT ?
     `).bind(...overviewBindings).all<OverviewFixtureRow>()).results ?? [];
@@ -362,6 +395,13 @@ export async function listAllUpcomingFixtures(
       failed_count: number | null;
     }>();
 
+    if (
+      enforceProductionRevocation &&
+      !(await isProductionProviderStillAuthorized(database, singleProvider))
+    ) {
+      return disabledOverviewResult(false);
+    }
+
     const crestAllowed = reads ? reads.footballDataCrestAllowed : false;
     const providers = [...new Set(rows.map((row) => row.primary_provider))].sort() as FixtureProvider[];
     const attribution = providers.includes("football_data")
@@ -373,6 +413,10 @@ export async function listAllUpcomingFixtures(
       Number(syncSummary?.failed_count ?? 0) > 0
         ? "error"
         : "ready";
+    const noStore =
+      readState !== "ready" ||
+      singleProvider === "football_data" ||
+      providers.includes("football_data");
 
     const fixtures: PublicOverviewFixture[] = rows.map((row) => {
       const catalogComp = COMPETITION_BY_SLUG.get(row.competition_slug);
@@ -412,6 +456,7 @@ export async function listAllUpcomingFixtures(
       providers,
       attribution,
       readState,
+      noStore,
       unavailable: false,
     };
   } catch {
@@ -423,6 +468,7 @@ export async function listAllUpcomingFixtures(
       providers: [],
       attribution: null,
       readState: "error",
+      noStore: true,
       unavailable: true,
     };
   }
@@ -441,34 +487,53 @@ export async function listSyncedTeams(
       return { teams: [], readState: "disabled", unavailable: false };
     }
     const database = await getD1();
+    const nowIso = new Date().toISOString();
     const singleProvider =
       reads && reads.allowedMatchProviders.length === 1
         ? reads.allowedMatchProviders[0]
         : null;
-    if (reads?.stage === "production" && singleProvider) {
-      if (await isProviderRevokedInD1(database, singleProvider, new Date().toISOString())) {
+    const enforceProductionRevocation =
+      reads?.stage === "production" && singleProvider !== null;
+    if (enforceProductionRevocation) {
+      if (await isProviderRevokedInD1(database, singleProvider, nowIso)) {
         return { teams: [], readState: "disabled", unavailable: false };
       }
     }
     const safeLimit = Math.max(1, Math.min(400, Math.trunc(limit)));
-    const whereProvider =
-      singleProvider === "football_data"
-        ? "WHERE football_data_id IS NOT NULL"
-        : singleProvider === "api_football"
-          ? "WHERE api_football_id IS NOT NULL"
-          : "";
+    const conditions: string[] = [];
+    const teamBindings: Array<string | number> = [];
+    if (singleProvider === "football_data") {
+      conditions.push("football_data_id IS NOT NULL");
+    } else if (singleProvider === "api_football") {
+      conditions.push("api_football_id IS NOT NULL");
+    }
+    if (enforceProductionRevocation) {
+      conditions.push(
+        "NOT EXISTS (SELECT 1 FROM pipeline_leases WHERE lease_name = ? AND (expires_at IS NULL OR expires_at > ?))",
+      );
+      teamBindings.push(revocationLeaseName(singleProvider), nowIso);
+    }
+    teamBindings.push(safeLimit);
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const rows = (await database.prepare(`
       SELECT team_id, canonical_key, name, name_zh
       FROM teams
-      ${whereProvider}
+      ${whereClause}
       ORDER BY CASE WHEN name_zh IS NOT NULL THEN 0 ELSE 1 END, name ASC
       LIMIT ?
-    `).bind(safeLimit).all<{
+    `).bind(...teamBindings).all<{
       team_id: string;
       canonical_key: string;
       name: string;
       name_zh: string | null;
     }>()).results ?? [];
+
+    if (
+      enforceProductionRevocation &&
+      !(await isProductionProviderStillAuthorized(database, singleProvider))
+    ) {
+      return { teams: [], readState: "disabled", unavailable: false };
+    }
 
     const fixtureStats = new Map<string, { count: number; slugs: Set<string> }>();
     if (upcomingFixtures) {
