@@ -77,9 +77,11 @@ export default async function SearchPage({
 
   const scopeNotes: string[] = [
     `內建 ${result.scope.competitionsTotal} 項聯賽與賽事目錄`,
-    result.scope.matchesUnavailable
-      ? "賽程與已同步球隊資料暫時無法連線（僅提供內建對照）"
-      : `現有已同步未來賽事 ${result.scope.fixturesScanned} 場與球隊 ${result.scope.teamsScanned} 支`,
+    result.scope.matchesReadState === "disabled"
+      ? "動態賽程功能尚未啟用（僅提供內建聯賽與球隊對照）"
+      : result.scope.matchesUnavailable || result.scope.matchesReadState === "error"
+        ? "賽程與已同步球隊資料暫時無法連線（僅提供內建對照）"
+        : `現有已同步未來賽事 ${result.scope.fixturesScanned} 場與球隊 ${result.scope.teamsScanned} 支`,
     result.scope.newsUnavailable
       ? "已發布新聞資料暫時無法連線"
       : `最新 ${result.scope.newsScanned} 則已發布新聞`,
@@ -338,6 +340,19 @@ export default async function SearchPage({
                         前往完整比賽中心 →
                       </Link>
                     </div>
+                    {result.scope.matchesLastUpdatedAt ||
+                    result.scope.matchesAttribution ? (
+                      <p className="match-attribution">
+                        {result.scope.matchesLastUpdatedAt
+                          ? `最後更新：${formatTaipeiDateTime(result.scope.matchesLastUpdatedAt)}（台灣時間）`
+                          : null}
+                        {result.scope.matchesLastUpdatedAt &&
+                        result.scope.matchesAttribution
+                          ? " · "
+                          : null}
+                        {result.scope.matchesAttribution}
+                      </p>
+                    ) : null}
                     <div className="match-grid">
                       {result.fixtures.map((fixture) => (
                         <OverviewMatchCard key={fixture.id} fixture={fixture} />

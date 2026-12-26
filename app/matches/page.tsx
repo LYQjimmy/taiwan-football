@@ -116,6 +116,8 @@ export default async function MatchesPage({
         <MatchCentreBoard
           fixtures={result.fixtures}
           unavailable={result.unavailable}
+          readState={result.readState}
+          attribution={result.attribution}
           todayKey={todayKey}
           lastSyncedAt={result.lastSyncedAt}
           lastDataReceivedAt={result.lastDataReceivedAt}

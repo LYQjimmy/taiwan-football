@@ -169,24 +169,34 @@ export default async function CompetitionMatchesPage({
   const lastDataReceived = result.lastDataReceivedAt
     ? formatTaipeiSync(result.lastDataReceivedAt)
     : null;
-  const emptyTitle = result.unavailable
-    ? "賽程資料暫時無法載入"
-    : hasActiveDateFilter && result.fixtures.length > 0
-      ? activeRange === "today"
-        ? `今日（${formatTaipeiDateHeading(todayKey)}）沒有${competition.shortName}賽事`
-        : activeRange === "date" && selectedDate
-          ? `${formatTaipeiDateHeading(selectedDate)} 沒有${competition.shortName}賽事`
-          : `未來 7 天內沒有${competition.shortName}賽事`
-      : result.lastSyncedAt === null
-        ? "尚未同步"
-        : "目前尚未有未來賽程";
-  const emptyBody = result.unavailable
-    ? "既有網站其他內容仍可正常使用，請稍後再試。"
-    : hasActiveDateFilter && result.fixtures.length > 0
-      ? `目前共收錄 ${result.fixtures.length} 場未來賽程，請切換為全部未來賽程查看。`
-      : result.lastSyncedAt === null
-        ? "此賽事尚未完成首次完整同步，請先查看主辦單位的公告。"
-        : "上次同步未取得未來場次，請以主辦單位公布的賽程為準。";
+  const emptyTitle =
+    result.readState === "disabled"
+      ? "賽程功能尚未啟用"
+      : result.unavailable
+        ? "賽程資料暫時無法載入"
+        : result.readState === "error"
+          ? "賽程同步失敗或資料異常"
+          : hasActiveDateFilter && result.fixtures.length > 0
+            ? activeRange === "today"
+              ? `今日（${formatTaipeiDateHeading(todayKey)}）沒有${competition.shortName}賽事`
+              : activeRange === "date" && selectedDate
+                ? `${formatTaipeiDateHeading(selectedDate)} 沒有${competition.shortName}賽事`
+                : `未來 7 天內沒有${competition.shortName}賽事`
+            : result.lastSyncedAt === null
+              ? "尚未同步"
+              : "目前尚未有未來賽程";
+  const emptyBody =
+    result.readState === "disabled"
+      ? "目前為賽制指南模式，動態賽程同步尚未開放；你仍可瀏覽賽事導讀與其他靜態內容。"
+      : result.unavailable
+        ? "既有網站其他內容仍可正常使用，請稍後再試。"
+        : result.readState === "error"
+          ? "最近一次賽程同步未成功，目前暫無可顯示場次；既有網站其他內容仍可正常使用，請稍後再試。"
+          : hasActiveDateFilter && result.fixtures.length > 0
+            ? `目前共收錄 ${result.fixtures.length} 場未來賽程，請切換為全部未來賽程查看。`
+            : result.lastSyncedAt === null
+              ? "此賽事尚未完成首次完整同步，請先查看主辦單位的公告。"
+              : "上次同步未取得未來場次，請以主辦單位公布的賽程為準。";
 
   return (
     <main>
@@ -229,10 +239,11 @@ export default async function CompetitionMatchesPage({
             <p className="eyebrow eyebrow--dark">UPCOMING FIXTURES</p>
             <h2>即將進行</h2>
           </div>
-          {result.unavailable ? null : (
+          {result.unavailable || result.readState === "disabled" ? null : (
             <div className="match-list-meta">
               <p>{lastSynced ? `完整同步：${lastSynced}` : "完整同步：尚未同步"}</p>
               {lastDataReceived ? <p>資料更新：{lastDataReceived}</p> : null}
+              {result.attribution ? <p className="match-attribution">{result.attribution}</p> : null}
               {stale ? <p>距上次完整同步已超過 24 小時，請以主辦單位公告為準。</p> : null}
               {!lastSynced && result.fixtures.length > 0 ? <p>僅有部分資料，賽程可能不完整。</p> : null}
             </div>

@@ -11,6 +11,7 @@ import { assessPublishedArticleIntelligence } from "../lib/news/intelligence/pre
 import { COMPETITIONS } from "../lib/matches/catalog";
 import {
   formatTaipeiDateHeading,
+  formatTaipeiDateTime,
   taipeiDateKey,
 } from "../lib/matches/normalize";
 import { evaluateMatchFreshness } from "../lib/matches/freshness";
@@ -136,6 +137,8 @@ export default async function Home() {
     Date.now(),
   );
   const todayLabel = formatTaipeiDateHeading(todayKey);
+  const matchesLastUpdatedAt =
+    matchesResult.lastDataReceivedAt ?? matchesResult.lastSyncedAt;
   const todayFixtures = matchesResult.fixtures.filter(
     (fixture) => taipeiDateKey(fixture.kickoffAt) === todayKey,
   );
@@ -229,10 +232,23 @@ export default async function Home() {
                     : "近期即將開踢"}
                 </h2>
                 {!matchesResult.unavailable &&
+                matchesResult.readState === "ready" &&
                 previewFixtures.length > 0 &&
                 matchesFreshness.hintZh ? (
                   <p className="freshness-hint" role="note">
                     {matchesFreshness.hintZh}
+                  </p>
+                ) : null}
+                {!matchesResult.unavailable &&
+                matchesResult.readState === "ready" &&
+                previewFixtures.length > 0 &&
+                (matchesLastUpdatedAt || matchesResult.attribution) ? (
+                  <p className="match-attribution">
+                    {matchesLastUpdatedAt
+                      ? `最後更新：${formatTaipeiDateTime(matchesLastUpdatedAt)}（台灣時間）`
+                      : null}
+                    {matchesLastUpdatedAt && matchesResult.attribution ? " · " : null}
+                    {matchesResult.attribution}
                   </p>
                 ) : null}
               </div>
@@ -246,15 +262,40 @@ export default async function Home() {
               </div>
             </div>
 
-            {matchesResult.unavailable ? (
+            {matchesResult.readState === "disabled" ? (
+              <div className="match-empty match-empty--compact">
+                <strong>賽程功能尚未啟用</strong>
+                <p>目前為賽制指南模式，動態賽程同步尚未開放；你仍可瀏覽五大聯賽與 13 項賽事介紹、使用全站搜尋與 My Football 本機收藏。</p>
+                <div className="empty-actions">
+                  <Link className="btn-secondary" href="/matches">
+                    瀏覽比賽中心
+                  </Link>
+                  <Link className="btn-secondary" href="/my-football">
+                    設定 My Football
+                  </Link>
+                </div>
+              </div>
+            ) : matchesResult.unavailable || matchesResult.readState === "error" ? (
               <div className="match-empty match-empty--compact" role="alert">
-                <strong>賽程資料暫時無法載入</strong>
+                <strong>
+                  {matchesResult.unavailable
+                    ? "賽程資料暫時無法載入"
+                    : "賽程同步失敗或資料異常"}
+                </strong>
                 <p>你可以先瀏覽下方熱門聯賽入口、轉會新聞或入坑指南，稍後再重新整理。</p>
               </div>
             ) : previewFixtures.length === 0 ? (
               <div className="match-empty match-empty--compact">
-                <strong>目前尚未有已同步的近期賽事</strong>
-                <p>前往比賽中心查看 13 項賽事專頁，或先在 My Football 收藏你關注的聯賽與球隊。</p>
+                <strong>
+                  {matchesResult.lastSyncedAt !== null
+                    ? "此區間目前沒有排定賽事"
+                    : "目前尚未有已同步的近期賽事"}
+                </strong>
+                <p>
+                  {matchesResult.lastSyncedAt !== null
+                    ? "已完成賽程同步，目前查無近期排定場次；你可以前往比賽中心查看全部 13 項賽事專頁，或先在 My Football 管理收藏。"
+                    : "前往比賽中心查看 13 項賽事專頁，或先在 My Football 收藏你關注的聯賽與球隊。"}
+                </p>
                 <div className="empty-actions">
                   <Link className="btn-secondary" href="/matches">
                     瀏覽比賽中心

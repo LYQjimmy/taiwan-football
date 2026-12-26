@@ -15,6 +15,7 @@ import {
 } from "../../lib/matches/normalize";
 import { KNOWN_TEAMS } from "../../lib/matches/team-names";
 import type {
+  MatchReadState,
   PublicOverviewFixture,
   PublicTeamSummary,
 } from "../../lib/matches/types";
@@ -34,6 +35,9 @@ type MyFootballClientProps = {
   newsIntelligence?: Record<string, ArticleIntelligenceSummary>;
   todayKey: string;
   matchesUnavailable: boolean;
+  matchesReadState?: MatchReadState;
+  matchesAttribution?: string | null;
+  matchesLastUpdatedAt?: string | null;
   newsUnavailable: boolean;
 };
 
@@ -46,8 +50,13 @@ export function MyFootballClient({
   newsIntelligence,
   todayKey,
   matchesUnavailable,
+  matchesReadState,
+  matchesAttribution = null,
+  matchesLastUpdatedAt = null,
   newsUnavailable,
 }: MyFootballClientProps) {
+  const effectiveMatchesState: MatchReadState =
+    matchesReadState ?? (matchesUnavailable ? "error" : "ready");
   const { favorites, toggleCompetition, toggleTeam, clearAll, totalCount } =
     useFavorites();
   const [range, setRange] = useState<MyScheduleRange>("all");
@@ -224,7 +233,11 @@ export function MyFootballClient({
         </div>
         <div className="stat-box">
           <span>近期相關賽事</span>
-          <strong>{matchesUnavailable ? "—" : matchedFixtures.length}</strong>
+          <strong>
+            {matchesUnavailable || effectiveMatchesState !== "ready"
+              ? "—"
+              : matchedFixtures.length}
+          </strong>
         </div>
         <div className="stat-box stat-box--note">
           <span>資料儲存方式</span>
@@ -270,8 +283,20 @@ export function MyFootballClient({
           <div>
             <p className="eyebrow eyebrow--dark">PERSONAL FIXTURES</p>
             <h2 id="my-fixtures-heading">收藏球隊與聯賽的近期賽事</h2>
+            {effectiveMatchesState === "ready" &&
+            !matchesUnavailable &&
+            fixtures.length > 0 &&
+            (matchesLastUpdatedAt || matchesAttribution) ? (
+              <p className="match-attribution">
+                {matchesLastUpdatedAt
+                  ? `最後更新：${formatTaipeiDateTime(matchesLastUpdatedAt)}（台灣時間）`
+                  : null}
+                {matchesLastUpdatedAt && matchesAttribution ? " · " : null}
+                {matchesAttribution}
+              </p>
+            ) : null}
           </div>
-          {totalCount > 0 && !matchesUnavailable ? (
+          {totalCount > 0 && !matchesUnavailable && effectiveMatchesState === "ready" ? (
             <div className="schedule-tabs" role="tablist" aria-label="篩選我的賽事時間">
               <button
                 type="button"
@@ -327,9 +352,20 @@ export function MyFootballClient({
               </Link>
             </div>
           </div>
-        ) : matchesUnavailable ? (
+        ) : effectiveMatchesState === "disabled" ? (
+          <div className="match-empty">
+            <strong>賽程功能尚未啟用</strong>
+            <p>
+              目前為賽制指南模式，動態賽程同步尚未開放；你的收藏偏好仍安全保存於瀏覽器本機，待動態賽程啟用後即可在此顯示。
+            </p>
+          </div>
+        ) : matchesUnavailable || effectiveMatchesState === "error" ? (
           <div className="match-empty" role="alert">
-            <strong>賽程資料暫時無法載入</strong>
+            <strong>
+              {matchesUnavailable
+                ? "賽程資料暫時無法載入"
+                : "賽程同步失敗或資料異常"}
+            </strong>
             <p>
               你的收藏偏好仍安全保存於瀏覽器本機，待賽程服務恢復後重新整理即可顯示。
             </p>

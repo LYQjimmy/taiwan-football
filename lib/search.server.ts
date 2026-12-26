@@ -2,7 +2,11 @@ import "server-only";
 
 import { COMPETITIONS, type Competition } from "./matches/catalog";
 import { listAllUpcomingFixtures, listSyncedTeams } from "./matches/public.server";
-import type { PublicOverviewFixture, PublicTeamSummary } from "./matches/types";
+import type {
+  MatchReadState,
+  PublicOverviewFixture,
+  PublicTeamSummary,
+} from "./matches/types";
 import {
   listPublishedNewsWithIntelligence,
   type PublicNewsArticle,
@@ -21,6 +25,9 @@ export type SiteSearchScope = {
   fixturesScanned: number;
   teamsScanned: number;
   newsScanned: number;
+  matchesReadState: MatchReadState;
+  matchesAttribution: string | null;
+  matchesLastUpdatedAt: string | null;
   matchesUnavailable: boolean;
   newsUnavailable: boolean;
 };
@@ -83,15 +90,20 @@ export async function runSiteSearch(
       })),
   ]);
 
-  const syncedTeamsResult = fixturesResult.unavailable
-    ? { teams: [] as PublicTeamSummary[], unavailable: true }
-    : await listSyncedTeams(fixturesResult.fixtures, 250);
+  const syncedTeamsResult =
+    fixturesResult.unavailable || fixturesResult.readState === "disabled"
+      ? { teams: [] as PublicTeamSummary[], unavailable: fixturesResult.unavailable }
+      : await listSyncedTeams(fixturesResult.fixtures, 250);
 
   const scope: SiteSearchScope = {
     competitionsTotal: COMPETITIONS.length,
     fixturesScanned: fixturesResult.fixtures.length,
     teamsScanned: syncedTeamsResult.teams.length,
     newsScanned: newsResult.articles.length,
+    matchesReadState: fixturesResult.readState,
+    matchesAttribution: fixturesResult.attribution,
+    matchesLastUpdatedAt:
+      fixturesResult.lastDataReceivedAt ?? fixturesResult.lastSyncedAt,
     matchesUnavailable: fixturesResult.unavailable,
     newsUnavailable: newsResult.unavailable,
   };

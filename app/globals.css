@@ -346,6 +346,7 @@ h2 { margin: 0 0 clamp(2.5rem, 5vw, 4.5rem); font-size: clamp(2.15rem, 5vw, 4.25
 .match-list-meta { display: flex; flex-direction: column; align-items: flex-end; gap: .25rem; margin-bottom: .5rem; color: var(--muted); font-size: .8rem; }
 .match-list-meta p { margin: 0; }
 .freshness-hint { margin: .45rem 0 0; color: #70591b; background: #efe8cf; padding: .35rem .65rem; font-size: .82rem; font-weight: 700; display: inline-block; }
+.match-attribution { margin: .35rem 0 0; color: var(--muted); font-size: .78rem; }
 .match-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 1px solid var(--ink); }
 .match-card { min-width: 0; min-height: 10rem; display: grid; grid-template-columns: minmax(0, 1fr) minmax(7.6rem, 34%); align-items: center; gap: clamp(1rem, 2.6vw, 2rem); padding: clamp(1.5rem, 3vw, 2rem); border-bottom: 1px solid var(--line); }
 .match-card:nth-child(odd) { border-right: 1px solid var(--line); }
