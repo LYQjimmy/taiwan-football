@@ -18,6 +18,7 @@ const steps=[
   ['offline-ops-snapshot',['scripts/mvp/operations.mjs']],
   ['matches-test-tooling',['--test','tests/matches/tools/defect-classifier.test.mjs']],
   ['matches-acceptance-miniflare',['--test','tests/matches/acceptance/miniflare-d1-acceptance.test.mjs']],
+  ['production-p0-artifact',['scripts/mvp/production.mjs','build']],
 ];
 const results=[];
 for(const [name,args] of steps){
