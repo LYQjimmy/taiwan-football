@@ -7,6 +7,7 @@ import {
   SITE_NAME,
 } from "../lib/seo";
 import { listPublishedNews } from "../lib/news/public.server";
+import { assessPublishedArticleIntelligence } from "../lib/news/intelligence/presentation";
 import { COMPETITIONS } from "../lib/matches/catalog";
 import {
   formatTaipeiDateHeading,
@@ -298,6 +299,7 @@ export default async function Home() {
                       outcome && outcome !== "pending"
                         ? outcome
                         : item.transfer?.status;
+                    const intel = assessPublishedArticleIntelligence(item);
                     return (
                       <li key={item.id} className="home-news-item">
                         <div className="home-news-item__meta">
@@ -307,6 +309,9 @@ export default async function Home() {
                               : item.category === "personnel"
                                 ? "人事"
                                 : "重大新聞"}
+                          </span>
+                          <span className={`credibility-badge credibility-badge--${intel.grade}`}>
+                            {intel.gradeLabelZh}
                           </span>
                           {status ? (
                             <span className={`status status--${status}`}>
@@ -321,7 +326,7 @@ export default async function Home() {
                           {item.title}
                         </Link>
                         <small>
-                          {item.sources.map((s) => s.name).join("、")} · 台灣時間{" "}
+                          {item.sources.map((s) => s.name).join("、")}（{intel.sourceCountBadgeZh}） · 台灣時間{" "}
                           <time dateTime={item.updated_at}>
                             {updated.format(new Date(item.updated_at))}
                           </time>{" "}

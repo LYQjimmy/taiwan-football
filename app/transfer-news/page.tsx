@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { listPublishedNews, type PublicNewsArticle } from "../../lib/news/public.server";
+import { assessPublishedArticleIntelligence } from "../../lib/news/intelligence/presentation";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
 import SiteNav from "../SiteNav";
 
@@ -34,16 +35,18 @@ function date(value: string) {
 function NewsCard({ article }: { article: PublicNewsArticle }) {
   const outcome = article.transfer?.outcome;
   const status = outcome && outcome !== "pending" ? outcome : article.transfer?.status;
+  const intel = assessPublishedArticleIntelligence(article);
   return (
     <article className="news-card">
       <div className="news-card__meta">
         <span>{article.category === "transfer" ? "轉會" : article.category === "personnel" ? "人事" : "重大新聞"}</span>
+        <span className={`credibility-badge credibility-badge--${intel.grade}`}>{intel.gradeLabelZh}</span>
         <time dateTime={article.published_at}>{date(article.published_at)}</time>
       </div>
       <h2><Link href={`/transfer-news/${article.id}`}>{article.title}</Link></h2>
       <p>{article.summary}</p>
       <div className="news-card__footer">
-        <span>來源：{article.sources.map((source) => source.name).join("、") || article.source}</span>
+        <span>來源：{article.sources.map((source) => source.name).join("、") || article.source}（{intel.sourceCountBadgeZh}）</span>
         {status ? <strong className={`status status--${status}`}>{statusLabels[status] ?? status}</strong> : null}
       </div>
     </article>
@@ -59,6 +62,7 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
   const day = field("day");
   const category = field("category");
   const league = field("league");
+  const credibility = field("credibility");
   let articles: PublicNewsArticle[] = [];
   let unavailable = false;
   try {
@@ -74,6 +78,7 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
     (!day || taipei.format(new Date(a.published_at)) === day) &&
     (!category || category === a.category) &&
     (!league || a.competitions.includes(league)) &&
+    (!credibility || assessPublishedArticleIntelligence(a).grade === credibility) &&
     (!term || [a.title, a.summary, ...a.clubs, ...a.players, ...a.competitions].some(text => normalize(text).includes(term)))
   );
   return (
@@ -104,6 +109,14 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
               <option value="">全部賽事</option>
               {leagues.map(name => <option key={name} value={name}>{name}</option>)}
               {league && !leagues.includes(league) && <option value={league}>已不在清單的賽事</option>}
+            </select></label>
+            <label>可信度分級<select name="credibility" defaultValue={credibility}>
+              <option value="">全部等級</option>
+              <option value="official_confirmed">官方確認</option>
+              <option value="high_credibility">高可信度</option>
+              <option value="credible">具可信度</option>
+              <option value="unverified">尚待證實</option>
+              <option value="disputed">存疑</option>
             </select></label>
             <button type="submit">搜尋</button>
             <a href="/transfer-news#latest-news">清除篩選</a>

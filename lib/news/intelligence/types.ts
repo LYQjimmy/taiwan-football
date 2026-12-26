@@ -1,0 +1,277 @@
+export type NewsProviderKind =
+  | "official_website"
+  | "rss"
+  | "licensed_api"
+  | "meta"
+  | "ai_search";
+
+export type SourceReliabilityTier =
+  | "official"
+  | "tier_1_media"
+  | "tier_2_media"
+  | "aggregator"
+  | "ai_discovery";
+
+export type AuthorizationScope =
+  | "none"
+  | "metadata_only"
+  | "summary_with_attribution"
+  | "full_syndication";
+
+export type SourceStatus =
+  | "disabled"
+  | "candidate"
+  | "active"
+  | "suspended"
+  | "revoked"
+  | "prohibited";
+
+export type CredibilityGrade =
+  | "official_confirmed"
+  | "high_credibility"
+  | "credible"
+  | "unverified"
+  | "disputed";
+
+export type TransferTimelineStage =
+  | "rumour"
+  | "interest"
+  | "contact"
+  | "negotiations"
+  | "bid"
+  | "agreement"
+  | "medical"
+  | "official"
+  | "completed"
+  | "collapsed"
+  | "cancelled"
+  | "staying";
+
+export type ClaimStance = "confirm" | "report" | "deny";
+
+export type SourceRegistryEntry = {
+  sourceId: string;
+  displayName: string;
+  displayNameZh: string;
+  providerKind: NewsProviderKind;
+  reliabilityTier: SourceReliabilityTier;
+  authorizationScope: AuthorizationScope;
+  /** PR #31-style strict grant reference ([A-Za-z0-9_-]{6,80}) required for active ingestion/publishing. */
+  grantRef: string | null;
+  /** Canonical UTC ISO-8601 timestamp with milliseconds (fail-closed if malformed or expired). */
+  expiresAt: string | null;
+  /** All new providers default to false until explicitly approved by operators. */
+  enabled: boolean;
+  status: SourceStatus;
+  /** Hard blocklist flag (e.g. fabriziorom remains strictly prohibited). */
+  prohibited: boolean;
+  /** Allowed HTTPS hostnames for verified original source links. */
+  allowedDomains: readonly string[];
+  /** True for aggregators or AI search layers that commonly syndicate/repost upstream reports. */
+  isSyndicationRisk: boolean;
+  notesZh: string;
+};
+
+export type SourceAuthorizationCheck = {
+  allowed: boolean;
+  canIngest: boolean;
+  canAutoPublish: boolean;
+  reason:
+    | "ok"
+    | "source_unknown"
+    | "source_prohibited"
+    | "source_disabled"
+    | "source_revoked_or_suspended"
+    | "authorization_scope_none"
+    | "grant_partial_or_missing"
+    | "grant_ref_invalid"
+    | "grant_expiry_invalid"
+    | "grant_expired";
+};
+
+export type RawNewsClaim = {
+  fromClub?: string | null;
+  toClub?: string | null;
+  stage?: TransferTimelineStage | null;
+  stance: ClaimStance;
+  feeText?: string | null;
+  summaryFactZh?: string | null;
+};
+
+export type RawNewsObservation = {
+  observationId: string;
+  sourceId: string;
+  providerKind: NewsProviderKind;
+  canonicalUrl: string;
+  publishedAt: string;
+  observedAt: string;
+  headline: string;
+  excerpt: string;
+  language: "zh-TW" | "en" | "other";
+  category: "transfer" | "personnel" | "major_news";
+  eventTopicKey: string;
+  players: readonly string[];
+  clubs: readonly string[];
+  competitions: readonly string[];
+  /** Explicit upstream provenance fields to prevent miscounting reposts as independent sources. */
+  originSourceId?: string | null;
+  citedPrimaryUrl?: string | null;
+  repostOfObservationId?: string | null;
+  grantRef?: string | null;
+  revoked?: boolean;
+  unavailable?: boolean;
+  claim: RawNewsClaim;
+};
+
+export type ProviderFetchRequest = {
+  sourceId: string;
+  query?: string;
+  sinceIso?: string;
+  limit?: number;
+};
+
+export type ProviderActivationCheck = {
+  ok: boolean;
+  reason: string;
+  missingRequirements: string[];
+};
+
+export type ProviderFetchResult =
+  | {
+      ok: true;
+      providerId: string;
+      kind: NewsProviderKind;
+      observations: RawNewsObservation[];
+      usedMock: boolean;
+    }
+  | {
+      ok: false;
+      providerId: string;
+      kind: NewsProviderKind;
+      error: string;
+      missingRequirements?: string[];
+    };
+
+export type ProviderExecutionContext = {
+  nowMs?: number;
+  env?: Record<string, string | undefined>;
+  mockPayload?: unknown;
+  /** Optional injected HTTP client for unit/integration tests only; real network calls stay disabled by default. */
+  fetchFn?: typeof fetch;
+};
+
+export interface NewsProviderAdapter {
+  readonly providerId: string;
+  readonly kind: NewsProviderKind;
+  readonly defaultEnabled: false;
+  validateActivation(
+    entry: SourceRegistryEntry,
+    env?: Record<string, string | undefined>,
+    nowMs?: number,
+  ): ProviderActivationCheck;
+  fetchCandidates(
+    request: ProviderFetchRequest,
+    entry: SourceRegistryEntry,
+    context?: ProviderExecutionContext,
+  ): Promise<ProviderFetchResult>;
+}
+
+export type VerifiedSourceLink = {
+  sourceId: string;
+  displayName: string;
+  displayNameZh: string;
+  providerKind: NewsProviderKind;
+  reliabilityTier: SourceReliabilityTier;
+  url: string;
+  publishedAt: string;
+  isPrimaryOrigin: boolean;
+  attributedToSourceId: string | null;
+};
+
+export type IndependentSourceCluster = {
+  clusterId: string;
+  originSourceId: string;
+  originDisplayName: string;
+  originReliabilityTier: SourceReliabilityTier;
+  primaryUrl: string;
+  firstPublishedAt: string;
+  latestPublishedAt: string;
+  supportingObservationIds: string[];
+  syndicatedObservationIds: string[];
+  syndicationCount: number;
+  stances: ClaimStance[];
+  stages: TransferTimelineStage[];
+  toClubs: string[];
+  authorizedForPublish: boolean;
+};
+
+export type ContradictionFinding = {
+  kind: "stance_conflict" | "club_conflict" | "outcome_conflict";
+  severity: "high" | "medium";
+  descriptionZh: string;
+  involvedClusterIds: string[];
+  involvedSourceIds: string[];
+};
+
+export type TransferTimelineEntry = {
+  observedAt: string;
+  publishedAt: string;
+  stage: TransferTimelineStage;
+  stageLabelZh: string;
+  stance: ClaimStance;
+  sourceId: string;
+  sourceDisplayName: string;
+  url: string;
+  isPrimaryOrigin: boolean;
+  contradictsEarlier: boolean;
+  noteZh: string;
+};
+
+export type CredibilityAssessment = {
+  grade: CredibilityGrade;
+  labelZh: string;
+  independentSourceCount: number;
+  totalObservationCount: number;
+  syndicationCollapsedCount: number;
+  hasOfficialConfirmation: boolean;
+  hasContradiction: boolean;
+  isSingleSource: boolean;
+  explanationZh: string;
+  cautionZh: string | null;
+};
+
+export type PublicationGateDecision = {
+  canAutoPublish: boolean;
+  requiresHumanReview: boolean;
+  blocked: boolean;
+  decision: "auto_publish_eligible" | "human_review_required" | "blocked";
+  reasons: string[];
+  explanationZh: string;
+};
+
+export type RejectedObservationRecord = {
+  observationId: string;
+  sourceId: string;
+  reason: string;
+};
+
+export type AggregatedNewsEvent = {
+  eventTopicKey: string;
+  category: "transfer" | "personnel" | "major_news";
+  titleZh: string;
+  summaryZh: string;
+  players: string[];
+  clubs: string[];
+  competitions: string[];
+  latestStage: TransferTimelineStage | null;
+  latestStageLabelZh: string | null;
+  publishedAt: string;
+  updatedAt: string;
+  credibility: CredibilityAssessment;
+  independentClusters: IndependentSourceCluster[];
+  contradictions: ContradictionFinding[];
+  timeline: TransferTimelineEntry[];
+  originalSources: VerifiedSourceLink[];
+  publicationGate: PublicationGateDecision;
+  rejectedObservations: RejectedObservationRecord[];
+};

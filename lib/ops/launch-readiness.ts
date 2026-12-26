@@ -178,7 +178,7 @@ export function evaluateLaunchReadiness(
     {
       id: "news_433_gemini_rights",
       domain: "B_NEWS_433",
-      title: "433 單來源授權、Meta Business Discovery 與 Gemini Free 硬停核准",
+      title: "多來源足球新聞情報授權、Gemini Search Grounding 條款與候選來源核准",
       localStatus: localCoreOk ? "PASS" : "FAIL",
       remoteStatus: "NOT_RUN",
       approvalStatus: approvals.news433AndGeminiFree
@@ -190,8 +190,8 @@ export function evaluateLaunchReadiness(
           ? "LOCAL_VERIFIED"
           : "PENDING_APPROVAL",
       detail: approvals.news433AndGeminiFree
-        ? "已核准 433 單來源與 Gemini Free 條款；維持 Fabrizio Romano 停用。"
-        : "待確認 433 內容授權、Meta 審查與權限、Gemini Free 免費硬停及 D1 三項授權租約（核准前維持關閉）。",
+        ? "已核准多來源新聞授權與 Gemini 費率／額度／條款；維持 Fabrizio Romano 永久禁止。"
+        : "待逐一核准官方網站／RSS／授權 API／433 候選來源之內容授權，以及 Gemini Google Search Grounding 費率、額度與使用條款（所有新增供應商預設停用，Romano 維持禁止）。",
     },
     {
       id: "admin_access_operators",

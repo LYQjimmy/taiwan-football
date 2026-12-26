@@ -12,6 +12,13 @@ import { diagnoseSyncRuns } from "../matches/diagnostics.server";
 import { evaluateMatchFreshness } from "../matches/freshness";
 import { formatTaipeiDateTime } from "../matches/normalize";
 import { modelStatus } from "../news/schedule.server";
+import {
+  AUTHORIZATION_SCOPE_LABELS_ZH,
+  DEFAULT_SOURCE_REGISTRY,
+  PROVIDER_KIND_LABELS_ZH,
+  RELIABILITY_TIER_LABELS_ZH,
+} from "../news/intelligence/registry";
+import { validateGeminiSearchGroundingConfig } from "../news/intelligence/providers";
 import { matchGrant } from "../mvp-release";
 
 const headers = {
@@ -422,6 +429,26 @@ async function snapshot(env: AdminEnv, auth: Lease) {
     "賽事寫入漂移數": driftRecords.length,
   };
 
+  const searchGrounding = validateGeminiSearchGroundingConfig(
+    env as unknown as Record<string, string | undefined>,
+  );
+  const sourceRegistry = DEFAULT_SOURCE_REGISTRY.map((entry) => ({
+    sourceId: entry.sourceId,
+    displayName: entry.displayName,
+    displayNameZh: entry.displayNameZh,
+    providerKind: entry.providerKind,
+    providerKindLabelZh: PROVIDER_KIND_LABELS_ZH[entry.providerKind],
+    reliabilityTier: entry.reliabilityTier,
+    reliabilityLabelZh: RELIABILITY_TIER_LABELS_ZH[entry.reliabilityTier],
+    authorizationScope: entry.authorizationScope,
+    authorizationLabelZh: AUTHORIZATION_SCOPE_LABELS_ZH[entry.authorizationScope],
+    enabled: entry.enabled,
+    status: entry.status,
+    prohibited: entry.prohibited,
+    expiresAt: entry.expiresAt,
+    notesZh: entry.notesZh,
+  }));
+
   return {
     stats,
     health: { level: healthLevel, alerts },
@@ -433,6 +460,13 @@ async function snapshot(env: AdminEnv, auth: Lease) {
       paused: model.paused,
       pauseReason,
       grantsValid: health?.permissions === 3,
+    },
+    sourceRegistry,
+    searchGrounding: {
+      ok: searchGrounding.ok,
+      mode: searchGrounding.mode,
+      dailyCap: searchGrounding.dailyCap,
+      missingRequirements: searchGrounding.missingRequirements,
     },
     competitions,
     syncHistory,
@@ -459,6 +493,8 @@ function dashboard(data: Awaited<ReturnType<typeof snapshot>>) {
     stats,
     health,
     geminiQuota,
+    sourceRegistry,
+    searchGrounding,
     competitions,
     syncHistory,
     auditLog,
@@ -484,6 +520,7 @@ function dashboard(data: Awaited<ReturnType<typeof snapshot>>) {
     <a href="#alerts">健康與警告</a>
     <a href="#stats">額度與監控</a>
     <a href="#review">待審事件 (${(queue.events ?? []).length})</a>
+    <a href="#sources">多來源註冊表 (${sourceRegistry.length})</a>
     <a href="#freshness">13 賽事新鮮度</a>
     <a href="#history">同步故障歷史</a>
     <a href="#audit">操作稽核</a>
@@ -542,6 +579,22 @@ function dashboard(data: Awaited<ReturnType<typeof snapshot>>) {
       )
       .join("") || '<p class="empty-note">無待處理工作</p>'
   }
+
+  <h2 id="sources">多來源新聞情報註冊表與 AI 搜尋治理</h2>
+  <article>
+    <strong>Gemini Google Search Grounding 候選狀態：</strong>
+    <span class="pill ${searchGrounding.ok ? "pill--ok" : "pill--warn"}">${searchGrounding.ok ? "前置條件已確認（仍待人工啟用）" : "預設停用（待確認費率／額度／條款）"}</span>
+    <p>所有新增供應商預設停用；AI 搜尋僅作為原始出處探索輔助，禁止虛構來源、證據或可信度。433 已轉列為候選來源之一，Fabrizio Romano 維持永久禁止。</p>
+  </article>
+  <div class="table-wrap"><table>
+    <thead><tr><th>來源</th><th>類型</th><th>可信層級</th><th>授權範圍</th><th>狀態／到期</th></tr></thead>
+    <tbody>${sourceRegistry
+      .map(
+        (s) =>
+          `<tr><td><strong>${escape(s.displayNameZh)}</strong></td><td>${escape(s.providerKindLabelZh)}</td><td>${escape(s.reliabilityLabelZh)}</td><td>${escape(s.authorizationLabelZh)}</td><td><span class="pill ${s.prohibited ? "pill--halt" : s.enabled ? "pill--ok" : ""}">${s.prohibited ? "永久禁止" : s.enabled ? "已啟用" : "預設停用（候選）"}</span>${s.expiresAt ? ` · ${escape(stampDual(s.expiresAt))}` : ""}</td></tr>`,
+      )
+      .join("")}</tbody>
+  </table></div>
 
   <h2 id="freshness">13 項賽事新鮮度監控</h2>
   <div class="table-wrap"><table>
