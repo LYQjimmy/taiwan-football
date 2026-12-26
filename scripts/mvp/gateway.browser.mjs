@@ -67,11 +67,19 @@ test("native HTTPS Chromium form: reproduce null Origin; fixed login succeeds wi
         assert.equal(initial.status(),scenario.initial);
         assert.equal(initial.headers()["referrer-policy"],scenario.old?"no-referrer":"same-origin");
         await page.getByLabel("測試憑證").fill(token);
-        const [post]=await Promise.all([
-          page.waitForResponse(r=>new URL(r.url()).pathname==="/__gw/login"&&r.request().method()==="POST"),
-          page.getByRole("button",{name:"登入",exact:true}).click(),
-        ]);
-        assert.equal(post.status(),scenario.old?404:303);
+        const button=page.getByRole("button",{name:"登入",exact:true});
+        if(scenario.old){
+          // Chromium may render its own error page for a bodyless 404. The
+          // HTTPS server records the real POST even when navigation fails.
+          await button.click({noWaitAfter:true});
+          for(let i=0;posts.length===0&&i<100;i++)await new Promise(r=>setTimeout(r,50));
+        }else{
+          const [post]=await Promise.all([
+            page.waitForResponse(r=>new URL(r.url()).pathname==="/__gw/login"&&r.request().method()==="POST"),
+            button.click(),
+          ]);
+          assert.equal(post.status(),303);
+        }
         assert.deepEqual(posts.splice(0),[{origin:scenario.old?"null":local.origin,status:scenario.old?404:303,site:"same-origin"}]);
         if(scenario.old){
           assert.equal(calls.length,0);
@@ -82,7 +90,7 @@ test("native HTTPS Chromium form: reproduce null Origin; fixed login succeeds wi
           const cookie=(await context.cookies()).find(c=>c.name==="__Host-tf_stage");
           assert.ok(cookie);assert.equal(cookie.secure,true);assert.equal(cookie.httpOnly,true);assert.equal(cookie.sameSite,"Strict");
           assert.deepEqual(calls.splice(0),[{path:"/",hasCookie:false}]);
-          assert.equal((await page.goto(local.origin+"/admin")).status(),404);
+          assert.equal((await context.request.get(local.origin+"/admin",{maxRedirects:0})).status(),404);
           assert.equal(calls.length,0);
         }
       } finally {await context.close();}
