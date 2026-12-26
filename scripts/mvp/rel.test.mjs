@@ -155,10 +155,10 @@ test("433 schedule uses only the binding, cannot bypass grants, consumes a slot 
   assert.deepEqual((await db.prepare("PRAGMA foreign_key_check").all()).results,[]);
 });
 
-for(const failure of ["meta","quota","redirect","day","minute","permission","disabled"]) test("433 fail closed · "+failure,async t=>{
+for(const failure of ["meta","quota","redirect","day","shared-day","minute","permission","disabled"]) test("433 fail closed · "+failure,async t=>{
   const calls=[];
   const app=await site({...config,...({
-    day:{REL_GEMINI_DAY_LIMIT:"1"},minute:{REL_GEMINI_RPM:"1"},
+    day:{REL_GEMINI_DAY_LIMIT:"1"}, "shared-day":{GEMINI_SEARCH_DAILY_CAP:"1"}, minute:{REL_GEMINI_RPM:"1"},
     permission:{REL_META_PERMISSION:""},disabled:{REL_NEWS_SYNC:""},
   }[failure])},"dist",false,fixture(calls,failure));
   t.after(()=>app.close());
