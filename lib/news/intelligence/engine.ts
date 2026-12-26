@@ -66,6 +66,40 @@ const ATTRIBUTION_PATTERNS: readonly RegExp[] = [
   /(?:據|引述|轉述|來源[:：])\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff .'-]{1,30})(?:報導|指出|消息|稱)?/,
 ];
 
+const REPORTER_PATTERNS: readonly RegExp[] = [
+  /\b(?:via|per|according to|citing|report(?:ed)? by)\s+(?:journalist|reporter)\s+([A-Za-z][A-Za-z .'-]{2,40})/i,
+  /\b(?:journalist|reporter)\s+([A-Za-z][A-Za-z'-]+\s+[A-Za-z][A-Za-z'-]+)\s+(?:reports?|claims?|says?|states?|understands?)\b/i,
+  /(?:據|引述|轉述)記者\s*([A-Za-z\u4e00-\u9fff][A-Za-z\u4e00-\u9fff .'-]{1,30}?)(?:報導|指出|消息|稱|$)/,
+];
+
+const UNVERIFIED_ORIGIN_RE =
+  /\b(?:sources?\s+(?:say|claim|suggest)|reports?\s+(?:say|claim|suggest)|according\s+to\s+reports?|rumou?rs?\s+(?:say|claim|suggest)|unconfirmed\s+reports?)\b|據(?:稱|傳|消息人士|外媒|媒體報導)|傳聞(?:指出|稱)/i;
+
+function extractCitedReporter(obs: RawNewsObservation): string | null {
+  if (obs.citedReporter && obs.citedReporter.trim().length >= 2) {
+    return obs.citedReporter.trim();
+  }
+  const text = `${obs.headline} ${obs.excerpt}`;
+  for (const pattern of REPORTER_PATTERNS) {
+    const m = text.match(pattern);
+    if (m?.[1] && m[1].trim().length >= 2) {
+      return m[1].trim().replace(/[.,;:!?]+$/, "");
+    }
+  }
+  return null;
+}
+
+function hasUnverifiableOrigin(
+  obs: RawNewsObservation,
+  entry: SourceRegistryEntry,
+  resolvedFromUpstream: boolean,
+): boolean {
+  if (obs.originUnverified === true) return true;
+  if (entry.reliabilityTier === "official") return false;
+  if (resolvedFromUpstream) return false;
+  return UNVERIFIED_ORIGIN_RE.test(`${obs.headline} ${obs.excerpt}`);
+}
+
 function normalizeText(value: string): string {
   return value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 }
@@ -155,8 +189,26 @@ function buildIndependentClusters(
     originEntry: SourceRegistryEntry;
     primaryUrl: string;
     isPrimary: boolean;
+    originVerified: boolean;
+    citedReporter: string | null;
   } => {
     const { obs, entry } = item;
+
+    // 0. Reporter attribution lineage: 3 media outlets citing the same journalist = 1 independent source!
+    const reporter = extractCitedReporter(obs);
+    if (reporter) {
+      const reporterKey = normalizeText(reporter);
+      return {
+        clusterKey: `reporter:${reporterKey}`,
+        originEntry: entry,
+        primaryUrl: obs.citedPrimaryUrl
+          ? normalizeUrl(obs.citedPrimaryUrl)
+          : item.normalizedUrl,
+        isPrimary: entry.providerKind !== "ai_search" && !obs.repostOfObservationId,
+        originVerified: !obs.originUnverified,
+        citedReporter: reporter,
+      };
+    }
 
     // 1. Explicit repostOfObservationId lineage
     if (obs.repostOfObservationId && byObsId.has(obs.repostOfObservationId)) {
@@ -188,6 +240,8 @@ function buildIndependentClusters(
           originEntry: matchedDomainEntry,
           primaryUrl: normCited,
           isPrimary: false,
+          originVerified: !obs.originUnverified,
+          citedReporter: null,
         };
       }
     }
@@ -204,6 +258,8 @@ function buildIndependentClusters(
             ? normalizeUrl(obs.citedPrimaryUrl)
             : item.normalizedUrl,
           isPrimary: false,
+          originVerified: !obs.originUnverified,
+          citedReporter: null,
         };
       }
     }
@@ -223,16 +279,21 @@ function buildIndependentClusters(
             ? normalizeUrl(obs.citedPrimaryUrl)
             : item.normalizedUrl,
           isPrimary: false,
+          originVerified: !obs.originUnverified,
+          citedReporter: null,
         };
       }
     }
 
     // 5. Fallback: own source cluster (still deduplicated by sourceId within the same event!)
+    const unverifiedOrigin = hasUnverifiableOrigin(obs, entry, false);
     return {
       clusterKey: `origin:${entry.sourceId}`,
       originEntry: entry,
       primaryUrl: item.normalizedUrl,
       isPrimary: entry.providerKind !== "ai_search",
+      originVerified: !unverifiedOrigin,
+      citedReporter: null,
     };
   };
 
@@ -246,8 +307,13 @@ function buildIndependentClusters(
       clusterMap.set(resolved.clusterKey, {
         clusterId: resolved.clusterKey,
         originSourceId: resolved.originEntry.sourceId,
-        originDisplayName: resolved.originEntry.displayName,
+        originDisplayName: resolved.citedReporter
+          ? `${resolved.citedReporter}（經由 ${resolved.originEntry.displayName}）`
+          : resolved.originEntry.displayName,
+        originProviderKind: resolved.originEntry.providerKind,
         originReliabilityTier: resolved.originEntry.reliabilityTier,
+        originVerified: resolved.originVerified,
+        citedReporter: resolved.citedReporter,
         primaryUrl: resolved.primaryUrl,
         firstPublishedAt: item.obs.publishedAt,
         latestPublishedAt: item.obs.publishedAt,
@@ -289,6 +355,7 @@ function buildIndependentClusters(
       if (toClub && !existing.toClubs.includes(toClub)) {
         existing.toClubs.push(toClub);
       }
+      existing.originVerified = existing.originVerified || resolved.originVerified;
       existing.authorizedForPublish =
         existing.authorizedForPublish || item.canAutoPublish;
     }
@@ -387,24 +454,31 @@ export function gradeCredibility(
     totalObservationCount - independentSourceCount,
   );
 
+  // R1-03 Rule 3: Official confirmation strictly requires verifiable first-party official_website evidence
   const officialConfirmClusters = journalisticClusters.filter(
     (c) =>
+      c.originProviderKind === "official_website" &&
       c.originReliabilityTier === "official" &&
+      c.originVerified &&
       c.supportingObservationIds.length > 0 &&
       c.stances.includes("confirm") &&
       c.stages.some((s) => s === "official" || s === "completed"),
   );
   const officialAnyClusters = journalisticClusters.filter(
     (c) =>
+      c.originProviderKind === "official_website" &&
       c.originReliabilityTier === "official" &&
+      c.originVerified &&
       c.supportingObservationIds.length > 0,
   );
-  const tier1Clusters = journalisticClusters.filter(
-    (c) => c.originReliabilityTier === "tier_1_media",
+  // R1-03 Rule 2: Clusters whose original source lineage cannot be confirmed NEVER qualify for high_credibility or credible upgrades
+  const verifiedTier1Clusters = journalisticClusters.filter(
+    (c) => c.originReliabilityTier === "tier_1_media" && c.originVerified,
   );
-  const tier2Clusters = journalisticClusters.filter(
-    (c) => c.originReliabilityTier === "tier_2_media",
+  const verifiedTier2Clusters = journalisticClusters.filter(
+    (c) => c.originReliabilityTier === "tier_2_media" && c.originVerified,
   );
+  const hasUnverifiedOrigin = journalisticClusters.some((c) => !c.originVerified);
 
   const hasOfficialConfirmation =
     officialConfirmClusters.length > 0 && contradictions.length === 0;
@@ -417,11 +491,14 @@ export function gradeCredibility(
   } else if (hasOfficialConfirmation) {
     grade = "official_confirmed";
   } else if (
-    tier1Clusters.length >= 2 ||
-    (officialAnyClusters.length >= 1 && tier1Clusters.length >= 1)
+    verifiedTier1Clusters.length >= 2 ||
+    (officialAnyClusters.length >= 1 && verifiedTier1Clusters.length >= 1)
   ) {
     grade = "high_credibility";
-  } else if (tier1Clusters.length >= 1 || tier2Clusters.length >= 2) {
+  } else if (
+    verifiedTier1Clusters.length >= 1 ||
+    verifiedTier2Clusters.length >= 2
+  ) {
     grade = "credible";
   } else {
     grade = "unverified";
@@ -438,21 +515,25 @@ export function gradeCredibility(
 
   switch (grade) {
     case "official_confirmed":
-      explanationZh = `經官方來源直接發布確認，目前彙整 ${independentSourceCount} 個獨立來源${syndicationNote}。`;
+      explanationZh = `經可驗證之第一方官方網站直接發布確認，目前彙整 ${independentSourceCount} 個獨立來源${syndicationNote}。`;
       break;
     case "high_credibility":
       explanationZh = `獲 ${independentSourceCount} 個獨立一線媒體或官方消息交叉印證且無矛盾${syndicationNote}。`;
       break;
     case "credible":
-      explanationZh = `由 ${independentSourceCount} 個獨立可信媒體來源報導，暫無相反說法${syndicationNote}。`;
+      explanationZh = `由 ${independentSourceCount} 個可追溯出處之獨立媒體來源報導，暫無相反說法${syndicationNote}。`;
       if (isSingleSource) {
         cautionZh = "目前為單一獨立來源報導，仍建議留意球會官方或第二家獨立媒體後續確認。";
+      } else if (hasUnverifiedOrigin) {
+        cautionZh = "部分報導未指明原始出處，已採保守判定，不計入高可信度交叉印證。";
       }
       break;
     case "unverified":
-      explanationZh = `目前僅見 ${independentSourceCount} 個獨立非一線來源或單一轉載／AI 探索線索${syndicationNote}，尚不足以獨立證實。`;
+      explanationZh = hasUnverifiedOrigin
+        ? `目前報導無法確認原始消息來源關係（或僅見匿名轉述），系統採保守判定為「尚待證實」${syndicationNote}。`
+        : `目前僅見 ${independentSourceCount} 個獨立非一線來源或單一轉載／AI 探索線索${syndicationNote}，尚不足以獨立證實。`;
       cautionZh =
-        "單一來源或傳聞階段，尚未獲得球會官方或一線媒體獨立確認；請勿視為定案。";
+        "單一來源、轉載或無法確認原始出處，尚未獲得球會官方或一線媒體獨立確認；請勿視為定案。";
       break;
     case "disputed":
       explanationZh = `跨來源比對發現 ${contradictions.length} 項明顯矛盾${syndicationNote}，在釐清前標示為「存疑」。`;
@@ -668,7 +749,8 @@ export function aggregateNewsIntelligence(
       isProhibitedSource(obs.headline) ||
       isProhibitedSource(obs.excerpt) ||
       (obs.originSourceId && isProhibitedSource(obs.originSourceId)) ||
-      (obs.citedPrimaryUrl && isProhibitedSource(obs.citedPrimaryUrl))
+      (obs.citedPrimaryUrl && isProhibitedSource(obs.citedPrimaryUrl)) ||
+      (obs.citedReporter && isProhibitedSource(obs.citedReporter))
     ) {
       rejected.push({
         observationId: obs.observationId,

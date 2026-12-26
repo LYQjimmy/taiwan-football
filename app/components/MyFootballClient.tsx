@@ -19,7 +19,10 @@ import type {
   PublicTeamSummary,
 } from "../../lib/matches/types";
 import type { PublicNewsArticle } from "../../lib/news/public.server";
-import { assessPublishedArticleIntelligence } from "../../lib/news/intelligence/presentation";
+import {
+  assessPublishedArticleIntelligence,
+  type ArticleIntelligenceSummary,
+} from "../../lib/news/intelligence/presentation";
 import { normalizeSearchText } from "../../lib/search-utils";
 import { OverviewMatchCard } from "./OverviewMatchCard";
 import { useFavorites } from "./useFavorites";
@@ -28,6 +31,7 @@ type MyFootballClientProps = {
   fixtures: PublicOverviewFixture[];
   syncedTeams: PublicTeamSummary[];
   news: PublicNewsArticle[];
+  newsIntelligence?: Record<string, ArticleIntelligenceSummary>;
   todayKey: string;
   matchesUnavailable: boolean;
   newsUnavailable: boolean;
@@ -39,6 +43,7 @@ export function MyFootballClient({
   fixtures,
   syncedTeams,
   news,
+  newsIntelligence,
   todayKey,
   matchesUnavailable,
   newsUnavailable,
@@ -405,7 +410,9 @@ export function MyFootballClient({
           </div>
           <div className="news-grid">
             {relatedNews.map((article) => {
-              const intel = assessPublishedArticleIntelligence(article);
+              const intel =
+                newsIntelligence?.[article.id] ??
+                assessPublishedArticleIntelligence(article);
               return (
                 <article className="news-card" key={article.id}>
                   <div className="news-card__meta">

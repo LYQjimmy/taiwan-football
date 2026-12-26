@@ -18,6 +18,18 @@ import {
   PROVIDER_KIND_LABELS_ZH,
   RELIABILITY_TIER_LABELS_ZH,
 } from "../news/intelligence/registry";
+import { CREDIBILITY_GRADE_LABELS_ZH } from "../news/intelligence/engine";
+import {
+  getIntelGeminiQuotaStatus,
+  inspectIntelEvent,
+  listIntelReviewQueue,
+  listPersistedSources,
+  moderateIntelEvent,
+  pauseIntelGemini,
+  resumeIntelGemini,
+  revokePersistedSource,
+  withdrawIntelObservation,
+} from "../news/intelligence/pipeline.server";
 import { validateGeminiSearchGroundingConfig } from "../news/intelligence/providers";
 import { matchGrant } from "../mvp-release";
 
@@ -432,7 +444,23 @@ async function snapshot(env: AdminEnv, auth: Lease) {
   const searchGrounding = validateGeminiSearchGroundingConfig(
     env as unknown as Record<string, string | undefined>,
   );
-  const sourceRegistry = DEFAULT_SOURCE_REGISTRY.map((entry) => ({
+  const [persistedSources, intelQueue, intelGeminiQuota] = await Promise.all([
+    listPersistedSources(db).catch(() =>
+      DEFAULT_SOURCE_REGISTRY.map((entry) => ({
+        ...entry,
+        revokedAt: null,
+        revokedReason: null,
+        updatedAt: "",
+      })),
+    ),
+    listIntelReviewQueue(db).catch(() => []),
+    getIntelGeminiQuotaStatus(
+      db,
+      env as unknown as Record<string, string | undefined>,
+      nowMs,
+    ).catch(() => null),
+  ]);
+  const sourceRegistry = persistedSources.map((entry) => ({
     sourceId: entry.sourceId,
     displayName: entry.displayName,
     displayNameZh: entry.displayNameZh,
@@ -446,12 +474,22 @@ async function snapshot(env: AdminEnv, auth: Lease) {
     status: entry.status,
     prohibited: entry.prohibited,
     expiresAt: entry.expiresAt,
+    revokedAt: entry.revokedAt,
     notesZh: entry.notesZh,
   }));
 
+  if (intelGeminiQuota?.paused) {
+    alerts.push({
+      severity: "high",
+      code: "news_intel_gemini_paused",
+      title: `多來源 AI 搜尋／摘要排程已安全停機（${intelGeminiQuota.pauseReason ?? "配額耗盡"}）`,
+      action: "確認 Gemini 免費額度重置與授權狀態後，再人工解除停機。",
+    });
+  }
+
   return {
     stats,
-    health: { level: healthLevel, alerts },
+    health: { level: alerts.some((a) => a.severity === "high") ? "halted" : alerts.length > 0 ? "degraded" : "healthy", alerts },
     geminiQuota: {
       dayLimit: model.limit,
       usedToday: model.used ?? 0,
@@ -461,7 +499,9 @@ async function snapshot(env: AdminEnv, auth: Lease) {
       pauseReason,
       grantsValid: health?.permissions === 3,
     },
+    intelGeminiQuota,
     sourceRegistry,
+    intelQueue,
     searchGrounding: {
       ok: searchGrounding.ok,
       mode: searchGrounding.mode,
@@ -493,7 +533,9 @@ function dashboard(data: Awaited<ReturnType<typeof snapshot>>) {
     stats,
     health,
     geminiQuota,
+    intelGeminiQuota,
     sourceRegistry,
+    intelQueue,
     searchGrounding,
     competitions,
     syncHistory,
@@ -584,17 +626,38 @@ function dashboard(data: Awaited<ReturnType<typeof snapshot>>) {
   <article>
     <strong>Gemini Google Search Grounding 候選狀態：</strong>
     <span class="pill ${searchGrounding.ok ? "pill--ok" : "pill--warn"}">${searchGrounding.ok ? "前置條件已確認（仍待人工啟用）" : "預設停用（待確認費率／額度／條款）"}</span>
+    ${
+      intelGeminiQuota
+        ? `<p>多來源 AI 配額（${escape(intelGeminiQuota.day)} UTC）：已用 ${escape(intelGeminiQuota.used)} / 上限 ${escape(intelGeminiQuota.limit)}，剩餘 ${escape(intelGeminiQuota.remaining)}${intelGeminiQuota.paused ? ` · <span class="pill pill--halt">已安全停機（${escape(intelGeminiQuota.pauseReason)}）</span>` : ""}</p>`
+        : ""
+    }
     <p>所有新增供應商預設停用；AI 搜尋僅作為原始出處探索輔助，禁止虛構來源、證據或可信度。433 已轉列為候選來源之一，Fabrizio Romano 維持永久禁止。</p>
   </article>
   <div class="table-wrap"><table>
-    <thead><tr><th>來源</th><th>類型</th><th>可信層級</th><th>授權範圍</th><th>狀態／到期</th></tr></thead>
+    <thead><tr><th>來源</th><th>類型</th><th>可信層級</th><th>授權範圍</th><th>狀態／到期／操作</th></tr></thead>
     <tbody>${sourceRegistry
       .map(
         (s) =>
-          `<tr><td><strong>${escape(s.displayNameZh)}</strong></td><td>${escape(s.providerKindLabelZh)}</td><td>${escape(s.reliabilityLabelZh)}</td><td>${escape(s.authorizationLabelZh)}</td><td><span class="pill ${s.prohibited ? "pill--halt" : s.enabled ? "pill--ok" : ""}">${s.prohibited ? "永久禁止" : s.enabled ? "已啟用" : "預設停用（候選）"}</span>${s.expiresAt ? ` · ${escape(stampDual(s.expiresAt))}` : ""}</td></tr>`,
+          `<tr><td><strong>${escape(s.displayNameZh)}</strong></td><td>${escape(s.providerKindLabelZh)}</td><td>${escape(s.reliabilityLabelZh)}</td><td>${escape(s.authorizationLabelZh)}</td><td><span class="pill ${s.prohibited ? "pill--halt" : s.status === "revoked" ? "pill--halt" : s.enabled ? "pill--ok" : ""}">${s.prohibited ? "永久禁止" : s.status === "revoked" ? "已撤權" : s.enabled ? "已啟用" : "預設停用（候選）"}</span>${s.expiresAt ? ` · ${escape(stampDual(s.expiresAt))}` : ""}${!s.prohibited && s.enabled ? ` <details><summary>即時撤權</summary>${form("確認撤銷此來源", { action: "revokeSource", sourceId: s.sourceId }, true)}</details>` : ""}</td></tr>`,
       )
       .join("")}</tbody>
   </table></div>
+
+  <h2>多來源待審情報事件（${intelQueue.length}）</h2>
+  ${
+    intelQueue
+      .map(
+        (e) => `<article class="card-row">
+          <div>
+            <strong>${escape(e.event_proposition)}</strong>
+            <small>${escape(stampDual(e.updated_at))} · 可信度：${escape(CREDIBILITY_GRADE_LABELS_ZH[e.credibility_grade as keyof typeof CREDIBILITY_GRADE_LABELS_ZH] ?? e.credibility_grade)}（獨立來源 ${escape(e.independent_source_count)}，歸併轉載 ${escape(e.syndication_collapsed_count)}）</small>
+            ${e.has_contradiction ? '<span class="pill pill--halt">偵測矛盾 · 禁止自動發布</span>' : ""}
+          </div>
+          <div><a class="action-link" href="/admin?intelEvent=${encodeURIComponent(e.event_id)}">審查多來源事件</a></div>
+        </article>`,
+      )
+      .join("") || '<p class="empty-note">無待審多來源事件</p>'
+  }
 
   <h2 id="freshness">13 項賽事新鮮度監控</h2>
   <div class="table-wrap"><table>
@@ -682,6 +745,30 @@ function detail(item: Awaited<ReturnType<typeof edition>>) {
       .map(
         (p) => `<article>433 · ${escape(p.source_post_id)} ${p.disputed ? '<span class="pill pill--warn">待釐清</span>' : ""}
       ${withdraw(p.current_observation_id)}</article>`,
+      )
+      .join("")}`;
+}
+
+function intelDetail(item: Awaited<ReturnType<typeof inspectIntelEvent>>) {
+  return `<a class="back-link" href="/admin">← 營運首頁</a><h2>多來源事件人工審查</h2>
+    <article class="review-box">
+      <b>${escape(item.title)}</b>
+      <p>${escape(item.summary)}</p>
+      <p><span class="pill ${item.credibility?.hasContradiction ? "pill--halt" : "pill--warn"}">${escape(item.credibility?.labelZh ?? "尚待證實")}</span> 獨立來源：${escape(item.credibility?.independentSourceCount ?? 0)} · 歸併轉載：${escape(item.credibility?.syndicationCollapsedCount ?? 0)}</p>
+      <p>${escape(item.credibility?.explanationZh ?? "")}</p>
+      <div class="review-actions">${
+        item.canApprove
+          ? form("核准此多來源版本", { action: "approveIntel", eventId: item.eventId, evidenceHash: item.evidenceHash })
+          : '<span class="pill pill--halt">矛盾未解或授權無效，禁止核准發布。</span>'
+      }
+      ${form("拒絕此多來源版本", { action: "denyIntel", eventId: item.eventId, evidenceHash: item.evidenceHash }, true)}</div>
+    </article>
+    <h2>原始觀測與證據來源（${item.observations.length}）</h2>
+    ${item.observations
+      .map(
+        (obs) => `<article><strong>${escape(obs.source_id)}</strong> · Rev ${escape(obs.revision_number)} · ${escape(stampDual(obs.published_at))}
+          <p>${escape(obs.headline)}</p>
+          ${obs.withdrawn_at || obs.revoked_at ? '<span class="pill pill--halt">已撤回／撤權</span>' : `<details><summary>撤回此筆觀測</summary>${form("確認撤回觀測", { action: "withdrawIntelObs", observationId: obs.observation_id }, true)}</details>`}</article>`,
       )
       .join("")}`;
 }
@@ -799,6 +886,27 @@ async function submit(request: Request, db: D1Database, auth: Lease) {
       runId: field("runId"),
       updatedAt: field("updatedAt"),
     });
+  } else if (action === "approveIntel" || action === "denyIntel") {
+    done = await moderateIntelEvent(db, auth, {
+      action: action === "approveIntel" ? "approve" : "deny",
+      eventId: field("eventId"),
+      evidenceHash: field("evidenceHash"),
+    });
+  } else if (action === "withdrawIntelObs") {
+    if (!(await stillAdmin(db, auth))) return deny(409);
+    await withdrawIntelObservation(db, field("observationId"));
+    done = true;
+  } else if (action === "revokeSource") {
+    if (!(await stillAdmin(db, auth))) return deny(409);
+    const res = await revokePersistedSource(db, field("sourceId"), "管理員即時撤權");
+    done = res.revoked;
+  } else if (action === "pauseIntelGemini") {
+    if (!(await stillAdmin(db, auth))) return deny(409);
+    await pauseIntelGemini(db, "manual_pause");
+    done = true;
+  } else if (action === "resumeIntelGemini") {
+    if (!(await stillAdmin(db, auth))) return deny(409);
+    done = await resumeIntelGemini(db);
   } else if (action === "approve" || action === "deny") {
     const eventId = field("eventId"),
       version = field("version");
@@ -831,11 +939,15 @@ export async function adminRequest(request: Request, env: AdminEnv) {
     try {
       if (request.method === "POST") return await submit(request, env.DB, auth);
       const id = url.searchParams.get("event");
+      const intelId = url.searchParams.get("intelEvent");
       const entry = id ? await edition(env.DB, auth, id) : null;
-      const data = entry ?? (await snapshot(env, auth));
+      const intelEntry = !entry && intelId ? await inspectIntelEvent(env.DB, intelId) : null;
+      const data = entry ?? intelEntry ?? (await snapshot(env, auth));
       if (!(await stillAdmin(env.DB, auth))) return deny();
       if (url.pathname === "/api/admin") return Response.json(data, { headers });
-      return page("queue" in data ? dashboard(data) : detail(data));
+      if ("queue" in data) return page(dashboard(data));
+      if ("evidenceHash" in data) return page(intelDetail(data));
+      return page(detail(data));
     } finally {
       await env.DB.prepare(
         "DELETE FROM pipeline_leases WHERE lease_name='news-admin' AND owner_token=?",

@@ -116,7 +116,11 @@ export type RawNewsObservation = {
   /** Explicit upstream provenance fields to prevent miscounting reposts as independent sources. */
   originSourceId?: string | null;
   citedPrimaryUrl?: string | null;
+  /** Named primary reporter/journalist cited across outlets (e.g. 3 outlets citing the same reporter = 1 independent source). */
+  citedReporter?: string | null;
   repostOfObservationId?: string | null;
+  /** True when the observation lacks verifiable primary origin lineage; triggers conservative credibility grading. */
+  originUnverified?: boolean;
   grantRef?: string | null;
   revoked?: boolean;
   unavailable?: boolean;
@@ -192,7 +196,12 @@ export type IndependentSourceCluster = {
   clusterId: string;
   originSourceId: string;
   originDisplayName: string;
+  originProviderKind: NewsProviderKind;
   originReliabilityTier: SourceReliabilityTier;
+  /** False when original provenance cannot be confirmed (forces conservative credibility grading). */
+  originVerified: boolean;
+  /** Normalized reporter attribution when multiple outlets cite the same journalist. */
+  citedReporter: string | null;
   primaryUrl: string;
   firstPublishedAt: string;
   latestPublishedAt: string;

@@ -66,7 +66,7 @@ export async function stagingConfig() {
     assert.equal(worker.workers_dev,false);
     if(name==="sidecar") assert.equal(worker.main,"src/mvp.ts");
   }
-  assert.deepEqual(migrations.map(tag=>tag.slice(0,4)),["0000","0001","0002","0003","0004","0005","0006","0007"]);
+  assert.deepEqual(migrations.map(tag=>tag.slice(0,4)),["0000","0001","0002","0003","0004","0005","0006","0007","0008"]);
   const pins = await readJson("config/mvp/staging-trust.json");
   if (Object.values(pins).some(value=>value!==null)) checkPins(pins);
   return {base,pins};

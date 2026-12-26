@@ -361,7 +361,9 @@ export default async function SearchPage({
                     </div>
                     <div className="news-grid">
                       {result.news.map((article) => {
-                        const intel = assessPublishedArticleIntelligence(article);
+                        const intel =
+                          result.newsIntelligence[article.id] ??
+                          assessPublishedArticleIntelligence(article);
                         return (
                           <article className="news-card" key={article.id}>
                             <div className="news-card__meta">

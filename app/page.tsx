@@ -6,7 +6,7 @@ import {
   HOME_DESCRIPTION,
   SITE_NAME,
 } from "../lib/seo";
-import { listPublishedNews } from "../lib/news/public.server";
+import { listPublishedNewsWithIntelligence } from "../lib/news/public.server";
 import { assessPublishedArticleIntelligence } from "../lib/news/intelligence/presentation";
 import { COMPETITIONS } from "../lib/matches/catalog";
 import {
@@ -125,7 +125,7 @@ export const dynamic = "force-dynamic";
 
 export default async function Home() {
   const [latest, matchesResult] = await Promise.all([
-    listPublishedNews({ limit: 4 }).catch(() => null),
+    listPublishedNewsWithIntelligence({ limit: 4 }).catch(() => null),
     listAllUpcomingFixtures(40),
   ]);
 
@@ -299,7 +299,9 @@ export default async function Home() {
                       outcome && outcome !== "pending"
                         ? outcome
                         : item.transfer?.status;
-                    const intel = assessPublishedArticleIntelligence(item);
+                    const intel =
+                      latest.intelligenceByArticleId[item.id] ??
+                      assessPublishedArticleIntelligence(item);
                     return (
                       <li key={item.id} className="home-news-item">
                         <div className="home-news-item__meta">

@@ -1,14 +1,21 @@
 import type { PublicNewsArticle, PublicNewsSource } from "../public.server";
 import { CREDIBILITY_GRADE_LABELS_ZH, TIMELINE_STAGE_LABELS_ZH } from "./engine";
 import { DEFAULT_SOURCE_REGISTRY, normalizeSourceId } from "./registry";
-import type { CredibilityGrade, SourceReliabilityTier } from "./types";
+import type {
+  AggregatedNewsEvent,
+  CredibilityGrade,
+  SourceReliabilityTier,
+} from "./types";
 
 export type ArticleIntelligenceSummary = {
   grade: CredibilityGrade;
   gradeLabelZh: string;
   distinctSourceCount: number;
+  syndicationCollapsedCount: number;
   sourceCountBadgeZh: string;
   isSingleSource: boolean;
+  hasContradiction: boolean;
+  hasOfficialConfirmation: boolean;
   explanationZh: string;
   cautionZh: string | null;
   timeline: Array<{
@@ -16,8 +23,49 @@ export type ArticleIntelligenceSummary = {
     labelZh: string;
     sourceName: string;
     permalink: string;
+    isPrimaryOrigin?: boolean;
+    contradictsEarlier?: boolean;
   }>;
 };
+
+/**
+ * Converts a live D1-verified `AggregatedNewsEvent` directly into the unified
+ * cross-surface presentation object so Home, News Centre, Detail, Search,
+ * My Football, and Admin display identical, traceable evidence assessments.
+ */
+export function articleIntelligenceFromEvent(
+  event: AggregatedNewsEvent,
+): ArticleIntelligenceSummary {
+  const { credibility } = event;
+  const sourceCountBadgeZh =
+    credibility.independentSourceCount <= 1
+      ? "1 個獨立來源"
+      : `${credibility.independentSourceCount} 個獨立來源`;
+
+  return {
+    grade: credibility.grade,
+    gradeLabelZh: credibility.labelZh,
+    distinctSourceCount: credibility.independentSourceCount,
+    syndicationCollapsedCount: credibility.syndicationCollapsedCount,
+    sourceCountBadgeZh:
+      credibility.syndicationCollapsedCount > 0
+        ? `${sourceCountBadgeZh}（已歸併 ${credibility.syndicationCollapsedCount} 筆轉載）`
+        : sourceCountBadgeZh,
+    isSingleSource: credibility.isSingleSource,
+    hasContradiction: credibility.hasContradiction,
+    hasOfficialConfirmation: credibility.hasOfficialConfirmation,
+    explanationZh: credibility.explanationZh,
+    cautionZh: credibility.cautionZh,
+    timeline: event.timeline.map((step) => ({
+      at: step.publishedAt,
+      labelZh: step.stageLabelZh,
+      sourceName: step.sourceDisplayName,
+      permalink: step.url,
+      isPrimaryOrigin: step.isPrimaryOrigin,
+      contradictsEarlier: step.contradictsEarlier,
+    })),
+  };
+}
 
 const TIER_BY_SOURCE_ID = new Map<string, SourceReliabilityTier>(
   DEFAULT_SOURCE_REGISTRY.map((s) => [normalizeSourceId(s.sourceId), s.reliabilityTier]),
@@ -140,8 +188,11 @@ export function assessPublishedArticleIntelligence(
     grade,
     gradeLabelZh,
     distinctSourceCount,
+    syndicationCollapsedCount: 0,
     sourceCountBadgeZh,
     isSingleSource,
+    hasContradiction: false,
+    hasOfficialConfirmation: grade === "official_confirmed",
     explanationZh,
     cautionZh,
     timeline,

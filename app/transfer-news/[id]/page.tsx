@@ -1,11 +1,11 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getPublishedNewsArticle } from "../../../lib/news/public.server";
 import {
-  assessPublishedArticleIntelligence,
-  formatSourceLinkLabel,
-} from "../../../lib/news/intelligence/presentation";
+  getPublishedNewsArticle,
+  getPublishedNewsArticleWithIntelligence,
+} from "../../../lib/news/public.server";
+import { formatSourceLinkLabel } from "../../../lib/news/intelligence/presentation";
 import { formatTaipeiDateTime } from "../../../lib/matches/normalize";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../../lib/seo";
 import SiteNav from "../../SiteNav";
@@ -30,9 +30,9 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default async function NewsDetailPage({ params }: Props) {
   const { id } = await params;
-  const article = await getPublishedNewsArticle(id).catch(() => null);
-  if (!article) notFound();
-  const intel = assessPublishedArticleIntelligence(article);
+  const loaded = await getPublishedNewsArticleWithIntelligence(id).catch(() => null);
+  if (!loaded) notFound();
+  const { article, intelligence: intel } = loaded;
   return (
     <main>
       <SiteNav active="transfer-news" />
