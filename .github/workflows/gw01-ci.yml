@@ -1,7 +1,9 @@
-name: GW-01 stacked PR
+name: Gateway CI
 on:
   pull_request:
     branches:
+      - development
+      - main
       - feat/ag-02-05-operational-readiness
     paths:
       - 'config/mvp/gateway/**'
