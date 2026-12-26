@@ -4,11 +4,14 @@ import { buildRawPostContentHash, upsertRawPosts } from "../raw-posts.server";
 import type { InstagramSource, PublicInstagramPost } from "../meta-instagram.server";
 import { commit, leaseGuard, requireSQL, sqlNow, type Lease } from "./write-fence.server";
 import { sourceHealth } from "./source-health.server";
+import { NEWS_DUAL_PROTOCOL, NEWS_SINGLE_SOURCE_PROTOCOL, sourcesForProtocol, type NewsProtocol } from "./single-source";
 
-// The scope is chosen by the server route, never by the received segments.
+// The scope is chosen by the server route/protocol, never by received segments.
 export const SINGLE_SOURCE_ROUTE = "news-site-fetch-433";
-function fetchSources(parent: Lease) {
-  return parent.name === SINGLE_SOURCE_ROUTE ? ["433"] as const : ["433","fabriziorom"] as const;
+function fetchSources(parent: Lease, protocol: NewsProtocol = NEWS_DUAL_PROTOCOL): readonly InstagramSource[] {
+  if (protocol === NEWS_SINGLE_SOURCE_PROTOCOL || parent.name === SINGLE_SOURCE_ROUTE)
+    return sourcesForProtocol(NEWS_SINGLE_SOURCE_PROTOCOL);
+  return sourcesForProtocol(protocol);
 }
 type Checkpoint = {
   watermark_post_id: string | null; watermark_published_at: string | null;
@@ -16,6 +19,7 @@ type Checkpoint = {
 };
 type Receipt = {
   id: string; route: string; parent: string; grant: string; limit: number; start: string;
+  protocol?: typeof NEWS_SINGLE_SOURCE_PROTOCOL;
   digest?: string; end?: string; consumed?: boolean;
 };
 export type Segment = {
@@ -37,20 +41,23 @@ function checkpoint(db: D1Database, source: string, c: Checkpoint | null) {
 function permissions(db:D1Database, source:string, receipt:Receipt) {
   return ["grant","access"].map(purpose=>leaseGuard(db,{name:"news-"+purpose+":"+source,owner:receipt.grant}));
 }
-
+function receiptProtocol(receipt: Receipt): NewsProtocol {
+  return receipt.protocol === 3 ? 3 : NEWS_DUAL_PROTOCOL;
+}
 // Acquire the required locks in the same order before any provider call. Only
 // digests of cursor-bearing checkpoints are stored in lease receipts.
-export async function beginFetch(db: D1Database, parent: Lease, limit: number) {
+export async function beginFetch(db: D1Database, parent: Lease, limit: number, protocol: NewsProtocol = NEWS_DUAL_PROTOCOL) {
   const writes = [leaseGuard(db,parent)];
   const states = [];
-  for (const source of fetchSources(parent)) {
+  for (const source of fetchSources(parent, protocol)) {
     const name = "news-fetch:"+source;
     const c = await db.prepare(pointSQL).bind(source).first<Checkpoint>();
     const auth = await db.prepare("SELECT owner_token FROM pipeline_leases WHERE lease_name=?")
       .bind("news-grant:"+source).first<{owner_token:string}>();
     if (!auth?.owner_token) throw new Error("lease_invalid");
     const r: Receipt = { id:crypto.randomUUID(),route:parent.name,parent:parent.owner,
-      grant:auth.owner_token,limit,start:await hash(c) };
+      grant:auth.owner_token,limit,start:await hash(c),
+      ...(protocol === 3 ? { protocol: 3 as const } : {}) };
     const owner = JSON.stringify(r);
     writes.push(...permissions(db,source,r),checkpoint(db,source,c),
       db.prepare(`INSERT INTO pipeline_leases (lease_name,owner_token,expires_at,acquired_at)
@@ -69,31 +76,38 @@ export async function beginFetch(db: D1Database, parent: Lease, limit: number) {
 
 // Re-read the live source and parent leases before each network dispatch.
 // A committed or superseded fetch cannot authorize another page.
-export async function authorizePage(db: D1Database, parent: Lease, source: string, fetchId: string) {
+export async function authorizePage(db: D1Database, parent: Lease, source: string, fetchId: string,
+  protocol: NewsProtocol = NEWS_DUAL_PROTOCOL) {
+  const allowed: readonly string[] = fetchSources(parent, protocol);
+  if (!allowed.includes(source)) throw new Error("lease_invalid");
   const permitted = await db.prepare(`SELECT 1 FROM pipeline_leases f
     JOIN pipeline_leases route ON route.lease_name=? AND route.owner_token=?
     JOIN pipeline_leases g ON g.lease_name='news-grant:'||? AND g.owner_token=json_extract(f.owner_token,'$.grant')
     JOIN pipeline_leases access ON access.lease_name='news-access:'||? AND access.owner_token=g.owner_token
     WHERE f.lease_name='news-fetch:'||? AND json_extract(f.owner_token,'$.id')=?
+      AND COALESCE(json_extract(f.owner_token,'$.protocol'),2)=?
       AND json_extract(f.owner_token,'$.route')=route.lease_name
       AND json_extract(f.owner_token,'$.parent')=route.owner_token
       AND json_extract(f.owner_token,'$.digest') IS NULL
       AND ${liveExpiry("f")} AND ${liveExpiry("route")} AND ${liveExpiry("g")} AND ${liveExpiry("access")}`)
-    .bind(parent.name,parent.owner,source,source,source,fetchId).first();
+    .bind(parent.name,parent.owner,source,source,source,fetchId,protocol).first();
   if (!permitted) throw new Error("lease_invalid");
 }
 
-export function releaseFetch(db: D1Database, parent: Lease) {
-  return db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN ('news-fetch:433','news-fetch:fabriziorom')
+export function releaseFetch(db: D1Database, parent: Lease, protocol: NewsProtocol = NEWS_DUAL_PROTOCOL) {
+  const names = fetchSources(parent, protocol).map(source => "'news-fetch:" + source + "'").join(",");
+  return db.prepare(`DELETE FROM pipeline_leases WHERE lease_name IN (${names})
     AND json_extract(owner_token,'$.parent')=? AND json_extract(owner_token,'$.route')=?`).bind(parent.owner,parent.name);
 }
 
-async function materialize(db: D1Database, parent: Lease, s: Segment) {
+async function materialize(db: D1Database, parent: Lease, s: Segment, protocol: NewsProtocol) {
+  if (!fetchSources(parent, protocol).includes(s.source)) throw new Error("lease_invalid");
   const name = "news-fetch:"+s.source;
   const row = await db.prepare("SELECT owner_token FROM pipeline_leases WHERE lease_name=?").bind(name).first<{owner_token:string}>();
   if (!row) throw new Error("lease_invalid");
   const r:Receipt = JSON.parse(row.owner_token);
-  if (r.id!==s.fetch_id || r.parent!==parent.owner || r.route!==parent.name || r.consumed) throw new Error("lease_invalid");
+  if (r.id!==s.fetch_id || r.parent!==parent.owner || r.route!==parent.name || r.consumed ||
+      receiptProtocol(r)!==protocol) throw new Error("lease_invalid");
   const c = await db.prepare(pointSQL).bind(s.source).first<Checkpoint>();
   if ((r.end ?? r.start)!==await hash(c)) throw new Error("lease_invalid");
   const posts = new Map<string,PublicInstagramPost>(), items = new Map<string,string>();
@@ -109,7 +123,7 @@ async function materialize(db: D1Database, parent: Lease, s: Segment) {
     }
     pages.push([p.cursor,p.next,p.end,p.error,list]);
   }
-  const digest = await hash([2,r.id,r.parent,r.route,r.limit,r.start,s.source,pages,[...items],
+  const digest = await hash([protocol,r.id,r.parent,r.route,r.limit,r.start,s.source,pages,[...items],
     s.success,s.error_class,s.next_cursor,s.possible_gap,s.watermark_post_id]);
   return {s,name,r,c,digest,owner:row.owner_token,items:[...items],posts:[...posts.values()]};
 }
@@ -174,13 +188,13 @@ async function settle(db:D1Database,parent:Lease,u:Unit) {
   u.c=next;
 }
 
-export async function acceptFetch(db:D1Database,parent:Lease,segments:Segment[]) {
-  const sources = fetchSources(parent);
+export async function acceptFetch(db:D1Database,parent:Lease,segments:Segment[], protocol: NewsProtocol = NEWS_DUAL_PROTOCOL) {
+  const expected = fetchSources(parent, protocol);
   const units:Unit[]=[];
-  for (const source of sources) {
+  for (const source of expected) {
     const s=segments.find(x=>x.source===source);
-    if (!s || segments.length!==sources.length) throw new Error("schema_invalid");
-    units.push(await materialize(db,parent,s));
+    if (!s || segments.length!==expected.length) throw new Error("schema_invalid");
+    units.push(await materialize(db,parent,s,protocol));
   }
   const digest=await hash(units.map(u=>[u.s.source,u.digest]));
   for (const u of units) {

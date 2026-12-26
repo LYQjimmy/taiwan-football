@@ -17,10 +17,24 @@ import { conflictingRevisionBid, PublicationHold, supportedClaim } from "../../l
 import { buildEventKey, enforceAnalysisInvariants, publicClub, unsafeNewsData } from "../../lib/news/rules";
 import type { AIUsage, DraftEvidence, RawPostAnalysis, RawPostAIInput } from "../../lib/news/types";
 import { parseArticleProposal, type NewsField } from "../../lib/news/validation";
+import {
+  NEWS_DUAL_PROTOCOL,
+  NEWS_GRANT_REF_HEADER,
+  NEWS_GRANT_UNTIL_HEADER,
+  NEWS_PROTOCOL_HEADER,
+  NEWS_SINGLE_SOURCE_PROTOCOL,
+  singleSourcePolicy,
+  type NewsProtocol,
+  type SingleSourcePolicy,
+} from "../../lib/news/single-source";
 
 const META_ORIGIN = "https://graph.facebook.com";
 const GEMINI_ORIGIN = "https://generativelanguage.googleapis.com";
 const SOURCES = ["fabriziorom", "433"] as const;
+const SOURCE_ORDER: Record<NewsProtocol, readonly Source[]> = {
+  [NEWS_DUAL_PROTOCOL]: SOURCES,
+  [NEWS_SINGLE_SOURCE_PROTOCOL]: ["433"],
+};
 const META_TIMEOUT_MS = 8_000;
 const GEMINI_TIMEOUT_MS = 20_000;
 const SITES_TIMEOUT_MS = 45_000;
@@ -33,7 +47,11 @@ type Env = {
   META_GRAPH_VERSION: string;
   GEMINI_API_KEY: string;
   NEWS_SIDECAR_TOKEN: string;
+  NEWS_SINGLE_SOURCE_MODE?: string;
+  NEWS_SINGLE_SOURCE_GRANT_REF?: string;
+  NEWS_SINGLE_SOURCE_GRANT_UNTIL?: string;
 };
+type CyclePolicy = { protocol: NewsProtocol; policy?: SingleSourcePolicy };
 type SafeError = {
   error_class: GeminiErrorClass;
   retryable: boolean;
@@ -107,6 +125,7 @@ function safeCycleError(error: unknown): { error_class: string; retryable: boole
   const allowed = new Set([
     "configuration_sites_url", "configuration_sidecar_token", "configuration_meta_version",
     "configuration_meta_account", "configuration_meta_token", "configuration_gemini_key",
+    "configuration_single_source",
     "sites_network", "sites_schema", "sites_state_schema", "sites_prepare_schema",
   ]);
   return { error_class: allowed.has(message) ? message : "unknown", retryable: message === "sites_network", http_status: null };
@@ -139,23 +158,33 @@ async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit, tim
   finally { clearTimeout(timeout); }
 }
 
-function sitesOptions(env: Env, init: RequestInit): RequestInit {
-  return {
-    ...init,
-    headers: {
-      "x-news-protocol": "2",
-      accept: "application/json",
-      authorization: `Bearer ${required(env.NEWS_SIDECAR_TOKEN, "sidecar_token")}`,
-      ...(init.body ? { "content-type": "application/json" } : {}),
-    },
-    redirect: "manual",
-  };
+function cyclePolicy(env: Env): CyclePolicy {
+  const resolved = singleSourcePolicy(env);
+  if (resolved.status === "invalid") throw new Error("configuration_single_source");
+  if (resolved.status === "active") {
+    return { protocol: NEWS_SINGLE_SOURCE_PROTOCOL, policy: resolved.policy };
+  }
+  return { protocol: NEWS_DUAL_PROTOCOL };
 }
 
-async function sitesJson(path: string, env: Env, fetcher: typeof fetch, init: RequestInit = {}): Promise<{ status: number; body: unknown }> {
+function sitesOptions(env: Env, init: RequestInit, cycle: CyclePolicy): RequestInit {
+  const headers: Record<string, string> = {
+    [NEWS_PROTOCOL_HEADER]: String(cycle.protocol),
+    accept: "application/json",
+    authorization: `Bearer ${required(env.NEWS_SIDECAR_TOKEN, "sidecar_token")}`,
+  };
+  if (cycle.policy) {
+    headers[NEWS_GRANT_REF_HEADER] = cycle.policy.grantRef;
+    headers[NEWS_GRANT_UNTIL_HEADER] = cycle.policy.grantUntil;
+  }
+  if (init.body) headers["content-type"] = "application/json";
+  return { ...init, headers, redirect: "manual" };
+}
+
+async function sitesJson(path: string, env: Env, fetcher: typeof fetch, init: RequestInit, cycle: CyclePolicy): Promise<{ status: number; body: unknown }> {
   let response: Response;
   try {
-    response = await fetchWithTimeout(new URL(path, baseUrl(env)), sitesOptions(env, init), SITES_TIMEOUT_MS, fetcher);
+    response = await fetchWithTimeout(new URL(path, baseUrl(env)), sitesOptions(env, init, cycle), SITES_TIMEOUT_MS, fetcher);
   } catch {
     throw new Error("sites_network");
   }
@@ -244,15 +273,15 @@ class DispatchDenied extends Error {
 
 // Never retry this dispatch. A transient failure only permits a later cycle
 // to obtain fresh authorization. Never retain response data or exception text.
-async function authorize(env: Env, fetcher: typeof fetch, lease: string, stage: string, scope: object) {
+async function authorize(env: Env, fetcher: typeof fetch, lease: string, stage: string, scope: object, cycle: CyclePolicy) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), SITES_TIMEOUT_MS);
   let status: number | null = null;
   try {
     const response = await fetcher(new URL("/api/internal/news-sidecar/ingest", baseUrl(env)), sitesOptions(env, {
       method: "POST", signal: controller.signal,
-      body: JSON.stringify({ protocol: 2, action: "authorize", lease_token: lease, stage, ...scope }),
-    }));
+      body: JSON.stringify({ protocol: cycle.protocol, action: "authorize", lease_token: lease, stage, ...scope }),
+    }, cycle));
     status = response.status;
     if (status !== 200) {
       throw new DispatchDenied({
@@ -286,13 +315,13 @@ function taskIdentity(task: PreparedTask) {
   return { run_id, generation, revision_id, observation_id, observation_seq, content_hash };
 }
 
-async function fetchSource(state: SourceState, env: Env, fetcher: typeof fetch, lease: string) {
+async function fetchSource(state: SourceState, env: Env, fetcher: typeof fetch, lease: string, cycle: CyclePolicy) {
   const pages = [];
   let cursor = state.next_cursor;
   let safe: { http_status:number|null; google_code:number|null } | null = null;
   const visited = new Set<string>();
   for (let i=0; i<2; i++) {
-    await authorize(env,fetcher,lease,"meta",{source:state.source,fetch_id:state.fetch_id});
+    await authorize(env,fetcher,lease,"meta",{source:state.source,fetch_id:state.fetch_id},cycle);
     try {
       if (cursor) visited.add(cursor);
       const page = await metaPage(state.source,cursor,env,fetcher);
@@ -362,7 +391,7 @@ async function gemini<T>(systemInstruction: string, input: unknown, schema: unkn
   }
 }
 
-async function processTask(task: PreparedTask, leaseToken: string, env: Env, fetcher: typeof fetch) {
+async function processTask(task: PreparedTask, leaseToken: string, env: Env, fetcher: typeof fetch, cycle: CyclePolicy) {
   const analysisUsage: AIUsage = { inputTokens: null, outputTokens: null };
   const writerUsage: AIUsage = { inputTokens: null, outputTokens: null };
   let verifiedAnalysis: RawPostAnalysis | null = null;
@@ -372,7 +401,7 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
     const taskRef = taskIdentity(task);
     const combined = await analyzeGeminiPost(input, async (step, system, data, schema, parse) => {
       stage = step;
-      await authorize(env, fetcher, leaseToken, step, taskRef);
+      await authorize(env, fetcher, leaseToken, step, taskRef, cycle);
       const result = await gemini(system, data, schema, parse, env, fetcher, analysisUsage);
       return result.value;
     });
@@ -385,9 +414,9 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
       if (bidHold) throw new PublicationHold(bidHold);
       const snapshot = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
         method: "POST", body: JSON.stringify({
-          protocol: 2, action: "evidence", lease_token: leaseToken, observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced
+          protocol: cycle.protocol, action: "evidence", lease_token: leaseToken, observation_id: task.observation_id, observation_seq: task.observation_seq, content_hash: task.content_hash, run_id: task.run_id, generation: task.generation, revision_id: task.revision_id, analysis: enforced
         })
-      });
+      }, cycle);
       const drafts = (snapshot.body as { result?: { event_key: string; assertions: DraftEvidence[] }[] })?.result;
       if (snapshot.status !== 200 || !Array.isArray(drafts)) throw new Error("invalid_evidence");
       // An evidence response is still data. Re-render locally before sending
@@ -407,11 +436,11 @@ async function processTask(task: PreparedTask, leaseToken: string, env: Env, fet
         }));
         if (draft.assertions.some(a => !allowed.has(a.supported_claim) ||
             typeof a.assertion_id !== "string" || !/^[a-z0-9_-]{1,200}$/iu.test(a.assertion_id) ||
-            (a.source !== undefined && a.source !== "433" && a.source !== "fabriziorom") ||
+            (a.source !== undefined && !SOURCE_ORDER[cycle.protocol].includes(a.source as Source)) ||
             (a.current_input !== undefined && typeof a.current_input !== "boolean"))) throw new GeminiOutputError("evidence_mismatch", "assertions");
         await authorize(env,fetcher,leaseToken,"article",{
           ...taskRef,event_key:draft.event_key,assertion_ids:draft.assertions.map(a=>a.assertion_id),
-        });
+        },cycle);
         const article = await gemini(GEMINI_ARTICLE_SYSTEM, articleInput(draft.assertions), GEMINI_ARTICLE_SCHEMA, (value) => {
           const proposal = parseArticleProposal(value);
           const byId = new Map(draft.assertions.map(a => [a.assertion_id, a.supported_claim]));
@@ -462,36 +491,41 @@ function processingStatus(error: SafeError | null, stage: CycleProcessingStatus[
 }
 
 export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch): Promise<CycleResult> {
-  const stateResponse = await sitesJson("/api/internal/news-sidecar/state", env, fetcher, { method: "GET" });
+  const cycle = cyclePolicy(env);
+  const expectedSources = SOURCE_ORDER[cycle.protocol];
+  const stateResponse = await sitesJson("/api/internal/news-sidecar/state", env, fetcher, { method: "GET" }, cycle);
   if (stateResponse.status === 409) return { busy: true, observed: 0, tasks: 0, succeeded: 0, sources: [], ai_probe: null, processing: [] };
   if (stateResponse.status !== 200) throw new Error(`sites_state_http_${stateResponse.status}`);
   const state = stateResponse.body as StateResponse;
-  if (!state || state.protocol !== 2 || state.status !== "ok" || typeof state.lease_token !== "string" || !Array.isArray(state.sources) || state.sources.length !== 2) throw new Error("sites_state_schema");
-  if (SOURCES.some(source=>!state.sources.find(item=>item.source===source)?.fetch_id))
+  if (!state || state.protocol !== cycle.protocol || state.status !== "ok" || typeof state.lease_token !== "string" ||
+      !Array.isArray(state.sources) || state.sources.length !== expectedSources.length) throw new Error("sites_state_schema");
+  if (expectedSources.some(source=>!state.sources.find(item=>item.source===source)?.fetch_id))
     throw new Error("sites_state_schema");
   const sourceResults = [];
-  for (const source of SOURCES) {
+  for (const source of expectedSources) {
     const sourceState = state.sources.find((item) => item.source === source);
     if (!sourceState?.fetch_id) throw new Error("sites_state_schema");
-    sourceResults.push(await fetchSource(sourceState, env, fetcher, state.lease_token));
+    sourceResults.push(await fetchSource(sourceState, env, fetcher, state.lease_token, cycle));
   }
   const preparedResponse = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
     method: "POST", body: JSON.stringify({
-      protocol: 2, action: "prepare",
+      protocol: cycle.protocol, action: "prepare",
       lease_token: state.lease_token,
       sources: sourceResults.map(({ http_status, provider_code, ...segment }) => segment),
     }),
-  });
+  }, cycle);
   if (preparedResponse.status !== 200) throw new Error(`sites_prepare_http_${preparedResponse.status}`);
   const prepared = (preparedResponse.body as { result?: { tasks?: PreparedTask[]; observed_posts?: number } }).result;
   if (!prepared || !Array.isArray(prepared.tasks) || prepared.tasks.length > 1 ||
-      prepared.tasks.some(task => !task.observation_id || !Number.isSafeInteger(task.observation_seq) || !task.content_hash || typeof task.generation !== "string" || !task.generation || task.generation.length > 100))
+      prepared.tasks.some(task => !task.observation_id || !Number.isSafeInteger(task.observation_seq) || !task.content_hash ||
+        typeof task.generation !== "string" || !task.generation || task.generation.length > 100 ||
+        !expectedSources.includes(task.source)))
     throw new Error("sites_prepare_schema");
   // Diagnostics belong to the local cycle only. Keep the strict ingest payload unchanged.
   let probeFailure: GeminiOutputError | undefined;
   let probe: { ok: boolean; error: SafeError | null } | null = null;
   if (state.ai_probe_required && prepared.tasks.length) {
-    await authorize(env,fetcher,state.lease_token,"probe",taskIdentity(prepared.tasks[0]));
+    await authorize(env,fetcher,state.lease_token,"probe",taskIdentity(prepared.tasks[0]),cycle);
     try {
       await gemini(GEMINI_MINIMAL_SYSTEM, { test: "ok" }, GEMINI_MINIMAL_SCHEMA, minimalResult, env, fetcher);
       probe = { ok: true, error: null };
@@ -503,17 +537,17 @@ export async function runScheduledCycle(env: Env, fetcher: typeof fetch = fetch)
   const results = [];
   for (const task of prepared.tasks) {
     if (probe && !probe.ok) results.push({ ...taskIdentity(task), analysis: null, articles: [], usage: { inputTokens: null, outputTokens: null }, error: probe.error, diagnostic_stage: "probe" as const, output: probeFailure });
-    else results.push(await processTask(task, state.lease_token, env, fetcher));
+    else results.push(await processTask(task, state.lease_token, env, fetcher, cycle));
   }
   const finished = await sitesJson("/api/internal/news-sidecar/ingest", env, fetcher, {
     method: "POST", body: JSON.stringify({
-      protocol: 2, action: "results",
+      protocol: cycle.protocol, action: "results",
       lease_token: state.lease_token,
       ai_probe: probe,
       results: results.map(({ run_id, generation, revision_id, observation_id, observation_seq, content_hash, analysis, articles, usage, error }) =>
         ({ run_id, generation, revision_id, observation_id, observation_seq, content_hash, analysis, articles, usage, error })),
     }),
-  });
+  }, cycle);
   if (finished.status !== 200) throw new Error(`sites_results_http_${finished.status}`);
   const summary = (finished.body as { result?: { succeeded?: number } }).result;
   return {

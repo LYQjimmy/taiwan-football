@@ -312,3 +312,117 @@ test("RUNTIME-07 legacy transfer predicates remain readable without becoming mod
     assert.throws(() => validation.parseAssertions([a], "gemini"), e => e.field === "predicate");
   }
 });
+
+const singleSource = await importStandalone("lib/news/single-source.ts");
+
+test("RPL-02 single-source policy is default-off and fails closed for partial, invalid or expired configuration", () => {
+  const now = Date.UTC(2026, 7, 16);
+  const valid = {
+    NEWS_SINGLE_SOURCE_MODE: "433",
+    NEWS_SINGLE_SOURCE_GRANT_REF: "rpl02-grant-433",
+    NEWS_SINGLE_SOURCE_GRANT_UNTIL: "2026-08-17T00:00:00.000Z",
+  };
+  assert.deepEqual(singleSource.singleSourcePolicy({}, now), { status: "disabled" });
+  assert.deepEqual(singleSource.singleSourcePolicy(undefined, now), { status: "disabled" });
+  assert.deepEqual(singleSource.singleSourcePolicy(valid, now), {
+    status: "active",
+    policy: { mode: "433", grantRef: valid.NEWS_SINGLE_SOURCE_GRANT_REF, grantUntil: valid.NEWS_SINGLE_SOURCE_GRANT_UNTIL },
+  });
+  assert.deepEqual(singleSource.sourcesForProtocol(2), ["433", "fabriziorom"]);
+  assert.deepEqual(singleSource.sourcesForProtocol(3), ["433"]);
+
+  const cases = [
+    [{ NEWS_SINGLE_SOURCE_MODE: "433" }, "partial_configuration"],
+    [{ NEWS_SINGLE_SOURCE_GRANT_REF: "rpl02-grant-433" }, "partial_configuration"],
+    [{ NEWS_SINGLE_SOURCE_MODE: "433", NEWS_SINGLE_SOURCE_GRANT_REF: "rpl02-grant-433" }, "partial_configuration"],
+    [{ ...valid, NEWS_SINGLE_SOURCE_MODE: "fabriziorom" }, "mode_invalid"],
+    [{ ...valid, NEWS_SINGLE_SOURCE_MODE: "" }, "mode_invalid"],
+    [{ ...valid, NEWS_SINGLE_SOURCE_GRANT_REF: "short" }, "grant_ref_invalid"],
+    [{ ...valid, NEWS_SINGLE_SOURCE_GRANT_REF: "bad ref with spaces" }, "grant_ref_invalid"],
+    [{ ...valid, NEWS_SINGLE_SOURCE_GRANT_REF: 123456 }, "grant_ref_invalid"],
+    [{ ...valid, NEWS_SINGLE_SOURCE_GRANT_UNTIL: "2026-08-17" }, "grant_until_invalid"],
+    [{ ...valid, NEWS_SINGLE_SOURCE_GRANT_UNTIL: "2026-08-17T00:00:00Z" }, "grant_until_invalid"],
+    [{ ...valid, NEWS_SINGLE_SOURCE_GRANT_UNTIL: "not-a-date" }, "grant_until_invalid"],
+    [{ ...valid, NEWS_SINGLE_SOURCE_GRANT_UNTIL: valid.NEWS_SINGLE_SOURCE_GRANT_UNTIL }, "grant_expired"],
+    [{ ...valid, NEWS_SINGLE_SOURCE_GRANT_UNTIL: "2026-08-15T23:59:59.999Z" }, "grant_expired"],
+  ];
+  for (const [env, reason] of cases) {
+    const expired = env.NEWS_SINGLE_SOURCE_GRANT_UNTIL === valid.NEWS_SINGLE_SOURCE_GRANT_UNTIL;
+    const result = singleSource.singleSourcePolicy(env, expired ? Date.parse(valid.NEWS_SINGLE_SOURCE_GRANT_UNTIL) : now);
+    assert.deepEqual(result, { status: "invalid", reason }, JSON.stringify(env));
+  }
+  // No single-source variable at all keeps the legacy protocol. Any variable
+  // that opts in must never silently fall back on invalid or expired input.
+  const headers = new Headers({ "x-news-protocol": "2" });
+  assert.equal(singleSource.protocolForRequest(headers, {}, now).ok, true);
+  assert.equal(singleSource.protocolForRequest(headers, {}, now).protocol, 2);
+});
+
+test("RPL-02 protocol agreement gate rejects cross-protocol and mismatched grant requests", () => {
+  const now = Date.UTC(2026, 7, 16);
+  const policy = {
+    NEWS_SINGLE_SOURCE_MODE: "433",
+    NEWS_SINGLE_SOURCE_GRANT_REF: "rpl02-grant-433",
+    NEWS_SINGLE_SOURCE_GRANT_UNTIL: "2026-08-17T00:00:00.000Z",
+  };
+  const headers = values => new Headers(values);
+  const matching = { "x-news-protocol": "3", "x-news-grant-ref": policy.NEWS_SINGLE_SOURCE_GRANT_REF,
+    "x-news-grant-until": policy.NEWS_SINGLE_SOURCE_GRANT_UNTIL };
+
+  assert.deepEqual(singleSource.protocolForRequest(headers({ "x-news-protocol": "2" }), {}, now),
+    { ok: true, protocol: 2 });
+  for (const request of [headers({}), headers({ "x-news-protocol": "1" }), headers({ "x-news-protocol": "3" })]) {
+    assert.deepEqual(singleSource.protocolForRequest(request, {}, now),
+      { ok: false, status: 400, error: "protocol_required" });
+  }
+  assert.deepEqual(singleSource.protocolForRequest(headers({
+    "x-news-protocol": "2",
+    "x-news-grant-ref": matching["x-news-grant-ref"],
+    "x-news-grant-until": matching["x-news-grant-until"],
+  }), policy, now), { ok: false, status: 400, error: "protocol_required" });
+  assert.deepEqual(singleSource.protocolForRequest(headers({ "x-news-protocol": "3" }), {}, now),
+    { ok: false, status: 400, error: "protocol_required" });
+  for (const request of [
+    headers({ "x-news-protocol": "3" }),
+    headers({ "x-news-protocol": "3", "x-news-grant-ref": "wrong-grant-ref", "x-news-grant-until": matching["x-news-grant-until"] }),
+    headers({ "x-news-protocol": "3", "x-news-grant-ref": matching["x-news-grant-ref"], "x-news-grant-until": "2026-08-18T00:00:00.000Z" }),
+  ]) {
+    assert.deepEqual(singleSource.protocolForRequest(request, policy, now),
+      { ok: false, status: 403, error: "grant_required" });
+  }
+  assert.deepEqual(singleSource.protocolForRequest(headers(matching), policy, now), {
+    ok: true, protocol: 3,
+    policy: { mode: "433", grantRef: policy.NEWS_SINGLE_SOURCE_GRANT_REF, grantUntil: policy.NEWS_SINGLE_SOURCE_GRANT_UNTIL },
+  });
+  const invalidEnvironments = [
+    { NEWS_SINGLE_SOURCE_MODE: "433" },
+    { ...policy, NEWS_SINGLE_SOURCE_GRANT_REF: "bad ref" },
+    { ...policy, NEWS_SINGLE_SOURCE_GRANT_UNTIL: "2026-08-01T00:00:00.000Z" },
+  ];
+  for (const env of invalidEnvironments) {
+    for (const request of [headers({ "x-news-protocol": "2" }), headers(matching)]) {
+      assert.deepEqual(singleSource.protocolForRequest(request, env, now),
+        { ok: false, status: 403, error: "single_source_policy_invalid" });
+    }
+  }
+});
+
+test("RPL-02 deployed Worker keeps single-source mode disabled and legacy sync fails closed", async () => {
+  const sidecarServer = await readFile(path.join(root, "lib/news/sidecar.server.ts"), "utf8");
+  const siteSync = await readFile(path.join(root, "lib/news/sync.server.ts"), "utf8");
+  const sidecar = await readFile(path.join(root, "sidecar/src/index.ts"), "utf8");
+  const config = await readFile(path.join(root, "sidecar/wrangler.jsonc"), "utf8");
+  assert.match(sidecarServer, /import\("cloudflare:workers"\)[\s\S]*?return \{\};/);
+  assert.match(siteSync, /singleSourcePolicy\(process\.env\)\.status !== "disabled"/);
+  assert.match(siteSync, /single_source_requires_sidecar_protocol/);
+  assert.match(sidecar, /configuration_single_source/);
+  assert.match(sidecar, /NEWS_SINGLE_SOURCE_MODE/);
+  assert.match(sidecar, /NEWS_GRANT_REF_HEADER/);
+  assert.match(sidecar, /NEWS_GRANT_UNTIL_HEADER/);
+  const shared = await readFile(path.join(root, "lib/news/single-source.ts"), "utf8");
+  assert.match(shared, /NEWS_GRANT_REF_HEADER = "x-news-grant-ref"/);
+  assert.match(shared, /NEWS_GRANT_UNTIL_HEADER = "x-news-grant-until"/);
+  assert.deepEqual(JSON.parse(config).triggers.crons, []);
+  assert.equal(JSON.parse(config).vars, undefined);
+  assert.equal(JSON.parse(config).secrets, undefined);
+});

@@ -21,6 +21,17 @@ import {
 import type { AIProvider, AIUsage, ArticleProposal, AssertionForArticle, EventCandidateProposal, RawPostAIInput, RawPostAnalysis } from "./types";
 import { NEWS_PIPELINE_VERSION } from "./types";
 import { parseArticleProposal, parseRawPostAnalysis } from "./validation";
+import {
+  NEWS_DUAL_PROTOCOL,
+  NEWS_SINGLE_SOURCE_PROTOCOL,
+  protocolForRequest,
+  singleSourcePolicy,
+  sourcesForProtocol,
+  type NewsProtocol,
+  type NewsSource,
+  type SingleSourceEnv,
+  type SingleSourcePolicy,
+} from "./single-source";
 
 const LEASE_NAME = "news-sidecar-sync-v1";
 const LEASE_SECONDS = 270;
@@ -31,7 +42,10 @@ const GEMINI_ERROR_CLASSES = new Set<GeminiErrorClass>([
   "timeout", "network", "upstream_5xx", "http_error", "schema_invalid",
 ]);
 
-type RuntimeEnvironment = { NEWS_SIDECAR_TOKEN?: unknown };
+type RuntimeEnvironment = SingleSourceEnv & { NEWS_SIDECAR_TOKEN?: unknown };
+export type SidecarProtocolConfig =
+  | { protocol: typeof NEWS_DUAL_PROTOCOL }
+  | { protocol: typeof NEWS_SINGLE_SOURCE_PROTOCOL; policy: SingleSourcePolicy };
 type SafeError = {
   error_class: GeminiErrorClass;
   retryable: boolean;
@@ -127,6 +141,27 @@ export async function authorizeSidecar(request: Request): Promise<401 | 403 | nu
   return await equalToken(header.slice(7), configured) ? null : 403;
 }
 
+export async function authorizeSidecarProtocol(request: Request) {
+  return protocolForRequest(request.headers, await runtimeEnvironment());
+}
+
+async function currentProtocolConfig(): Promise<SidecarProtocolConfig> {
+  const resolved = singleSourcePolicy(await runtimeEnvironment());
+  if (resolved.status === "invalid") throw new Error("single_source_policy_invalid");
+  if (resolved.status === "active") {
+    return { protocol: NEWS_SINGLE_SOURCE_PROTOCOL, policy: resolved.policy };
+  }
+  return { protocol: NEWS_DUAL_PROTOCOL };
+}
+
+function requireProtocol(value: unknown, config: SidecarProtocolConfig): void {
+  if (value !== config.protocol) throw new Error("schema_invalid");
+}
+
+function allowedSources(config: SidecarProtocolConfig): readonly NewsSource[] {
+  return sourcesForProtocol(config.protocol);
+}
+
 export async function readSidecarJson(request: Request): Promise<unknown> {
   const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/.test(contentType)) throw new Error("content_type_invalid");
@@ -141,8 +176,9 @@ function changed(result: D1Result): boolean {
   return result.success && Number(result.meta?.changes ?? 0) > 0;
 }
 
-export async function acquireSidecarState(database?: D1Database) {
+export async function acquireSidecarState(database?: D1Database, config?: SidecarProtocolConfig) {
   database ??= await getD1();
+  const selected = config ?? await currentProtocolConfig();
   const now = new Date().toISOString();
   const expiresAt = new Date(Date.now() + LEASE_SECONDS * 1_000).toISOString();
   const leaseToken = crypto.randomUUID();
@@ -154,7 +190,7 @@ export async function acquireSidecarState(database?: D1Database) {
   if (!changed(acquired)) return null;
   let sources;
   try {
-    sources = await beginFetch(database,{name:LEASE_NAME,owner:leaseToken},2);
+    sources = await beginFetch(database,{name:LEASE_NAME,owner:leaseToken},2,selected.protocol);
   } catch {
     await database.prepare("DELETE FROM pipeline_leases WHERE lease_name=? AND owner_token=?").bind(LEASE_NAME,leaseToken).run();
     return null;
@@ -164,7 +200,7 @@ export async function acquireSidecarState(database?: D1Database) {
   return {
     lease_token: leaseToken,
     lease_expires_at: expiresAt,
-    protocol: 2, sources,
+    protocol: selected.protocol, sources,
     ai_probe_required: !probe?.last_success_at,
     limits: { max_pages_per_source: 2, max_ai_tasks: 1 },
   };
@@ -185,11 +221,12 @@ function post(value: unknown, source: "fabriziorom" | "433"): PublicInstagramPos
   return { source, id: requiredString(row.id, 200), caption: nullableString(row.caption, 20_000), media_type: requiredString(row.media_type, 40), permalink, timestamp: timestamp(row.timestamp) };
 }
 
-function segment(value: unknown): Segment {
+function segment(value: unknown, protocol: NewsProtocol): Segment {
   const row=object(value);
   exactKeys(row,["source","fetch_id","success","pages","next_cursor","possible_gap","error_class","watermark_post_id"]);
   const source=row.source as Segment["source"];
-  if (!SOURCES.has(source) || !Array.isArray(row.pages) || typeof row.success!=="boolean" ||
+  if (!SOURCES.has(source) || !sourcesForProtocol(protocol).includes(source) ||
+      !Array.isArray(row.pages) || typeof row.success!=="boolean" ||
       typeof row.possible_gap!=="boolean") throw new Error("schema_invalid");
   const pages=row.pages.map(item=>{
     const p=object(item);
@@ -206,17 +243,19 @@ function segment(value: unknown): Segment {
 
 export async function prepareSidecarCycle(value: unknown, database?: D1Database) {
   database ??= await getD1();
+  const config = await currentProtocolConfig();
   const row = object(value);
-  if (row.protocol !== 2) throw new Error("schema_invalid");
+  requireProtocol(row.protocol, config);
   exactKeys(row, ["protocol", "action", "lease_token", "sources"]);
-  if (row.action !== "prepare" || !Array.isArray(row.sources) || row.sources.length !== 2) throw new Error("schema_invalid");
+  const expected = allowedSources(config);
+  if (row.action !== "prepare" || !Array.isArray(row.sources) || row.sources.length !== expected.length) throw new Error("schema_invalid");
   const leaseToken = requiredString(row.lease_token, 100);
   if (!await validLease(database, leaseToken)) throw new Error("lease_invalid");
   const unique = new Set(row.sources.map((item) => object(item).source));
-  if (unique.size !== 2 || !unique.has("433") || !unique.has("fabriziorom")) throw new Error("schema_invalid");
+  if (unique.size !== expected.length || expected.some((source) => !unique.has(source))) throw new Error("schema_invalid");
   const lease = { name: LEASE_NAME, owner: leaseToken };
-  const observed = await acceptFetch(database,lease,row.sources.map(segment));
-  const prepared = await prepareSidecarTasks({ database, lease, provider: { provider: "gemini", model: GEMINI_NEWS_MODEL }, limit: 1 });
+  const observed = await acceptFetch(database,lease,row.sources.map((item) => segment(item, config.protocol)),config.protocol);
+  const prepared = await prepareSidecarTasks({ database, lease, provider: { provider: "gemini", model: GEMINI_NEWS_MODEL }, limit: 1, protocol: config.protocol });
   return {
     observed_posts: observed,
     deterministic_rejections: prepared.rejected,
@@ -258,7 +297,7 @@ function probeWrite(database: D1Database, value: unknown) {
     updated_at = excluded.updated_at`).bind(now, row.ok ? now : null, error?.error_class ?? null, row.ok ? 0 : 1, now);
 }
 
-async function processingTask(database: D1Database, result: Record<string, unknown>, owner: string) {
+async function processingTask(database: D1Database, result: Record<string, unknown>, owner: string, protocol: NewsProtocol) {
   const runId = requiredString(result.run_id, 100);
   const revisionId = requiredString(result.revision_id, 200);
   const generation = requiredString(result.generation, 100);
@@ -278,27 +317,31 @@ async function processingTask(database: D1Database, result: Record<string, unkno
     nonNegativeInteger(result.observation_seq),requiredString(result.content_hash),
   ).first<PendingRevision & { retry_count: number }>();
   if (!pending) throw new Error("run_not_claimed");
+  if (protocol === NEWS_SINGLE_SOURCE_PROTOCOL && pending.source !== "433") throw new Error("run_not_claimed");
   return { pending, claim: { runId, retryCount: pending.retry_count, generation, lease: { name: LEASE_NAME, owner } } };
 }
 
 // An authenticated, point-in-time preflight. Return only the decision.
 // The Worker must never reuse a response for another dispatch.
 export async function authorizeDispatch(value: unknown, database: D1Database) {
+  const config = await currentProtocolConfig();
   const row = object(value);
-  if (row.protocol !== 2 || row.action !== "authorize") throw new Error("schema_invalid");
+  requireProtocol(row.protocol, config);
+  if (row.action !== "authorize") throw new Error("schema_invalid");
   const owner = requiredString(row.lease_token,100);
   const base = ["protocol","action","lease_token","stage"];
   if (row.stage === "meta") {
     exactKeys(row,[...base,"source","fetch_id"]);
     const source = requiredString(row.source);
     if (!SOURCES.has(source)) throw new Error("schema_invalid");
-    await authorizePage(database,{name:LEASE_NAME,owner},source,requiredString(row.fetch_id,100));
+    if (!allowedSources(config).includes(source as NewsSource)) throw new Error("lease_invalid");
+    await authorizePage(database,{name:LEASE_NAME,owner},source,requiredString(row.fetch_id,100),config.protocol);
   } else {
     const stage = requiredString(row.stage);
     if (!["probe","analysis","assertions","events","article"].includes(stage)) throw new Error("schema_invalid");
     exactKeys(row,[...base,"run_id","generation","revision_id","observation_id","observation_seq","content_hash",
       ...(stage === "article" ? ["event_key","assertion_ids"] : [])]);
-    const {pending,claim} = await processingTask(database,row,owner);
+    const {pending,claim} = await processingTask(database,row,owner,config.protocol);
     if (stage === "article") {
       if (!Array.isArray(row.assertion_ids)) throw new Error("schema_invalid");
       await authorizeModel(database,pending,claim,{
@@ -312,20 +355,22 @@ export async function authorizeDispatch(value: unknown, database: D1Database) {
 }
 
 export async function prepareArticleEvidence(value: unknown, database: D1Database) {
+  const config = await currentProtocolConfig();
   const row = object(value);
-  if (row.protocol !== 2) throw new Error("schema_invalid");
+  requireProtocol(row.protocol, config);
   exactKeys(row, ["protocol", "action", "lease_token", "run_id", "generation", "revision_id", "observation_id", "observation_seq", "content_hash", "analysis"]);
   const owner = requiredString(row.lease_token, 100);
   if (!await validLease(database, owner)) throw new Error("lease_invalid");
-  const { pending, claim } = await processingTask(database, row, owner);
+  const { pending, claim } = await processingTask(database, row, owner, config.protocol);
   const analysis = enforceAnalysisInvariants({ source: pending.source, source_post_timestamp: pending.source_published_at, caption: pending.caption_raw ?? "" }, sidecarAnalysis(row.analysis));
   return sidecarDraftEvidence(database, pending, analysis, claim);
 }
 
 export async function finishSidecarCycle(value: unknown, database?: D1Database) {
+  const config = await currentProtocolConfig();
   database ??= await getD1();
   const row = object(value);
-  if (row.protocol !== 2) throw new Error("schema_invalid");
+  requireProtocol(row.protocol, config);
   exactKeys(row, ["protocol", "action", "lease_token", "ai_probe", "results"]);
   if (row.action !== "results" || !Array.isArray(row.results) || row.results.length > 1) throw new Error("schema_invalid");
   const leaseToken = requiredString(row.lease_token, 100);
@@ -335,7 +380,7 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
   for (const item of row.results) {
     const result = object(item);
     exactKeys(result, ["run_id", "generation", "revision_id", "observation_id", "observation_seq", "content_hash", "analysis", "articles", "usage", "error"]);
-    const { pending, claim } = await processingTask(database, result, leaseToken);
+    const { pending, claim } = await processingTask(database, result, leaseToken, config.protocol);
     if (result.error !== null) {
       const error = safeError(result.error);
       const providerError = new AIProviderError(error.error_class, error.retryable, { httpStatus: error.http_status, googleCode: error.google_code, googleStatus: error.google_status });
@@ -385,7 +430,7 @@ export async function finishSidecarCycle(value: unknown, database?: D1Database) 
     retryable_failures = excluded.retryable_failures, needs_review_count = excluded.needs_review_count,
     updated_at = excluded.updated_at`).bind(now, now, summary.retryable, summary.needsReview, now),
     leaseGuard(database, { name: LEASE_NAME, owner: leaseToken }),
-    releaseFetch(database,{ name: LEASE_NAME, owner: leaseToken }),
+    releaseFetch(database,{ name: LEASE_NAME, owner: leaseToken }, config.protocol),
     database.prepare("DELETE FROM pipeline_leases WHERE lease_name = ? AND owner_token = ?").bind(LEASE_NAME, leaseToken),
   ]);
   return summary;
