@@ -17,6 +17,7 @@ import {
 } from "../../lib/matches/normalize";
 import { controlledChineseTeamName } from "../../lib/matches/team-names";
 import type { PublicOverviewFixture } from "../../lib/matches/types";
+import type { MatchFreshnessAssessment } from "../../lib/matches/freshness";
 import { OverviewMatchCard } from "./OverviewMatchCard";
 
 export type ScheduleViewMode = "today" | "week" | "upcoming" | "date";
@@ -27,6 +28,7 @@ type MatchCentreBoardProps = {
   todayKey: string;
   lastSyncedAt: string | null;
   lastDataReceivedAt: string | null;
+  freshness?: MatchFreshnessAssessment;
   initialView: ScheduleViewMode;
   initialDate: string;
   initialCompetition: string;
@@ -39,6 +41,7 @@ export function MatchCentreBoard({
   todayKey,
   lastSyncedAt,
   lastDataReceivedAt,
+  freshness,
   initialView,
   initialDate,
   initialCompetition,
@@ -186,6 +189,11 @@ export function MatchCentreBoard({
               <p>最新資料更新：{formatTaipeiDateTime(lastDataReceivedAt)}</p>
             ) : null}
             <p>所有開賽時間統一換算為台灣時間（UTC+8）</p>
+            {freshness?.hintZh ? (
+              <p className="freshness-hint" role="note">
+                {freshness.hintZh}
+              </p>
+            ) : null}
           </div>
         ) : null}
       </div>

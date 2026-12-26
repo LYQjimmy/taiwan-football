@@ -12,6 +12,7 @@ import {
   formatTaipeiDateHeading,
   taipeiDateKey,
 } from "../lib/matches/normalize";
+import { evaluateMatchFreshness } from "../lib/matches/freshness";
 import { listAllUpcomingFixtures } from "../lib/matches/public.server";
 import { FavoriteCompetitionButton } from "./components/FavoriteButtons";
 import { MyFootballShortcutCard } from "./components/MyFootballShortcutCard";
@@ -128,6 +129,11 @@ export default async function Home() {
   ]);
 
   const todayKey = taipeiDateKey(new Date());
+  const matchesFreshness = evaluateMatchFreshness(
+    matchesResult.lastSyncedAt,
+    matchesResult.lastDataReceivedAt,
+    Date.now(),
+  );
   const todayLabel = formatTaipeiDateHeading(todayKey);
   const todayFixtures = matchesResult.fixtures.filter(
     (fixture) => taipeiDateKey(fixture.kickoffAt) === todayKey,
@@ -221,6 +227,13 @@ export default async function Home() {
                     ? `今日焦點與近期賽事（今日 ${todayFixtures.length} 場）`
                     : "近期即將開踢"}
                 </h2>
+                {!matchesResult.unavailable &&
+                previewFixtures.length > 0 &&
+                matchesFreshness.hintZh ? (
+                  <p className="freshness-hint" role="note">
+                    {matchesFreshness.hintZh}
+                  </p>
+                ) : null}
               </div>
               <div className="home-block-head__links">
                 <Link className="digest-link" href="/matches?view=today">
