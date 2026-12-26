@@ -1,4 +1,5 @@
 import "server-only";
+import { unsafeNewsData } from "../news/rules";
 
 import type {
   AIProvider,
@@ -7,11 +8,15 @@ import type {
   RawPostAIInput,
   RawPostAnalysis,
 } from "../news/types";
-import { parseArticleProposal, parseRawPostAnalysis } from "../news/validation";
+import { parseArticleProposal } from "../news/validation";
+import { analyzeGeminiPost } from "./gemini-analysis";
 import {
-  GEMINI_ANALYSIS_SCHEMA,
-  GEMINI_ANALYSIS_SYSTEM,
   GEMINI_ARTICLE_SCHEMA,
+  articleInput,
+  GeminiOutputError,
+  addUsage,
+  readGeminiOutput,
+  minimalResult,
   GEMINI_ARTICLE_SYSTEM,
   GEMINI_MINIMAL_SCHEMA,
   GEMINI_MINIMAL_SYSTEM,
@@ -43,6 +48,7 @@ export class AIProviderError extends Error {
   readonly errorClass: GeminiErrorClass;
   readonly retryable: boolean;
   readonly metadata: GeminiErrorMetadata;
+  readonly usage: AIUsage = { inputTokens: null, outputTokens: null };
 
   constructor(errorClass: GeminiErrorClass, retryable: boolean, metadata: Partial<GeminiErrorMetadata> = {}) {
     super(`AI provider ${errorClass}`);
@@ -53,6 +59,8 @@ export class AIProviderError extends Error {
       httpStatus: metadata.httpStatus ?? null,
       googleCode: metadata.googleCode ?? null,
       googleStatus: metadata.googleStatus ?? null,
+      ...(metadata.outputField ? { outputField: metadata.outputField } : {}),
+      ...(metadata.outputFailure ? { outputFailure: metadata.outputFailure } : {}),
     };
   }
 
@@ -76,41 +84,11 @@ async function apiKey(): Promise<string> {
   return value.trim();
 }
 
-function minimalResult(value: unknown): { ok: true } {
-  if (!value || typeof value !== "object" || (value as Record<string, unknown>).ok !== true) {
-    throw new Error("schema_invalid");
-  }
-  return { ok: true };
-}
-
-function usage(payload: Record<string, unknown>): AIUsage {
-  const value = payload.usageMetadata;
-  if (!value || typeof value !== "object") return { inputTokens: null, outputTokens: null };
-  const row = value as Record<string, unknown>;
-  return {
-    inputTokens: typeof row.promptTokenCount === "number" ? row.promptTokenCount : null,
-    outputTokens: typeof row.candidatesTokenCount === "number" ? row.candidatesTokenCount : null,
-  };
-}
-
-function responseText(payload: Record<string, unknown>): string {
-  const candidates = payload.candidates;
-  if (!Array.isArray(candidates) || !candidates[0] || typeof candidates[0] !== "object") throw new AIProviderError("schema_invalid", false);
-  const content = (candidates[0] as Record<string, unknown>).content;
-  if (!content || typeof content !== "object") throw new AIProviderError("schema_invalid", false);
-  const parts = (content as Record<string, unknown>).parts;
-  if (!Array.isArray(parts)) throw new AIProviderError("schema_invalid", false);
-  const text = parts.flatMap((part) => {
-    if (!part || typeof part !== "object") return [];
-    const value = (part as Record<string, unknown>).text;
-    return typeof value === "string" ? [value] : [];
-  }).join("");
-  if (!text) throw new AIProviderError("schema_invalid", false);
-  return text;
-}
-
-async function generate<T>(systemInstruction: string, input: unknown, schema: unknown, parse: (value: unknown) => T): Promise<{ value: T; usage: AIUsage }> {
+async function generate<T>(systemInstruction: string, input: unknown, schema: unknown, parse: (value: unknown) => T,
+  beforeSend: (() => Promise<void>) | null, total: AIUsage = { inputTokens: null, outputTokens: null }): Promise<{ value: T; usage: AIUsage }> {
+  if (unsafeNewsData(input)) throw new AIProviderError("schema_invalid", false);
   const key = await apiKey();
+  if (beforeSend !== null) await beforeSend();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
@@ -124,7 +102,8 @@ async function generate<T>(systemInstruction: string, input: unknown, schema: un
           contents: [{ role: "user", parts: [{ text: JSON.stringify(input) }] }],
           generationConfig: { responseMimeType: "application/json", responseJsonSchema: schema },
         }),
-        redirect: "error",
+        // workerd supports manual on the pinned compatibility date. Reject all 3xx below.
+        redirect: "manual",
         signal: controller.signal,
       },
     );
@@ -151,17 +130,23 @@ async function generate<T>(systemInstruction: string, input: unknown, schema: un
         httpStatus: response.status, googleCode, googleStatus,
       });
     }
-    const payload = (await response.json()) as Record<string, unknown>;
     try {
-      return { value: parse(JSON.parse(responseText(payload))), usage: usage(payload) };
+      return await readGeminiOutput(response, parse, total);
     } catch (error) {
-      if (error instanceof AIProviderError) throw error;
-      throw new AIProviderError("schema_invalid", false);
+      if (!(error instanceof GeminiOutputError)) {
+        const timeout = controller.signal.aborted || (error instanceof Error && error.name === "AbortError");
+        throw new AIProviderError(timeout ? "timeout" : "network", true, {
+          httpStatus: response.status, outputFailure: "response_read",
+        });
+      }
+      throw new AIProviderError("schema_invalid", false, { httpStatus: response.status, outputFailure: error.reason, outputField: error.field });
     }
   } catch (error) {
-    if (error instanceof GeminiConfigurationError || error instanceof AIProviderError) throw error;
-    if (controller.signal.aborted) throw new AIProviderError("timeout", true);
-    throw new AIProviderError("network", true);
+    if (error instanceof GeminiConfigurationError) throw error;
+    const failure = error instanceof AIProviderError ? error :
+      new AIProviderError(controller.signal.aborted ? "timeout" : "network", true);
+    addUsage(failure.usage, total);
+    throw failure;
   } finally {
     clearTimeout(timeout);
   }
@@ -173,19 +158,43 @@ export async function runGeminiMinimalTest(): Promise<{ ok: true; model: string;
     { test: "ok" },
     GEMINI_MINIMAL_SCHEMA,
     minimalResult,
+    null, // Standalone configuration check, with no source or task data.
   );
   return { ok: true, model: GEMINI_NEWS_MODEL, usage: result.usage };
 }
 
 export class GeminiProvider implements AIProvider {
+  constructor(private readonly budget?: {
+    reserve: () => Promise<void>;
+    stop: (error: AIProviderError) => Promise<void>;
+  }) {}
+
+  private async dispatch<T>(beforeSend: () => Promise<void>, send: (check: () => Promise<void>) => Promise<T>) {
+    const budget = this.budget;
+    if (!budget) return send(beforeSend);
+    return send(async () => {
+      await budget.reserve();
+      await beforeSend(); // Keep task and grant validation immediately before fetch.
+    }).catch(async error => {
+      if (error instanceof AIProviderError && [401,403,429].includes(error.metadata.httpStatus ?? 0))
+        await budget.stop(error);
+      throw error;
+    });
+  }
+
   readonly provider = "gemini";
   readonly model = GEMINI_NEWS_MODEL;
 
-  analyzeRawPost(input: RawPostAIInput): Promise<{ value: RawPostAnalysis; usage: AIUsage }> {
-    return generate(GEMINI_ANALYSIS_SYSTEM, input, GEMINI_ANALYSIS_SCHEMA, parseRawPostAnalysis);
+  async analyzeRawPost(input: RawPostAIInput, beforeSend: () => Promise<void>): Promise<{ value: RawPostAnalysis; usage: AIUsage }> {
+    const usage: AIUsage = { inputTokens: null, outputTokens: null };
+    const value = await analyzeGeminiPost(input, async (_stage, system, data, schema, parse) => {
+      const result = await this.dispatch(beforeSend, check => generate(system, data, schema, parse, check, usage));
+      return result.value;
+    });
+    return { value, usage };
   }
 
-  writeArticle(input: Parameters<AIProvider["writeArticle"]>[0]): Promise<{ value: ArticleProposal; usage: AIUsage }> {
-    return generate(GEMINI_ARTICLE_SYSTEM, input, GEMINI_ARTICLE_SCHEMA, parseArticleProposal);
+  writeArticle(input: Parameters<AIProvider["writeArticle"]>[0], beforeSend: () => Promise<void>): Promise<{ value: ArticleProposal; usage: AIUsage }> {
+    return this.dispatch(beforeSend, check => generate(GEMINI_ARTICLE_SYSTEM, articleInput(input.assertions), GEMINI_ARTICLE_SCHEMA, parseArticleProposal, check));
   }
 }

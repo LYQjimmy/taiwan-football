@@ -1,5 +1,5 @@
 import { getD1 } from "../../../../../db";
-import { authorizeSidecar, finishSidecarCycle, prepareSidecarCycle, readSidecarJson } from "../../../../../lib/news/sidecar.server";
+import { authorizeDispatch, authorizeSidecar, prepareArticleEvidence, finishSidecarCycle, prepareSidecarCycle, readSidecarJson } from "../../../../../lib/news/sidecar.server";
 
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
 
@@ -17,11 +17,14 @@ export async function POST(request: Request) {
   try {
     const body = await readSidecarJson(request);
     const action = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>).action : null;
-    const result = action === "prepare"
-      ? await prepareSidecarCycle(body, await getD1())
-      : action === "results"
-        ? await finishSidecarCycle(body, await getD1())
-        : (() => { throw new Error("schema_invalid"); })();
+    let result;
+    switch (action) {
+      case "authorize": result = await authorizeDispatch(body, await getD1()); break;
+      case "prepare": result = await prepareSidecarCycle(body, await getD1()); break;
+      case "evidence": result = await prepareArticleEvidence(body, await getD1()); break;
+      case "results": result = await finishSidecarCycle(body, await getD1()); break;
+      default: throw new Error("schema_invalid");
+    }
     return Response.json({ status: "ok", result }, { status: 200, headers: HEADERS });
   } catch (error) {
     return failure(error);

@@ -1,3 +1,4 @@
+import { importWorker } from "./import-worker.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -6,7 +7,7 @@ const productionUrl =
 const mode = process.env.SEO_TEST_MODE ?? "production";
 const workerUrl = new URL("../dist/server/index.js", import.meta.url);
 workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}`);
-const { default: worker } = await import(workerUrl.href);
+const { default: worker } = await importWorker(workerUrl.href);
 
 async function fetchPath(pathname) {
   return worker.fetch(
@@ -213,6 +214,10 @@ test(
       `${productionUrl}/matches/europa-league`,
       `${productionUrl}/matches/conference-league`,
       `${productionUrl}/matches/nations-league`,
+      `${productionUrl}/matches/euro`,
+      `${productionUrl}/matches/copa-america`,
+      `${productionUrl}/matches/asian-cup`,
+      `${productionUrl}/matches/world-cup-qualifiers`,
       `${productionUrl}/transfer-news`,
       `${productionUrl}/about`,
     ]);
@@ -308,12 +313,13 @@ test(
 );
 
 test(
-  "match centre and all nine competition routes are indexable and public",
+  "match centre and all thirteen competition routes are indexable and public",
   { skip: mode !== "production" },
   async () => {
     const competitionRoutes = [
       "premier-league", "laliga", "bundesliga", "serie-a", "ligue-1",
       "champions-league", "europa-league", "conference-league", "nations-league",
+      "euro", "copa-america", "asian-cup", "world-cup-qualifiers",
     ];
     const [matchesResponse, newsResponse, sitemapResponse, ...competitionResponses] = await Promise.all([
       fetchPath("/matches"),
@@ -337,6 +343,10 @@ test(
     assert.match(matches, /五大聯賽/);
     assert.match(matches, /歐洲賽事/);
     assert.match(matches, /國家隊/);
+    assert.match(matches, /歐國盃/);
+    assert.match(matches, /美洲盃/);
+    assert.match(matches, /亞洲盃/);
+    assert.match(matches, /世界盃資格賽/);
     assert.doesNotMatch(matches, /功能待開發，敬請期待/);
     assert.match(news, /新聞正在整理中|新聞資料暫時無法載入/);
     assert.match(metaContent(matches, "name", "robots") ?? "", /index/i);

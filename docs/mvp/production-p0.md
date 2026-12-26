@@ -1,0 +1,7 @@
+# P0 direct Cloudflare release
+
+Existing Sites v27 and all four private staging Workers are untouched. P0 uses a separate Worker and database in the approved account. No image binding, sidecars, cron, provider credentials, admin, internal APIs or live data reads.
+
+Run `node scripts/mvp/production.mjs build` from a clean checkout with locked dependencies. This makes a fresh Git snapshot, sets the new public canonical origin, checks RSC hashes, runs isolated D1 smoke tests and both Wrangler dry-runs. `node scripts/mvp/production.mjs verify` checks the selected artifact's source and SHA-256. Both commands are offline-only. The two generated configurations are private (`wrangler.json`) and public (`wrangler.public.json`); never deploy the latter until the private deployment has been verified and public activation authorized.
+
+After CI passes, an authorized operator verifies actual account, free plan, target database name/UUID and empty schema, confirms no existing production Worker, then applies the nine migrations to the new production DB only and deploys the private configuration. Verify the migration list, foreign keys, deployed binding and Worker version, empty Cron/routes and disabled preview/subdomain. Preserve the original Sites deployment as rollback; public activation is separately approved, and rollback is deployment of the private configuration. Never reuse staging migrations, secrets or data.

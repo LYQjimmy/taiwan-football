@@ -1,46 +1,20 @@
-export const NEWS_PIPELINE_VERSION = "news-v1.5";
-export const NEWS_PROMPT_VERSION = "news-understanding-v1";
-export const NEWS_SCHEMA_VERSION = "news-understanding-v1";
-export const ARTICLE_PROMPT_VERSION = "news-article-v1";
+import type { NewsEnum } from "./vocabulary";
 
-export type NewsDecision = "keep" | "reject" | "needs_review";
-export type NewsCategory = "transfer" | "personnel" | "major_news";
-export type TransferStatus =
-  | "rumour"
-  | "interest"
-  | "contact"
-  | "negotiations"
-  | "bid"
-  | "agreement"
-  | "here_we_go"
-  | "official";
-export type BidStatus =
-  | "none"
-  | "preparing"
-  | "submitted"
-  | "rejected"
-  | "accepted"
-  | "withdrawn";
-export type TransferOutcome =
-  | "pending"
-  | "completed"
-  | "collapsed"
-  | "cancelled"
-  | "staying";
-export type OfficialBasis =
-  | "first_party_official"
-  | "source_reports_official"
-  | null;
+// Processing identity stays stable. Prompt/schema labels apply to newly claimed work only.
+export const NEWS_PIPELINE_VERSION = "news-v1.5";
+export const NEWS_PROMPT_VERSION = "news-understanding-v3";
+export const NEWS_SCHEMA_VERSION = "news-understanding-v3";
+export const ARTICLE_PROMPT_VERSION = "news-article-evidence-v3";
+
+export type NewsDecision = NewsEnum<"decision">;
+export type NewsCategory = NewsEnum<"category">;
+export type TransferStatus = NewsEnum<"transfer_status">;
+export type BidStatus = NewsEnum<"bid_status">;
+export type TransferOutcome = NewsEnum<"transfer_outcome">;
+export type OfficialBasis = NewsEnum<"official_basis"> | null;
 
 export type TransferFee = {
-  precision:
-    | "exact"
-    | "approximate"
-    | "reported"
-    | "package"
-    | "free_transfer"
-    | "loan_fee"
-    | "undisclosed";
+  precision: NewsEnum<"precision">;
   amount: number | null;
   currency: string | null;
   base_fee: number | null;
@@ -53,14 +27,14 @@ export type SourceAssertionProposal = {
   subject_text: string;
   predicate: string;
   object_text: string | null;
-  modality: "possible" | "reported" | "expected" | "agreed" | "official";
+  modality: NewsEnum<"modality">;
   evidence_excerpt: string;
   confidence: number;
 };
 
 export type EventCandidateProposal = {
   category: NewsCategory;
-  subcategory: string | null;
+  subcategory: null;
   players: string[];
   clubs: string[];
   competitions: string[];
@@ -69,7 +43,7 @@ export type EventCandidateProposal = {
   transfer_status: TransferStatus | null;
   bid_status: BidStatus | null;
   transfer_outcome: TransferOutcome | null;
-  agreement_scope: "personal_terms" | "club_to_club" | "full_agreement" | "unknown" | null;
+  agreement_scope: NewsEnum<"agreement_scope"> | null;
   official_basis: OfficialBasis;
   transfer_fee: TransferFee;
   contract_length: string | null;
@@ -106,14 +80,16 @@ export type AssertionForArticle = {
   evidence_excerpt: string;
 };
 
+export type DraftEvidence = AssertionForArticle & { supported_claim: string; current_input: boolean };
+
 export type AIUsage = { inputTokens: number | null; outputTokens: number | null };
 
 export interface AIProvider {
   readonly provider: string;
   readonly model: string;
-  analyzeRawPost(input: RawPostAIInput): Promise<{ value: RawPostAnalysis; usage: AIUsage }>;
+  analyzeRawPost(input: RawPostAIInput, beforeSend: () => Promise<void>): Promise<{ value: RawPostAnalysis; usage: AIUsage }>;
   writeArticle(input: {
     event: EventCandidateProposal;
-    assertions: AssertionForArticle[];
-  }): Promise<{ value: ArticleProposal; usage: AIUsage }>;
+    assertions: DraftEvidence[];
+  }, beforeSend: () => Promise<void>): Promise<{ value: ArticleProposal; usage: AIUsage }>;
 }

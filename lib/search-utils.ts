@@ -1,0 +1,226 @@
+import { COMPETITIONS, type Competition } from "./matches/catalog";
+import { KNOWN_TEAMS } from "./matches/team-names";
+import { canonicalTeamKey } from "./matches/normalize";
+import type { PublicOverviewFixture, PublicTeamSummary } from "./matches/types";
+import type { PublicNewsArticle } from "./news/public.server";
+
+export type SearchResultType = "all" | "competitions" | "teams" | "fixtures" | "news";
+
+const COMPETITION_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  "premier-league": ["epl", "pl", "england", "英格蘭", "五大聯賽"],
+  "laliga": ["la liga", "pd", "spain", "西班牙", "五大聯賽"],
+  "bundesliga": ["bl1", "germany", "德國", "五大聯賽"],
+  "serie-a": ["sa", "italy", "義大利", "意甲", "五大聯賽"],
+  "ligue-1": ["fl1", "france", "法國", "五大聯賽"],
+  "champions-league": ["ucl", "cl", "歐戰", "大耳朵盃"],
+  "europa-league": ["uel", "歐戰", "歐聯"],
+  "conference-league": ["uecl", "歐會", "歐戰"],
+  "nations-league": ["unl", "國家隊"],
+  "euro": ["歐洲盃", "國家隊"],
+  "copa-america": ["美洲杯", "國家隊"],
+  "asian-cup": ["亞洲杯", "國家隊"],
+  "world-cup-qualifiers": ["wcq", "世預賽", "世界盃", "國家隊"],
+};
+
+const KNOWN_TEAM_BY_KEY = new Map(
+  KNOWN_TEAMS.map((entry) => [entry.canonicalKey, entry]),
+);
+
+export function normalizeSearchText(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(/(?<=\p{Script=Latin})\p{M}+/gu, "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\s_-]+/g, " ")
+    .trim();
+}
+
+export function tokenizeSearchQuery(query: string): string[] {
+  const normalized = normalizeSearchText(query);
+  if (!normalized) return [];
+  return normalized.split(" ").filter(Boolean).slice(0, 8);
+}
+
+/**
+ * Expands a single token with known bilingual football equivalents so searching
+ * e.g. "皇馬" also matches English-only news mentioning "Real Madrid", and
+ * searching "barcelona" also matches Chinese-only text mentioning "巴塞隆納" / "巴薩".
+ */
+export function expandBilingualToken(token: string): string[] {
+  const variants = new Set<string>([token]);
+
+  for (const team of KNOWN_TEAMS) {
+    const bag = [
+      team.canonicalKey,
+      team.name,
+      team.nameZh,
+      ...team.aliases,
+    ].map(normalizeSearchText);
+    if (bag.some((entry) => entry === token || (token.length >= 2 && entry.includes(token)))) {
+      for (const entry of bag) {
+        if (entry) variants.add(entry);
+      }
+    }
+  }
+
+  for (const competition of COMPETITIONS) {
+    const aliases = COMPETITION_ALIASES[competition.slug] ?? [];
+    const bag = [
+      competition.shortName,
+      competition.name,
+      competition.nameZh,
+      competition.slug,
+      ...(competition.footballDataCode ? [competition.footballDataCode] : []),
+      ...aliases,
+    ].map(normalizeSearchText);
+    if (bag.some((entry) => entry === token || (token.length >= 2 && entry.includes(token)))) {
+      for (const entry of bag) {
+        if (entry) variants.add(entry);
+      }
+    }
+  }
+
+  return [...variants];
+}
+
+function matchesTokens(haystackParts: readonly (string | null | undefined)[], tokens: string[]): boolean {
+  if (tokens.length === 0) return false;
+  const haystack = haystackParts
+    .filter((part): part is string => Boolean(part))
+    .map(normalizeSearchText)
+    .join(" | ");
+  if (!haystack) return false;
+
+  return tokens.every((token) => {
+    if (haystack.includes(token)) return true;
+    const expanded = expandBilingualToken(token);
+    return expanded.some((variant) => variant.length >= 2 && haystack.includes(variant));
+  });
+}
+
+export function searchCompetitions(query: string): Competition[] {
+  const tokens = tokenizeSearchQuery(query);
+  if (tokens.length === 0) return [];
+  return COMPETITIONS.filter((competition) => {
+    const aliases = COMPETITION_ALIASES[competition.slug] ?? [];
+    return matchesTokens(
+      [
+        competition.shortName,
+        competition.name,
+        competition.nameZh,
+        competition.slug,
+        competition.footballDataCode,
+        ...aliases,
+      ],
+      tokens,
+    );
+  });
+}
+
+export function searchTeams(
+  query: string,
+  syncedTeams: readonly PublicTeamSummary[],
+): PublicTeamSummary[] {
+  const tokens = tokenizeSearchQuery(query);
+  if (tokens.length === 0) return [];
+
+  const merged = new Map<string, PublicTeamSummary>();
+  for (const team of syncedTeams) {
+    merged.set(team.canonicalKey, team);
+  }
+  for (const catalogTeam of KNOWN_TEAMS) {
+    if (!merged.has(catalogTeam.canonicalKey)) {
+      merged.set(catalogTeam.canonicalKey, {
+        id: null,
+        canonicalKey: catalogTeam.canonicalKey,
+        name: catalogTeam.name,
+        nameZh: catalogTeam.nameZh,
+        upcomingCount: 0,
+        competitionSlugs: [catalogTeam.competitionSlug],
+        source: "catalog",
+      });
+    }
+  }
+
+  const matched: PublicTeamSummary[] = [];
+  for (const team of merged.values()) {
+    const known = KNOWN_TEAM_BY_KEY.get(team.canonicalKey);
+    const hit = matchesTokens(
+      [
+        team.name,
+        team.nameZh,
+        team.canonicalKey,
+        ...(known ? [known.name, known.nameZh, ...known.aliases] : []),
+      ],
+      tokens,
+    );
+    if (hit) matched.push(team);
+  }
+
+  return matched
+    .sort((a, b) => {
+      if (a.upcomingCount !== b.upcomingCount) return b.upcomingCount - a.upcomingCount;
+      if (a.source !== b.source) return a.source === "database" ? -1 : 1;
+      return (a.nameZh ?? a.name).localeCompare(b.nameZh ?? b.name, "zh-Hant-TW");
+    })
+    .slice(0, 24);
+}
+
+export function searchFixtures(
+  query: string,
+  fixtures: readonly PublicOverviewFixture[],
+): PublicOverviewFixture[] {
+  const tokens = tokenizeSearchQuery(query);
+  if (tokens.length === 0) return [];
+
+  return fixtures
+    .filter((fixture) => {
+      const homeKey = canonicalTeamKey(fixture.homeTeam.name);
+      const awayKey = canonicalTeamKey(fixture.awayTeam.name);
+      const homeKnown = KNOWN_TEAM_BY_KEY.get(homeKey);
+      const awayKnown = KNOWN_TEAM_BY_KEY.get(awayKey);
+      const compAliases = COMPETITION_ALIASES[fixture.competition.slug] ?? [];
+      return matchesTokens(
+        [
+          fixture.homeTeam.name,
+          fixture.homeTeam.nameZh,
+          ...(homeKnown ? homeKnown.aliases : []),
+          fixture.awayTeam.name,
+          fixture.awayTeam.nameZh,
+          ...(awayKnown ? awayKnown.aliases : []),
+          fixture.competition.shortName,
+          fixture.competition.name,
+          fixture.competition.nameZh,
+          fixture.competition.slug,
+          ...compAliases,
+          fixture.round,
+        ],
+        tokens,
+      );
+    })
+    .slice(0, 30);
+}
+
+export function searchNewsArticles(
+  query: string,
+  articles: readonly PublicNewsArticle[],
+): PublicNewsArticle[] {
+  const tokens = tokenizeSearchQuery(query);
+  if (tokens.length === 0) return [];
+
+  return articles.filter((article) =>
+    matchesTokens(
+      [
+        article.title,
+        article.summary,
+        ...article.clubs,
+        ...article.players,
+        ...article.competitions,
+        article.transfer?.from_club,
+        article.transfer?.to_club,
+      ],
+      tokens,
+    ),
+  );
+}

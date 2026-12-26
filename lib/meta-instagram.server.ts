@@ -180,6 +180,11 @@ function parseBusinessDiscoveryResponse(
   });
   const after = (payload as MetaBusinessDiscoveryResponse).business_discovery
     ?.media?.paging?.cursors?.after;
+  const paging=(payload as MetaBusinessDiscoveryResponse).business_discovery?.media?.paging;
+  if (posts.length!==media.length || media.some(item=>typeof item==="object" && item && "caption" in item && item.caption!=null && typeof item.caption!=="string") ||
+      (after!=null && (typeof after!=="string" || !/^[A-Za-z0-9_-]{1,2000}$/.test(after))) ||
+      (paging && "next" in paging && paging.next && !after))
+    throw new MetaInstagramUpstreamError("invalid_response");
   return { source, posts, nextCursor: typeof after === "string" && after ? after : null };
 }
 
@@ -267,22 +272,31 @@ export async function getPublicInstagramPosts(): Promise<
 export async function getInstagramSourcePages(options: {
   maxPages?: number;
   cursors?: Partial<Record<InstagramSource, string | null>>;
-} = {}): Promise<{ pages: InstagramSourcePage[]; failures: InstagramSource[] }> {
+  only433?: boolean;
+  beforePage: (source: InstagramSource) => Promise<void>;
+}): Promise<{ pages: InstagramSourcePage[]; failures: InstagramSource[] }> {
   const configuration = await readMetaConfiguration();
   const maxPages = Math.max(1, Math.min(options.maxPages ?? 3, 5));
   const pages: InstagramSourcePage[] = [];
   const failures: InstagramSource[] = [];
   for (const source of INSTAGRAM_SOURCES) {
+    if (options.only433 && source !== "433") continue;
     let cursor = options.cursors?.[source] ?? null;
-    try {
-      for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
+    const seen = new Set<string>();
+    for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
+      // Loss of authority stops the cycle, not just this provider page.
+      await options.beforePage(source);
+      try {
         const page = await fetchBusinessDiscoverySourcePage(source, configuration, cursor);
+        if (cursor) seen.add(cursor);
+        if (page.nextCursor && seen.has(page.nextCursor)) throw new MetaInstagramUpstreamError("invalid_response");
         pages.push(page);
         if (!page.nextCursor || page.posts.length === 0) break;
         cursor = page.nextCursor;
+      } catch {
+        failures.push(source);
+        break;
       }
-    } catch {
-      failures.push(source);
     }
   }
   return { pages, failures };

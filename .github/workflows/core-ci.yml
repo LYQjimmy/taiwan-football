@@ -1,0 +1,100 @@
+name: Core CI
+
+on:
+  pull_request:
+    branches:
+      - development
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+    paths:
+      - ".github/workflows/core-ci.yml"
+      - "app/**"
+      - "build/**"
+      - "config/**"
+      - "db/**"
+      - "docs/phase0/dependency-security.md"
+      - "drizzle/**"
+      - "lib/**"
+      - "matches-sidecar/**"
+      - "package.json"
+      - "package-lock.json"
+      - "public/**"
+      - "scripts/**"
+      - "sidecar/**"
+      - "tests/**"
+      - "types/**"
+      - "worker/**"
+      - "next.config.ts"
+      - "tsconfig.json"
+      - "vite.config.ts"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-ci-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Build, tests, and typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit
+
+      - name: Audit full and production dependency trees
+        run: |
+          npm audit --audit-level=high
+          npm audit --omit=dev --audit-level=high
+
+      - name: Run portable builds and existing tests
+        run: node scripts/check-local.mjs
+
+      - name: MVP policy, release and production smoke (synthetic, local only)
+        run: |
+          set -euo pipefail
+          node scripts/mvp/check-rsc.mjs
+          node --test scripts/mvp/security.test.mjs
+          node --test scripts/mvp/policy.test.mjs
+          node --test scripts/mvp/schema.test.mjs scripts/mvp/matches-release.test.mjs
+          node --test scripts/mvp/rel.test.mjs
+          node scripts/mvp/release.mjs
+          node scripts/mvp/smoke.mjs
+
+      - name: Staging artifact, mock authorization, preflight and isolated D1
+        env:
+          WRANGLER_SEND_METRICS: "false"
+          WRANGLER_WRITE_LOGS: "false"
+        run: |
+          set -euo pipefail
+          node --test scripts/mvp/staging.test.mjs
+          node scripts/mvp/staging.mjs build
+          node scripts/mvp/staging.mjs preflight
+          node scripts/mvp/staging.mjs migrate-local
+          node scripts/mvp/staging.mjs dry-run
+          node scripts/mvp/staging.mjs smoke
+
+      - name: Typecheck
+        run: npx tsc --noEmit --incremental false
+
+      - name: Test preview SEO behavior
+        run: node --test tests/seo.test.mjs
+        env:
+          SEO_TEST_MODE: preview
+          VERCEL: "1"

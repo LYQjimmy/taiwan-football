@@ -1,23 +1,11 @@
 {
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "taiwan-football-news-sidecar",
-  "main": "src/index.ts",
+  "main": "src/mvp.ts",
   "compatibility_date": "2026-08-09",
   "workers_dev": false,
-  "vars": {
-    "SITES_INTERNAL_BASE_URL": "https://football-competition-guide-tw.jimmy484002.chatgpt.site"
-  },
-  "secrets": {
-    "required": [
-      "META_PAGE_ACCESS_TOKEN",
-      "META_IG_BUSINESS_ACCOUNT_ID",
-      "META_GRAPH_VERSION",
-      "GEMINI_API_KEY",
-      "NEWS_SIDECAR_TOKEN"
-    ]
-  },
   "triggers": {
-    "crons": ["*/5 * * * *"]
+    "crons": []
   },
   "observability": {
     "enabled": true,

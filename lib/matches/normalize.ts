@@ -1,11 +1,24 @@
 import { COMPETITIONS, getCompetitionBySlug } from "./catalog";
+import {
+  isQuotaRunId,
+  parseQuotaSettlementEnvelope,
+} from "./quota-contract";
 import type {
   CompetitionSyncResult,
+  FixtureProvider,
   FixtureStatus,
   MatchSyncPayload,
   NormalizedFixture,
   NormalizedTeam,
 } from "./types";
+
+// Bounded payload contract. A two-season catalog currently produces at most
+// 38 API-Football results (19 league IDs x 2 seasons) + 13 football-data
+// results = 51. The limit is deliberately larger so catalog growth is not a
+// breaking change, while still rejecting unbounded arrays. The ingest route's
+// 2 MB body cap remains the primary size guard.
+export const MAX_MATCH_SYNC_RESULTS = 200;
+export const MAX_MATCH_SYNC_FIXTURES_PER_RESULT = 1_500;
 
 const TEAM_ALIASES: Readonly<Record<string, string>> = {
   "internazionale milano": "inter milan",
@@ -25,6 +38,12 @@ const TEAM_ALIASES: Readonly<Record<string, string>> = {
   "psv eindhoven": "psv",
 };
 
+// Generic club markers only. Youth ("U21", "II"), reserve ("B") and women's
+// ("Women", "Femenino") markers are intentionally NOT stripped: those are
+// different teams and must keep different canonical keys.
+const CLUB_PREFIX_TOKENS = ["afc", "ssc", "rcd", "club", "fc", "cf", "ac", "rc", "rb"];
+const CLUB_SUFFIX_TOKENS = ["afc", "ssc", "calcio", "fc", "cf", "ac"];
+
 const ALLOWED_LOGO_HOSTS = new Set([
   "media.api-sports.io",
   "media-1.api-sports.io",
@@ -43,20 +62,78 @@ const STATUS_VALUES = new Set<FixtureStatus>([
   "finished",
 ]);
 
+function stripClubAffixes(key: string) {
+  let next = key;
+  for (const token of CLUB_PREFIX_TOKENS) {
+    if (next.length > token.length && next.startsWith(`${token} `)) {
+      next = next.slice(token.length + 1);
+      break;
+    }
+  }
+  for (const token of CLUB_SUFFIX_TOKENS) {
+    if (next.length > token.length && next.endsWith(` ${token}`)) {
+      next = next.slice(0, -(token.length + 1));
+      break;
+    }
+  }
+  return next;
+}
+
+// Stable, non-cryptographic hash used only when a name has no letters or
+// digits left (for example "---"). The canonical key must never be empty.
+function nameHash(value: string) {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 export function canonicalTeamKey(name: string) {
-  let key = name
+  const normalized = name
     .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
+    // Fold accents only after a Latin base letter, so "München" and "Munchen"
+    // agree while marks that carry meaning in other scripts survive:
+    // Japanese か + ゙ = が, Greek tonos/diaeresis, Arabic harakat, ...
+    .replace(/(?<=\p{Script=Latin})\p{M}+/gu, "")
     .toLowerCase()
     .replace(/&/g, " and ")
-    .replace(/[^a-z0-9]+/g, " ")
+    // Keep combining marks in the key. Dropping them here would turn が back
+    // into か even though the mark was deliberately preserved above.
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")
+    .normalize("NFC")
+    // Drop marks that are not attached to a letter or digit (for example a
+    // stray accent in malformed input) so they cannot start a key.
+    .replace(/(?<![\p{L}\p{N}])\p{M}+/gu, "")
     .trim()
-    .replace(/^(fc|afc|cf|ac|ssc|rcd|rc|rb)\s+/, "")
-    .replace(/\s+(fc|afc|cf|ac|ssc|calcio)$/g, "")
     .replace(/\s+/g, " ");
 
-  key = TEAM_ALIASES[key] ?? key;
-  return key;
+  if (!normalized) return `unnamed-${nameHash(name)}`;
+
+  const stripped = stripClubAffixes(normalized);
+  const key = stripped || normalized;
+  return TEAM_ALIASES[key] ?? key;
+}
+
+// Provider-scoped disambiguator for two different clubs that share a display
+// name. It is used when the same provider reports a different ID for a name
+// that is already bound to another team, and when several same-name teams
+// exist across providers so a name-only match would be arbitrary.
+export function scopedTeamKey(
+  baseKey: string,
+  provider: FixtureProvider,
+  providerId: string,
+) {
+  return `${baseKey}#${provider}:${providerId}`;
+}
+
+// Canonical key without the provider scope, used to find every team that
+// shares a display name. canonicalTeamKey strips "#", so a scoped key always
+// has exactly one scope separator.
+export function baseTeamKey(canonicalKey: string) {
+  const separator = canonicalKey.indexOf("#");
+  return separator === -1 ? canonicalKey : canonicalKey.slice(0, separator);
 }
 
 export function mapApiFootballStatus(status: string): FixtureStatus {
@@ -119,6 +196,60 @@ export function formatTaipeiKickoff(value: string) {
 
   return { date: `${month}月${day}日 ${weekday}`, time };
 }
+
+export function taipeiDateKey(value: string | Date): string {
+  const date = value instanceof Date ? value : new Date(value);
+  return new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Asia/Taipei",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+export function isValidDateKey(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split("-").map(Number);
+  const check = new Date(Date.UTC(y, m - 1, d));
+  return (
+    check.getUTCFullYear() === y &&
+    check.getUTCMonth() === m - 1 &&
+    check.getUTCDate() === d
+  );
+}
+
+export function shiftTaipeiDateKey(dateKey: string, deltaDays: number): string {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const shifted = new Date(Date.UTC(y, m - 1, d + deltaDays, 12, 0, 0));
+  return shifted.toISOString().slice(0, 10);
+}
+
+const ZH_WEEKDAYS = ["週日", "週一", "週二", "週三", "週四", "週五", "週六"] as const;
+
+export function formatTaipeiDateHeading(dateKey: string): string {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const probe = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const weekday = ZH_WEEKDAYS[probe.getUTCDay()] ?? "";
+  return `${m}月${d}日 ${weekday}`;
+}
+
+export function formatTaipeiDateTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const taipei = new Date(date.getTime() + 8 * 60 * 60 * 1_000);
+  const year = taipei.getUTCFullYear();
+  const month = taipei.getUTCMonth() + 1;
+  const day = taipei.getUTCDate();
+  const hours = String(taipei.getUTCHours()).padStart(2, "0");
+  const minutes = String(taipei.getUTCMinutes()).padStart(2, "0");
+  return `${year}/${month}/${day} ${hours}:${minutes}`;
+}
+
+export const FIXTURE_STATUS_LABELS: Readonly<Partial<Record<FixtureStatus, string>>> = {
+  postponed: "延期",
+  cancelled: "取消",
+  suspended: "暫停",
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -204,7 +335,12 @@ function parseResult(value: unknown): CompetitionSyncResult | null {
   if (value.provider === "football_data" && !competition.footballDataCode && value.supported) {
     return null;
   }
-  if (!Array.isArray(value.fixtures) || value.fixtures.length > 1_500) return null;
+  if (
+    !Array.isArray(value.fixtures) ||
+    value.fixtures.length > MAX_MATCH_SYNC_FIXTURES_PER_RESULT
+  ) {
+    return null;
+  }
   const fixtures = value.fixtures.map((fixture) =>
     parseFixture(fixture, competition.id, value.provider as "api_football" | "football_data"),
   );
@@ -233,13 +369,52 @@ export function parseMatchSyncPayload(value: unknown): MatchSyncPayload {
     !Number.isInteger(value.requestCounts.apiFootball) ||
     !Number.isInteger(value.requestCounts.footballData) ||
     !Array.isArray(value.results) ||
-    value.results.length > 30
+    value.results.length > MAX_MATCH_SYNC_RESULTS
   ) {
     throw new Error("invalid_sync_payload");
   }
   const results = value.results.map(parseResult);
   if (results.some((result) => result == null)) {
     throw new Error("invalid_sync_payload");
+  }
+
+  let runId: string | undefined;
+  if (value.runId !== undefined) {
+    if (!isQuotaRunId(value.runId)) throw new Error("invalid_sync_payload");
+    runId = value.runId;
+  }
+
+  let quota: MatchSyncPayload["quota"];
+  if (value.quota !== undefined) {
+    // Mode A has exactly two phases (catalog + fixtures). More than two
+    // envelopes is not a shape Ingest can settle in one run.
+    if (!Array.isArray(value.quota) || value.quota.length > 2) {
+      throw new Error("invalid_sync_payload");
+    }
+    const reservationIds = new Set<string>();
+    const parsed = value.quota.map((entry) => {
+      const envelope = parseQuotaSettlementEnvelope(entry);
+      if (!envelope || reservationIds.has(envelope.reservationId)) {
+        throw new Error("invalid_sync_payload");
+      }
+      reservationIds.add(envelope.reservationId);
+      return envelope;
+    });
+    quota = parsed;
+  }
+
+  let tags: string[] | undefined;
+  if (value.tags !== undefined) {
+    if (
+      !Array.isArray(value.tags) ||
+      value.tags.length > 16 ||
+      value.tags.some(
+        (tag) => typeof tag !== "string" || !/^[a-z0-9_:-]{1,80}$/.test(tag),
+      )
+    ) {
+      throw new Error("invalid_sync_payload");
+    }
+    tags = value.tags as string[];
   }
 
   return {
@@ -252,6 +427,9 @@ export function parseMatchSyncPayload(value: unknown): MatchSyncPayload {
       footballData: value.requestCounts.footballData as number,
     },
     results: results as CompetitionSyncResult[],
+    ...(runId !== undefined ? { runId } : {}),
+    ...(quota !== undefined ? { quota } : {}),
+    ...(tags !== undefined ? { tags } : {}),
   };
 }
 

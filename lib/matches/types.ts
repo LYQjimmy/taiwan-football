@@ -1,3 +1,5 @@
+import type { QuotaSettlementEnvelopeShape } from "./quota-contract";
+
 export type FixtureProvider = "api_football" | "football_data";
 
 export type FixtureStatus =
@@ -44,6 +46,19 @@ export type MatchSyncPayload = {
     footballData: number;
   };
   results: CompetitionSyncResult[];
+  /**
+   * Stable per-run id. Required once governance is enabled; Ingest derives the
+   * whole-payload settlement digest from this plus the canonical envelopes.
+   */
+  runId?: string;
+  /**
+   * One settlement envelope per claimed phase. Required and non-empty once
+   * governance is enabled (G-02) — a missing array is never an ungoverned
+   * ingest.
+   */
+  quota?: QuotaSettlementEnvelopeShape[];
+  /** Audit tags such as `quota_observation_degraded`; never used for control. */
+  tags?: string[];
 };
 
 export type PublicFixture = {
@@ -63,5 +78,28 @@ export type PublicFixture = {
     nameZh: string | null;
     logoUrl: string | null;
   };
+};
+
+export type PublicFixtureCompetition = {
+  id: string;
+  slug: string;
+  shortName: string;
+  name: string;
+  nameZh: string;
+  category: "domestic_league" | "uefa_club" | "national_team";
+};
+
+export type PublicOverviewFixture = PublicFixture & {
+  competition: PublicFixtureCompetition;
+};
+
+export type PublicTeamSummary = {
+  id: string | null;
+  canonicalKey: string;
+  name: string;
+  nameZh: string | null;
+  upcomingCount: number;
+  competitionSlugs: string[];
+  source: "database" | "catalog";
 };
 

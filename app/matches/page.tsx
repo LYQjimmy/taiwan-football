@@ -1,38 +1,28 @@
 import type { Metadata } from "next";
-import Image from "next/image";
 import Link from "next/link";
 import {
   COMPETITION_CATEGORIES,
   COMPETITIONS,
+  getCompetitionBySlug,
 } from "../../lib/matches/catalog";
+import {
+  isValidDateKey,
+  taipeiDateKey,
+} from "../../lib/matches/normalize";
+import { evaluateMatchFreshness } from "../../lib/matches/freshness";
+import { listAllUpcomingFixtures } from "../../lib/matches/public.server";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
+import { FavoriteCompetitionButton } from "../components/FavoriteButtons";
+import {
+  MatchCentreBoard,
+  type ScheduleViewMode,
+} from "../components/MatchCentreBoard";
 import SiteNav from "../SiteNav";
 
-const matchesUrl = absoluteUrl("/matches");
-const description = "瀏覽五大聯賽、三大歐洲俱樂部賽事與歐洲國家聯賽的未來賽程。";
+export const dynamic = "force-dynamic";
 
-const inactiveNationalTeamCompetitions = [
-  {
-    shortName: "歐國盃",
-    name: "UEFA European Championship",
-    logoUrl: "https://media.api-sports.io/football/leagues/4.png",
-  },
-  {
-    shortName: "美洲盃",
-    name: "Copa América",
-    logoUrl: "https://media.api-sports.io/football/leagues/9.png",
-  },
-  {
-    shortName: "亞洲盃",
-    name: "AFC Asian Cup",
-    logoUrl: "https://media.api-sports.io/football/leagues/7.png",
-  },
-  {
-    shortName: "世界盃資格賽",
-    name: "FIFA World Cup Qualifiers",
-    logoUrl: "https://media.api-sports.io/football/leagues/1.png",
-  },
-] as const;
+const matchesUrl = absoluteUrl("/matches");
+const description = "瀏覽五大聯賽、歐洲俱樂部賽事與國家隊賽事的跨聯賽未來賽程與台灣開賽時間。";
 
 export const metadata: Metadata = {
   title: "比賽中心",
@@ -54,7 +44,47 @@ export const metadata: Metadata = {
   },
 };
 
-export default function MatchesPage() {
+type SearchParams = Record<string, string | string[] | undefined>;
+
+function readParam(params: SearchParams, key: string): string {
+  const value = params[key];
+  return typeof value === "string" ? value.trim().slice(0, 80) : "";
+}
+
+export default async function MatchesPage({
+  searchParams,
+}: {
+  searchParams: Promise<SearchParams>;
+}) {
+  const params = await searchParams;
+  const todayKey = taipeiDateKey(new Date());
+  const rawView = readParam(params, "view");
+  const rawDate = readParam(params, "date");
+  const rawCompetition = readParam(params, "competition");
+  const rawTeam = readParam(params, "team").toLowerCase();
+
+  const validCompetition = getCompetitionBySlug(rawCompetition)?.slug ?? "";
+  const validDate = isValidDateKey(rawDate) ? rawDate : todayKey;
+
+  const result = await listAllUpcomingFixtures(200);
+  const freshness = evaluateMatchFreshness(
+    result.lastSyncedAt,
+    result.lastDataReceivedAt,
+    Date.now(),
+  );
+  const hasTodayFixtures = result.fixtures.some(
+    (fixture) => taipeiDateKey(fixture.kickoffAt) === todayKey,
+  );
+
+  let initialView: ScheduleViewMode = hasTodayFixtures ? "today" : "upcoming";
+  if (rawView === "today" || rawView === "week" || rawView === "upcoming" || rawView === "date") {
+    initialView = rawView;
+  } else if (isValidDateKey(rawDate)) {
+    initialView = rawDate === todayKey ? "today" : "date";
+  } else if (rawTeam || validCompetition) {
+    initialView = "upcoming";
+  }
+
   return (
     <main>
       <SiteNav active="matches" />
@@ -63,8 +93,19 @@ export default function MatchesPage() {
           <p className="eyebrow">FOOTBALL 101 · MATCH CENTRE</p>
           <h1>比賽中心</h1>
           <p className="matches-hero__intro">
-            選擇賽事，查看接下來的比賽日期與台灣開賽時間。
+            跨聯賽查看今日與未來賽程，所有開賽時間統一換算為台灣時間，並支援收藏與單場行事曆匯出。
           </p>
+          <div className="hero-actions">
+            <a className="hero-btn hero-btn--primary" href="#cross-league-schedule">
+              跨聯賽賽程總覽
+            </a>
+            <a className="hero-btn hero-btn--ghost" href="#competition-directory">
+              依賽事瀏覽（13 項）
+            </a>
+            <Link className="hero-btn hero-btn--ghost" href="/my-football">
+              My Football
+            </Link>
+          </div>
           <div className="hero__rule" aria-hidden="true">
             <span />
           </div>
@@ -72,72 +113,61 @@ export default function MatchesPage() {
       </header>
 
       <div className="matches-shell">
-        {COMPETITION_CATEGORIES.map((category, categoryIndex) => (
-          <section className="competition-section" key={category.id}>
-            <div className="competition-section__heading">
-              <span>{String(categoryIndex + 1).padStart(2, "0")}</span>
-              <h2>{category.label}</h2>
-            </div>
-            <div className="competition-grid">
-              {COMPETITIONS.filter(
-                (competition) => competition.category === category.id,
-              ).map((competition) => (
-                <Link
-                  className="competition-card"
-                  href={`/matches/${competition.slug}`}
-                  key={competition.id}
-                >
-                  <span className="competition-card__logo">
-                    <Image
-                      alt=""
-                      aria-hidden="true"
-                      height={64}
-                      src={competition.logoUrl}
-                      unoptimized
-                      width={64}
-                    />
-                  </span>
-                  <span className="competition-card__copy">
-                    <strong>{competition.shortName}</strong>
-                    <small>{competition.name}</small>
-                  </span>
-                  <span className="competition-card__arrow" aria-hidden="true">
-                    ↗
-                  </span>
-                </Link>
-              ))}
-              {category.id === "national_team"
-                ? inactiveNationalTeamCompetitions.map((competition) => (
-                    <button
-                      aria-disabled="true"
-                      className="competition-card competition-card--disabled"
-                      disabled
-                      key={competition.shortName}
-                      type="button"
+        <MatchCentreBoard
+          fixtures={result.fixtures}
+          unavailable={result.unavailable}
+          todayKey={todayKey}
+          lastSyncedAt={result.lastSyncedAt}
+          lastDataReceivedAt={result.lastDataReceivedAt}
+          freshness={freshness}
+          initialView={initialView}
+          initialDate={validDate}
+          initialCompetition={validCompetition}
+          initialTeam={rawTeam}
+        />
+
+        <div id="competition-directory" className="competition-directory">
+          {COMPETITION_CATEGORIES.map((category, categoryIndex) => (
+            <section className="competition-section" key={category.id}>
+              <div className="competition-section__heading">
+                <span>{String(categoryIndex + 1).padStart(2, "0")}</span>
+                <h2>{category.label}</h2>
+              </div>
+              <div className="competition-grid">
+                {COMPETITIONS.filter(
+                  (competition) => competition.category === category.id,
+                ).map((competition) => (
+                  <div className="competition-card-wrap" key={competition.id}>
+                    <Link
+                      className="competition-card"
+                      href={`/matches/${competition.slug}`}
                     >
                       <span className="competition-card__logo">
-                        <Image
-                          alt=""
-                          aria-hidden="true"
-                          height={64}
-                          src={competition.logoUrl}
-                          unoptimized
-                          width={64}
-                        />
+                        <strong aria-hidden="true">
+                          {competition.footballDataCode ?? competition.shortName.slice(0, 2)}
+                        </strong>
                       </span>
                       <span className="competition-card__copy">
                         <strong>{competition.shortName}</strong>
                         <small>{competition.name}</small>
                       </span>
                       <span className="competition-card__arrow" aria-hidden="true">
-                        —
+                        ↗
                       </span>
-                    </button>
-                  ))
-                : null}
-            </div>
-          </section>
-        ))}
+                    </Link>
+                    <div className="competition-card__fav">
+                      <FavoriteCompetitionButton
+                        slug={competition.slug}
+                        label={competition.shortName}
+                        compact
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
       </div>
     </main>
   );

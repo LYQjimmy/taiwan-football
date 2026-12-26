@@ -1,0 +1,563 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import Link from "next/link";
+import { fixtureMatchReasons } from "../../lib/favorites";
+import {
+  COMPETITION_CATEGORIES,
+  COMPETITIONS,
+} from "../../lib/matches/catalog";
+import {
+  formatTaipeiDateHeading,
+  formatTaipeiDateTime,
+  shiftTaipeiDateKey,
+  taipeiDateKey,
+} from "../../lib/matches/normalize";
+import { KNOWN_TEAMS } from "../../lib/matches/team-names";
+import type {
+  PublicOverviewFixture,
+  PublicTeamSummary,
+} from "../../lib/matches/types";
+import type { PublicNewsArticle } from "../../lib/news/public.server";
+import {
+  assessPublishedArticleIntelligence,
+  type ArticleIntelligenceSummary,
+} from "../../lib/news/intelligence/presentation";
+import { normalizeSearchText } from "../../lib/search-utils";
+import { OverviewMatchCard } from "./OverviewMatchCard";
+import { useFavorites } from "./useFavorites";
+
+type MyFootballClientProps = {
+  fixtures: PublicOverviewFixture[];
+  syncedTeams: PublicTeamSummary[];
+  news: PublicNewsArticle[];
+  newsIntelligence?: Record<string, ArticleIntelligenceSummary>;
+  todayKey: string;
+  matchesUnavailable: boolean;
+  newsUnavailable: boolean;
+};
+
+type MyScheduleRange = "all" | "today" | "week";
+
+export function MyFootballClient({
+  fixtures,
+  syncedTeams,
+  news,
+  newsIntelligence,
+  todayKey,
+  matchesUnavailable,
+  newsUnavailable,
+}: MyFootballClientProps) {
+  const { favorites, toggleCompetition, toggleTeam, clearAll, totalCount } =
+    useFavorites();
+  const [range, setRange] = useState<MyScheduleRange>("all");
+  const [teamFilter, setTeamFilter] = useState("");
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const tomorrowKey = useMemo(() => shiftTaipeiDateKey(todayKey, 1), [todayKey]);
+  const weekEndKey = useMemo(() => shiftTaipeiDateKey(todayKey, 6), [todayKey]);
+
+  const savedCompSet = useMemo(
+    () => new Set(favorites.competitions),
+    [favorites.competitions],
+  );
+  const savedTeamKeySet = useMemo(
+    () => new Set(favorites.teams.map((t) => t.key)),
+    [favorites.teams],
+  );
+
+  const matchedFixtures = useMemo(() => {
+    if (totalCount === 0) return [];
+    const list: Array<{
+      fixture: PublicOverviewFixture;
+      reasonLabel: string;
+    }> = [];
+    for (const fixture of fixtures) {
+      const reasons = fixtureMatchReasons(fixture, favorites);
+      if (!reasons.matchedCompetition && reasons.matchedTeams.length === 0) {
+        continue;
+      }
+      const reasonLabel =
+        reasons.matchedTeams.length > 0
+          ? `收藏球隊：${reasons.matchedTeams.join("、")}`
+          : `收藏聯賽：${fixture.competition.shortName}`;
+      list.push({ fixture, reasonLabel });
+    }
+    return list;
+  }, [fixtures, favorites, totalCount]);
+
+  const visibleFixtures = useMemo(() => {
+    return matchedFixtures.filter(({ fixture }) => {
+      const dayKey = taipeiDateKey(fixture.kickoffAt);
+      if (range === "today") return dayKey === todayKey;
+      if (range === "week") return dayKey >= todayKey && dayKey <= weekEndKey;
+      return true;
+    });
+  }, [matchedFixtures, range, todayKey, weekEndKey]);
+
+  const groupedByDate = useMemo(() => {
+    const groups: Array<{
+      dateKey: string;
+      items: Array<{ fixture: PublicOverviewFixture; reasonLabel: string }>;
+    }> = [];
+    const map = new Map<string, number>();
+    for (const item of visibleFixtures) {
+      const key = taipeiDateKey(item.fixture.kickoffAt);
+      const idx = map.get(key);
+      if (idx === undefined) {
+        map.set(key, groups.length);
+        groups.push({ dateKey: key, items: [item] });
+      } else {
+        groups[idx].items.push(item);
+      }
+    }
+    return groups;
+  }, [visibleFixtures]);
+
+  const relatedNews = useMemo(() => {
+    if (totalCount === 0 || news.length === 0) return [];
+    const keywords: string[] = [];
+    for (const slug of favorites.competitions) {
+      const comp = COMPETITIONS.find((c) => c.slug === slug);
+      if (comp) {
+        keywords.push(
+          normalizeSearchText(comp.shortName),
+          normalizeSearchText(comp.name),
+          normalizeSearchText(comp.nameZh),
+        );
+      }
+    }
+    for (const team of favorites.teams) {
+      keywords.push(normalizeSearchText(team.name));
+      if (team.nameZh) keywords.push(normalizeSearchText(team.nameZh));
+      const known = KNOWN_TEAMS.find((k) => k.canonicalKey === team.key);
+      if (known) {
+        for (const alias of known.aliases) {
+          keywords.push(normalizeSearchText(alias));
+        }
+      }
+    }
+    const cleanKeywords = [...new Set(keywords)].filter((k) => k.length >= 2);
+    if (cleanKeywords.length === 0) return [];
+
+    return news
+      .filter((article) => {
+        const hay = normalizeSearchText(
+          [
+            article.title,
+            article.summary,
+            ...article.clubs,
+            ...article.players,
+            ...article.competitions,
+          ].join(" "),
+        );
+        return cleanKeywords.some((kw) => hay.includes(kw));
+      })
+      .slice(0, 6);
+  }, [favorites, news, totalCount]);
+
+  const selectableTeams = useMemo(() => {
+    const map = new Map<
+      string,
+      { key: string; name: string; nameZh: string | null; aliases: readonly string[] }
+    >();
+    for (const known of KNOWN_TEAMS) {
+      map.set(known.canonicalKey, {
+        key: known.canonicalKey,
+        name: known.name,
+        nameZh: known.nameZh,
+        aliases: known.aliases,
+      });
+    }
+    for (const team of syncedTeams) {
+      if (!map.has(team.canonicalKey)) {
+        map.set(team.canonicalKey, {
+          key: team.canonicalKey,
+          name: team.name,
+          nameZh: team.nameZh,
+          aliases: [],
+        });
+      }
+    }
+    for (const fav of favorites.teams) {
+      if (!map.has(fav.key)) {
+        map.set(fav.key, {
+          key: fav.key,
+          name: fav.name,
+          nameZh: fav.nameZh,
+          aliases: [],
+        });
+      }
+    }
+
+    const q = normalizeSearchText(teamFilter);
+    const list = [...map.values()];
+    if (!q) return list.slice(0, 36);
+    return list
+      .filter((team) => {
+        const bag = normalizeSearchText(
+          [team.key, team.name, team.nameZh ?? "", ...team.aliases].join(" "),
+        );
+        return bag.includes(q);
+      })
+      .slice(0, 36);
+  }, [syncedTeams, favorites.teams, teamFilter]);
+
+  const todayMatchedCount = useMemo(
+    () =>
+      matchedFixtures.filter(
+        ({ fixture }) => taipeiDateKey(fixture.kickoffAt) === todayKey,
+      ).length,
+    [matchedFixtures, todayKey],
+  );
+
+  return (
+    <div className="my-football-shell">
+      <section className="my-football-stats" aria-label="個人收藏摘要">
+        <div className="stat-box">
+          <span>收藏聯賽</span>
+          <strong>{favorites.competitions.length}</strong>
+        </div>
+        <div className="stat-box">
+          <span>收藏球隊</span>
+          <strong>{favorites.teams.length}</strong>
+        </div>
+        <div className="stat-box">
+          <span>近期相關賽事</span>
+          <strong>{matchesUnavailable ? "—" : matchedFixtures.length}</strong>
+        </div>
+        <div className="stat-box stat-box--note">
+          <span>資料儲存方式</span>
+          <p>
+            僅保存在此瀏覽器的 LocalStorage，不需帳號登入，也不會傳送至伺服器。
+          </p>
+          {totalCount > 0 ? (
+            confirmClear ? (
+              <div className="clear-confirm">
+                <button
+                  type="button"
+                  className="btn-danger"
+                  onClick={() => {
+                    clearAll();
+                    setConfirmClear(false);
+                  }}
+                >
+                  確定清空全部
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setConfirmClear(false)}
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="text-link-btn"
+                onClick={() => setConfirmClear(true)}
+              >
+                清除全部收藏
+              </button>
+            )
+          ) : null}
+        </div>
+      </section>
+
+      <section className="my-section" aria-labelledby="my-fixtures-heading">
+        <div className="match-list-heading">
+          <div>
+            <p className="eyebrow eyebrow--dark">PERSONAL FIXTURES</p>
+            <h2 id="my-fixtures-heading">收藏球隊與聯賽的近期賽事</h2>
+          </div>
+          {totalCount > 0 && !matchesUnavailable ? (
+            <div className="schedule-tabs" role="tablist" aria-label="篩選我的賽事時間">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={range === "all"}
+                className={range === "all" ? "is-active" : undefined}
+                onClick={() => setRange("all")}
+              >
+                全部 <span>{matchedFixtures.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={range === "today"}
+                className={range === "today" ? "is-active" : undefined}
+                onClick={() => setRange("today")}
+              >
+                今日 <span>{todayMatchedCount}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={range === "week"}
+                className={range === "week" ? "is-active" : undefined}
+                onClick={() => setRange("week")}
+              >
+                未來 7 天
+              </button>
+            </div>
+          ) : null}
+        </div>
+
+        {totalCount === 0 ? (
+          <div className="match-empty">
+            <strong>尚未收藏任何球隊或聯賽</strong>
+            <p>
+              從下方挑選你想追蹤的聯賽與球隊，或在比賽中心與搜尋結果點擊星號，即可在此集中查看台灣時間近期賽程。
+            </p>
+            <div className="empty-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  toggleCompetition("premier-league");
+                  toggleCompetition("laliga");
+                  toggleCompetition("champions-league");
+                }}
+              >
+                一鍵先收藏英超、西甲、歐冠
+              </button>
+              <Link className="btn-secondary" href="/matches">
+                前往比賽中心探索
+              </Link>
+            </div>
+          </div>
+        ) : matchesUnavailable ? (
+          <div className="match-empty" role="alert">
+            <strong>賽程資料暫時無法載入</strong>
+            <p>
+              你的收藏偏好仍安全保存於瀏覽器本機，待賽程服務恢復後重新整理即可顯示。
+            </p>
+          </div>
+        ) : visibleFixtures.length === 0 ? (
+          <div className="match-empty">
+            <strong>
+              {range === "today"
+                ? `今日（${formatTaipeiDateHeading(todayKey)}）沒有收藏項目的賽事`
+                : range === "week"
+                  ? "未來 7 天內沒有收藏項目的賽事"
+                  : "目前收藏的球隊與聯賽尚無已同步的未來賽程"}
+            </strong>
+            <p>
+              {range !== "all" && matchedFixtures.length > 0
+                ? `你的收藏共有 ${matchedFixtures.length} 場未來賽程，請切換至「全部」查看。`
+                : "可以多收藏其他關注的聯賽，或前往比賽中心查看全部 13 項賽事。"}
+            </p>
+            <div className="empty-actions">
+              {range !== "all" && matchedFixtures.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => setRange("all")}
+                >
+                  顯示全部收藏賽程
+                </button>
+              ) : null}
+              <Link className="btn-secondary" href="/matches">
+                前往完整比賽中心
+              </Link>
+            </div>
+          </div>
+        ) : (
+          <div className="schedule-groups">
+            {groupedByDate.map((group) => {
+              const rel =
+                group.dateKey === todayKey
+                  ? "今日"
+                  : group.dateKey === tomorrowKey
+                    ? "明日"
+                    : null;
+              return (
+                <div className="schedule-day-group" key={group.dateKey}>
+                  <div className="schedule-day-group__header">
+                    <h3>
+                      {formatTaipeiDateHeading(group.dateKey)}
+                      {rel ? <span className="day-badge">{rel}</span> : null}
+                    </h3>
+                    <small>{group.items.length} 場 · 台灣時間</small>
+                  </div>
+                  <div className="match-grid">
+                    {group.items.map(({ fixture, reasonLabel }) => (
+                      <OverviewMatchCard
+                        key={fixture.id}
+                        fixture={fixture}
+                        highlightBadge={reasonLabel}
+                      />
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {totalCount > 0 && !newsUnavailable && relatedNews.length > 0 ? (
+        <section className="my-section" aria-labelledby="my-news-heading">
+          <div className="match-list-heading">
+            <div>
+              <p className="eyebrow eyebrow--dark">RELATED NEWS</p>
+              <h2 id="my-news-heading">與你收藏相關的新聞</h2>
+            </div>
+            <Link className="digest-link" href="/transfer-news">
+              瀏覽全部新聞 →
+            </Link>
+          </div>
+          <div className="news-grid">
+            {relatedNews.map((article) => {
+              const intel =
+                newsIntelligence?.[article.id] ??
+                assessPublishedArticleIntelligence(article);
+              return (
+                <article className="news-card" key={article.id}>
+                  <div className="news-card__meta">
+                    <span>
+                      {article.category === "transfer"
+                        ? "轉會"
+                        : article.category === "personnel"
+                          ? "人事"
+                          : "重大新聞"}
+                    </span>
+                    <span
+                      className={`credibility-badge credibility-badge--${intel.grade}`}
+                    >
+                      {intel.gradeLabelZh}
+                    </span>
+                    <time dateTime={article.published_at}>
+                      {formatTaipeiDateTime(article.published_at)}
+                    </time>
+                  </div>
+                  <h3>
+                    <Link href={`/transfer-news/${article.id}`}>
+                      {article.title}
+                    </Link>
+                  </h3>
+                  <p>{article.summary}</p>
+                  <div className="news-card__footer">
+                    <span>
+                      來源：
+                      {article.sources.map((s) => s.name).join("、") ||
+                        article.source}
+                      （{intel.sourceCountBadgeZh}）
+                    </span>
+                    <Link href={`/transfer-news/${article.id}`}>閱讀詳情 →</Link>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
+
+      <section className="my-section" aria-labelledby="manage-competitions-heading">
+        <div className="match-list-heading">
+          <div>
+            <p className="eyebrow eyebrow--dark">MANAGE LEAGUES</p>
+            <h2 id="manage-competitions-heading">收藏聯賽與盃賽</h2>
+          </div>
+        </div>
+        <div className="manage-groups">
+          {COMPETITION_CATEGORIES.map((category) => (
+            <div className="manage-group" key={category.id}>
+              <h3>{category.label}</h3>
+              <div className="picker-chip-grid">
+                {COMPETITIONS.filter((c) => c.category === category.id).map(
+                  (competition) => {
+                    const saved = savedCompSet.has(competition.slug);
+                    return (
+                      <button
+                        key={competition.id}
+                        type="button"
+                        className={`picker-chip${saved ? " is-saved" : ""}`}
+                        aria-pressed={saved}
+                        onClick={() => toggleCompetition(competition.slug)}
+                      >
+                        <span aria-hidden="true">{saved ? "★" : "☆"}</span>
+                        <span>{competition.shortName}</span>
+                      </button>
+                    );
+                  },
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="my-section" aria-labelledby="manage-teams-heading">
+        <div className="match-list-heading">
+          <div>
+            <p className="eyebrow eyebrow--dark">MANAGE TEAMS</p>
+            <h2 id="manage-teams-heading">收藏球隊</h2>
+          </div>
+          <label className="team-picker-search">
+            <span className="sr-only">篩選球隊名稱（中英文皆可）</span>
+            <input
+              type="search"
+              value={teamFilter}
+              onChange={(event) => setTeamFilter(event.target.value)}
+              placeholder="篩選球隊（如 巴塞隆納、Arsenal、拜仁）"
+            />
+          </label>
+        </div>
+
+        {favorites.teams.length > 0 ? (
+          <div className="saved-teams-strip">
+            <p>已收藏球隊（點擊可取消）：</p>
+            <div className="picker-chip-grid">
+              {favorites.teams.map((team) => (
+                <button
+                  key={team.key}
+                  type="button"
+                  className="picker-chip is-saved"
+                  aria-pressed="true"
+                  onClick={() => toggleTeam(team)}
+                >
+                  <span aria-hidden="true">★</span>
+                  <span>{team.nameZh ?? team.name}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        <div className="picker-chip-grid">
+          {selectableTeams.map((team) => {
+            const saved = savedTeamKeySet.has(team.key);
+            const label = team.nameZh ?? team.name;
+            return (
+              <button
+                key={team.key}
+                type="button"
+                className={`picker-chip${saved ? " is-saved" : ""}`}
+                aria-pressed={saved}
+                onClick={() =>
+                  toggleTeam({
+                    key: team.key,
+                    name: team.name,
+                    nameZh: team.nameZh,
+                  })
+                }
+              >
+                <span aria-hidden="true">{saved ? "★" : "☆"}</span>
+                <span>{label}</span>
+                {team.nameZh ? <small>{team.name}</small> : null}
+              </button>
+            );
+          })}
+          {selectableTeams.length === 0 ? (
+            <p className="picker-empty-hint">
+              找不到符合「{teamFilter}」的球隊，請嘗試英文隊名或到{" "}
+              <Link href="/search">全站搜尋</Link> 查找。
+            </p>
+          ) : null}
+        </div>
+      </section>
+    </div>
+  );
+}

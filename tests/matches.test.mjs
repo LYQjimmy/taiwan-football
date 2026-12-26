@@ -29,7 +29,7 @@ after(async () => {
   await vite?.close();
 });
 
-test("competition catalog exposes exactly the requested nine routes", () => {
+test("competition catalog exposes all thirteen requested routes", () => {
   assert.deepEqual(
     catalog.COMPETITIONS.map((competition) => competition.slug),
     [
@@ -42,9 +42,13 @@ test("competition catalog exposes exactly the requested nine routes", () => {
       "europa-league",
       "conference-league",
       "nations-league",
+      "euro",
+      "copa-america",
+      "asian-cup",
+      "world-cup-qualifiers",
     ],
   );
-  assert.equal(new Set(catalog.COMPETITIONS.map((competition) => competition.id)).size, 9);
+  assert.equal(new Set(catalog.COMPETITIONS.map((competition) => competition.id)).size, 13);
   assert.deepEqual(
     catalog.COMPETITIONS.filter((competition) => competition.footballDataCode).map(
       (competition) => competition.slug,
@@ -93,6 +97,8 @@ test("same cross-provider fixture is deduplicated while separate fixtures remain
     home_team_id: "team_real_madrid",
     away_team_id: "team_barcelona",
     kickoff_at: "2026-08-23T19:30:00.000Z",
+    status: "scheduled",
+    round: "Matchday 2",
     api_football_fixture_id: "123",
     football_data_match_id: null,
   };
@@ -102,6 +108,8 @@ test("same cross-provider fixture is deduplicated while separate fixtures remain
     homeTeamId: "team_real_madrid",
     awayTeamId: "team_barcelona",
     kickoffAt: "2026-08-23T19:30:00.000Z",
+    status: "scheduled",
+    round: "Regular Season - 2",
   }), true);
   assert.equal(reconcile.isFixtureDeduplicationCandidate(existing, {
     provider: "football_data",
@@ -109,7 +117,71 @@ test("same cross-provider fixture is deduplicated while separate fixtures remain
     homeTeamId: "team_real_madrid",
     awayTeamId: "team_barcelona",
     kickoffAt: "2026-08-30T19:30:00.000Z",
+    status: "scheduled",
+    round: "Regular Season - 2",
   }), false);
+  // Proximity alone is not enough: a different round stays a different match.
+  assert.equal(reconcile.isFixtureDeduplicationCandidate(existing, {
+    provider: "football_data",
+    competitionId: "cmp_laliga",
+    homeTeamId: "team_real_madrid",
+    awayTeamId: "team_barcelona",
+    kickoffAt: "2026-08-24T19:30:00.000Z",
+    status: "scheduled",
+    round: "Regular Season - 3",
+  }), false);
+});
+
+test("round compatibility uses a controlled stage map, not substring matching", () => {
+  const compatible = (left, right) =>
+    reconcile.roundsAreCompatible(
+      reconcile.roundIdentity(left),
+      reconcile.roundIdentity(right),
+    );
+
+  // "Final" is a substring of "Semi-final" and "Quarter-final", but the
+  // stages are genuinely different matches.
+  assert.equal(compatible("Final", "Semi-final"), false);
+  assert.equal(compatible("Semi-finals - 1", "Quarter-finals - 1"), false);
+  assert.equal(compatible("Quarter-final 1", "Quarter-final 2"), false);
+  assert.equal(compatible("Final", "Final"), true);
+
+  // Round numbers and knockout sizes must agree exactly.
+  assert.equal(compatible("Round of 16", "Round of 32"), false);
+  assert.equal(compatible("Round of 16", "Round of 16"), true);
+
+  // Missing round or group information is never enough evidence.
+  assert.equal(compatible("Matchday 5", "Matchday"), false);
+  assert.equal(compatible("Group A", "Group Stage"), false);
+  assert.equal(compatible("Group A - 2", "Group B - 2"), false);
+  assert.equal(compatible("Group A - 2", "Group A - 2"), true);
+  assert.equal(compatible("Matchday 5", "Regular Season - 5"), true);
+  assert.equal(compatible("Group Stage - 2", "Group A - 2"), false);
+
+  // Numberless league and group rounds are not a stage: they do not say which
+  // round it is, so two providers agreeing on "Matchday" is still ambiguous.
+  assert.equal(compatible("Matchday", "Matchday"), false);
+  assert.equal(compatible("Group A", "Group A"), false);
+  assert.equal(compatible("Group Stage - 2", "Group Stage - 2"), false);
+  assert.equal(compatible("Group Stage", "Group Stage"), false);
+
+  // Knockout stages are complete without a number and may merge.
+  assert.equal(compatible("Final", "Final"), true);
+  assert.equal(compatible("Semi-final", "Semi-final"), true);
+  assert.equal(compatible("Round of 16", "Round of 16"), true);
+  assert.equal(compatible("Final - 1", "Final"), false);
+
+  // Generic stages are not complete without a number, so two providers
+  // agreeing on the generic name is still ambiguous.
+  assert.equal(compatible("Play-off", "Play-off"), false);
+  assert.equal(compatible("Qualification", "Qualification"), false);
+  assert.equal(compatible("Preliminary round", "Preliminary round"), false);
+  assert.equal(compatible("Knockout stage", "Knockout stage"), false);
+
+  // Unrecognised stages are not compared by text similarity at all.
+  assert.equal(reconcile.roundIdentity("Championship Round 3"), null);
+  assert.equal(reconcile.roundIdentity("Championship Final"), null);
+  assert.equal(reconcile.roundIdentity(""), null);
 });
 
 test("ingest validation refuses paid-only secondary coverage and unknown competitions", () => {
@@ -166,18 +238,15 @@ test("fixture cards stay compact and show only teams, crests, date, time, or sta
   assert.match(styles, /@media \(max-width: 760px\)[\s\S]*\.match-grid \{ grid-template-columns: 1fr; \}/);
 });
 
-test("additional national-team competitions are visible but intentionally inert", async () => {
+test("additional national-team competitions are first-class active routes", async () => {
   const page = await readFile(path.join(root, "app/matches/page.tsx"), "utf8");
-  const styles = await readFile(path.join(root, "app/globals.css"), "utf8");
   for (const name of ["歐國盃", "美洲盃", "亞洲盃", "世界盃資格賽"]) {
-    assert.match(page, new RegExp(name));
+    assert.ok(catalog.COMPETITIONS.some((competition) => competition.shortName === name));
   }
-  assert.match(page, /className="competition-card competition-card--disabled"/);
-  assert.match(page, /disabled\s+key=/);
   for (const slug of ["euro", "copa-america", "asian-cup", "world-cup-qualifiers"]) {
-    assert.doesNotMatch(page, new RegExp(`/matches/${slug}`));
+    assert.ok(catalog.COMPETITIONS.some((competition) => competition.slug === slug));
   }
-  assert.match(styles, /\.competition-card--disabled[^}]*cursor: default/);
+  assert.doesNotMatch(page, /competition-card--disabled|disabled\s+key=/);
 });
 
 test("match schema separates canonical and provider IDs and tracks missing translations", async () => {
@@ -221,21 +290,49 @@ test("incremental D1 migration preserves News V1 and creates optimized match tab
   database.close();
 });
 
-test("sidecar keeps provider keys in headers and stays within the free daily quota", async () => {
+test("sidecar keeps provider keys in headers and records the single/double-season request envelope", async () => {
   const sidecar = await readFile(path.join(root, "matches-sidecar/src/index.ts"), "utf8");
   const config = await readFile(path.join(root, "matches-sidecar/wrangler.jsonc"), "utf8");
-  const providerCount = catalog.COMPETITIONS.length;
+  const providerLeagueCount = catalog.COMPETITIONS.reduce(
+    (total, competition) => total +
+      (competition.apiFootballFixtureLeagueIds?.length ?? 1),
+    0,
+  );
   const secondaryCount = catalog.COMPETITIONS.filter(
     (competition) => competition.footballDataCode,
   ).length;
-  const apiFootballRequestsPerRun = 1 + providerCount;
-  const footballDataRequestsPerRun = secondaryCount;
-  assert.equal(apiFootballRequestsPerRun * 4, 40);
-  assert.equal(footballDataRequestsPerRun * 4, 24);
+
+  // API-Football provider requests per run: one /leagues plus one /fixtures
+  // per league ID per overlapping season.
+  const apiFootballSingle = 1 + providerLeagueCount;
+  const apiFootballDouble = 1 + providerLeagueCount * 2;
+  // Worker subrequests: provider calls plus the final ingest POST.
+  const workerSingle = apiFootballSingle + secondaryCount + 1;
+  const workerDouble = apiFootballDouble + secondaryCount + 1;
+  // The /leagues call and the first /fixtures call run back to back; every
+  // later /fixtures call waits 7 s. Fixture requests are 19 / 38, so the
+  // pacing is 18 / 37 gaps.
+  const throttleSingle = (providerLeagueCount - 1) * 7;
+  const throttleDouble = (providerLeagueCount * 2 - 1) * 7;
+
+  assert.equal(providerLeagueCount, 19);
+  assert.equal(workerSingle, 27);
+  assert.equal(workerDouble, 46);
+  assert.equal(throttleSingle, 126);
+  assert.equal(throttleDouble, 259);
+  // 80/day is the single-season API-Football rate. 156/day is only the
+  // double-season assumption for all four rounds; it is not an absolute cap.
+  assert.equal(apiFootballSingle * 4, 80);
+  assert.equal(apiFootballDouble * 4, 156);
+  assert.ok(apiFootballDouble * 4 > 100);
+  // Cloudflare's free subrequest limit is 50 per invocation.
+  assert.ok(workerDouble <= 50);
+  assert.equal(secondaryCount * 4, 24);
   assert.match(sidecar, /"x-apisports-key": key/);
   assert.match(sidecar, /"X-Auth-Token": key/);
   assert.match(sidecar, /authorization: `Bearer \$\{token\}`/);
   assert.doesNotMatch(sidecar, /access_token=|api_key=|API_FOOTBALL_KEY\}\)|FOOTBALL_DATA_KEY\}\)/);
-  assert.match(config, /"17 0,6,12,18 \* \* \*"/);
+  assert.match(sidecar, /API_FOOTBALL_REQUEST_INTERVAL_MS = 7_000/);
+  assert.deepEqual(JSON.parse(config).triggers.crons, []);
   assert.doesNotMatch(config, /"\*\/5/);
 });

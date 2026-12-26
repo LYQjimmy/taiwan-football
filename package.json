@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "dev": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vinext dev",
@@ -15,6 +15,10 @@
     "test:news": "node --test tests/news-system.test.mjs",
     "test:sidecar": "node --test tests/sidecar.test.mjs",
     "test:matches": "node --test tests/matches.test.mjs",
+    "test:matches:behavior": "node --test tests/matches/behavior/provider-http-errors.test.mjs tests/matches/behavior/provider-application-errors.test.mjs tests/matches/behavior/provider-parsing.test.mjs tests/matches/behavior/sidecar-credentials.test.mjs tests/matches/behavior/ingest-dedup.test.mjs tests/matches/behavior/ingest-route.test.mjs tests/matches/behavior/public-api.test.mjs tests/matches/behavior/public-error-caching.test.mjs tests/matches/behavior/competition-timestamp-format.test.mjs tests/matches/behavior/pipeline.test.mjs tests/matches/behavior/wcq-partial-end-to-end.test.mjs tests/matches/behavior/team-identity-shortname.test.mjs tests/matches/behavior/team-identity-non-latin.test.mjs tests/matches/behavior/team-identity-edge-cases.test.mjs tests/matches/behavior/team-identity-ambiguity.test.mjs tests/matches/behavior/fixture-identity-rounds.test.mjs tests/matches/behavior/fixture-identity-postponement.test.mjs tests/matches/behavior/fixture-identity-batch-ambiguity.test.mjs tests/matches/behavior/fixture-timestamps-monotonic.test.mjs tests/matches/behavior/per-competition-last-synced.test.mjs tests/matches/behavior/per-competition-sync-state.test.mjs tests/matches/behavior/migration-competition-sync-state.test.mjs tests/matches/behavior/sync-state-page.test.mjs tests/matches/behavior/multi-season-requests.test.mjs tests/matches/behavior/quota-ledger.test.mjs tests/matches/behavior/quota-pipeline.test.mjs tests/matches/behavior/migration-payload-digest.test.mjs tests/matches/behavior/payload-digest.test.mjs tests/matches/behavior/catalog-cache.test.mjs tests/matches/behavior/drift-detection.test.mjs tests/matches/behavior/run-diagnostics.test.mjs tests/matches/behavior/quota-dashboard.test.mjs tests/matches/behavior/alert-rules.test.mjs",
+    "test:matches:tooling": "node --test tests/matches/tools/defect-classifier.test.mjs",
+    "test:matches:acceptance": "node --test tests/matches/acceptance/miniflare-d1-acceptance.test.mjs",
+    "test:matches:defects": "node scripts/check-matches-defects.mjs",
     "build:matches-sidecar": "vite build --config matches-sidecar/vite.config.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
@@ -22,27 +26,36 @@
   },
   "dependencies": {
     "drizzle-orm": "0.45.2",
-    "next": "16.2.6",
-    "react": "19.2.6",
-    "react-dom": "19.2.6"
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "1.37.1",
+    "@cloudflare/vite-plugin": "1.72.3",
     "@tailwindcss/postcss": "4.2.1",
     "@types/node": "22.19.19",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.0.2",
-    "@vitejs/plugin-rsc": "0.5.26",
+    "@vitejs/plugin-rsc": "0.5.41",
     "drizzle-kit": "0.31.10",
     "eslint": "9.39.4",
-    "eslint-config-next": "16.2.6",
-    "react-server-dom-webpack": "19.2.6",
+    "eslint-config-next": "16.5.3",
+    "miniflare": "5.20261210.1",
+    "react-server-dom-webpack": "19.3.1",
     "tailwindcss": "4.2.1",
     "typescript": "5.9.3",
-    "vinext": "0.0.50",
-    "vite": "8.0.13",
-    "wrangler": "4.92.0"
+    "vinext": "1.4.9",
+    "vite": "8.4.5",
+    "wrangler": "4.175.0"
   },
-  "type": "module"
+  "type": "module",
+  "overrides": {
+    "satori@0.33.5": {
+      "fflate": "0.7.5"
+    },
+    "@esbuild-kit/core-utils@3.3.2": {
+      "esbuild": "0.25.12"
+    }
+  }
 }

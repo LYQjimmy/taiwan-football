@@ -1,12 +1,15 @@
+import { matchGrant, type MatchRelease } from "../mvp-release";
+import { withinBudget, type BudgetEnv } from "./mvp-budget";
 import "server-only";
 
-type MatchEnv = {
+type MatchEnv = MatchRelease & BudgetEnv & {
   MATCHES_SIDECAR_TOKEN?: string;
 };
 
 async function expectedToken() {
   try {
     const { env } = await import("cloudflare:workers");
+    if (!matchGrant(env as MatchEnv) || !withinBudget(env as MatchEnv)) return null;
     return (env as MatchEnv).MATCHES_SIDECAR_TOKEN?.trim() || null;
   } catch {
     return process.env.MATCHES_SIDECAR_TOKEN?.trim() || null;
