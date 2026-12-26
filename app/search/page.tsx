@@ -84,11 +84,9 @@ export default async function SearchPage({
       : `最新 ${result.scope.newsScanned} 則已發布新聞`,
   ];
 
-  const hasVisibleResults =
-    result.competitions.length > 0 ||
-    result.teams.length > 0 ||
-    result.fixtures.length > 0 ||
-    result.news.length > 0;
+  const hasVisibleResults = result.visibleCount > 0;
+  const activeTabLabel =
+    TYPE_TABS.find((tab) => tab.id === type)?.label ?? "全部";
 
   return (
     <main>
@@ -157,9 +155,22 @@ export default async function SearchPage({
           <>
             <div className="search-summary-bar">
               <p role="status">
-                關鍵字「<strong>{q}</strong>」共找到 <strong>{result.counts.total}</strong> 筆結果
-                （聯賽 {result.counts.competitions}、球隊 {result.counts.teams}、賽事{" "}
-                {result.counts.fixtures}、新聞 {result.counts.news}）
+                {type === "all" ? (
+                  <>
+                    關鍵字「<strong>{q}</strong>」共找到{" "}
+                    <strong>{result.counts.total}</strong> 筆結果（聯賽{" "}
+                    {result.counts.competitions}、球隊 {result.counts.teams}
+                    、賽事 {result.counts.fixtures}、新聞 {result.counts.news}）
+                  </>
+                ) : (
+                  <>
+                    關鍵字「<strong>{q}</strong>」在「{activeTabLabel}」分類顯示{" "}
+                    <strong>{result.visibleCount}</strong> 筆結果（全部分類共{" "}
+                    {result.counts.total} 筆：聯賽 {result.counts.competitions}
+                    、球隊 {result.counts.teams}、賽事 {result.counts.fixtures}
+                    、新聞 {result.counts.news}）
+                  </>
+                )}
               </p>
               <nav className="search-type-tabs" aria-label="依結果類型篩選">
                 {TYPE_TABS.map((tab) => {
@@ -187,9 +198,15 @@ export default async function SearchPage({
 
             {!hasVisibleResults ? (
               <div className="match-empty">
-                <strong>找不到符合「{q}」的結果</strong>
+                <strong>
+                  {type !== "all" && result.counts.total > 0
+                    ? `在「${activeTabLabel}」分類找不到符合「${q}」的結果`
+                    : `找不到符合「${q}」的結果`}
+                </strong>
                 <p>
-                  請嘗試改用英文隊名、中文全名或縮寫（例如 巴塞隆納 / Barcelona、英超 / Premier League），或切換至「全部」分類。
+                  {type !== "all" && result.counts.total > 0
+                    ? `其他分類仍有 ${result.counts.total} 筆相關結果，可切換至「全部」或上方有結果的分類頁籤查看。`
+                    : "請嘗試改用英文隊名、中文全名或縮寫（例如 巴塞隆納 / Barcelona、英超 / Premier League），或切換至「全部」分類。"}
                 </p>
                 <div className="empty-actions">
                   {type !== "all" ? (

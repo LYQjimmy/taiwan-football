@@ -35,6 +35,7 @@ export type SiteSearchResponse = {
     news: number;
     total: number;
   };
+  visibleCount: number;
   scope: SiteSearchScope;
 };
 
@@ -91,6 +92,7 @@ export async function runSiteSearch(
       fixtures: [],
       news: [],
       counts: { competitions: 0, teams: 0, fixtures: 0, news: 0, total: 0 },
+      visibleCount: 0,
       scope,
     };
   }
@@ -100,13 +102,19 @@ export async function runSiteSearch(
   const fixtures = searchFixtures(query, fixturesResult.fixtures);
   const news = searchNewsArticles(query, newsResult.articles);
 
+  const visibleCompetitions =
+    type === "all" || type === "competitions" ? competitions : [];
+  const visibleTeams = type === "all" || type === "teams" ? teams : [];
+  const visibleFixtures = type === "all" || type === "fixtures" ? fixtures : [];
+  const visibleNews = type === "all" || type === "news" ? news : [];
+
   return {
     query,
     type,
-    competitions: type === "all" || type === "competitions" ? competitions : [],
-    teams: type === "all" || type === "teams" ? teams : [],
-    fixtures: type === "all" || type === "fixtures" ? fixtures : [],
-    news: type === "all" || type === "news" ? news : [],
+    competitions: visibleCompetitions,
+    teams: visibleTeams,
+    fixtures: visibleFixtures,
+    news: visibleNews,
     counts: {
       competitions: competitions.length,
       teams: teams.length,
@@ -118,6 +126,11 @@ export async function runSiteSearch(
         fixtures.length +
         news.length,
     },
+    visibleCount:
+      visibleCompetitions.length +
+      visibleTeams.length +
+      visibleFixtures.length +
+      visibleNews.length,
     scope,
   };
 }

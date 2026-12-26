@@ -89,12 +89,13 @@ test("ICS export generates valid RFC 5545 Asia/Taipei event for scheduled fixtur
   assert.match(output, /TZOFFSETTO:\+0800/);
   assert.match(output, /METHOD:PUBLISH/);
   assert.match(output, /UID:fixture-fix_1001@footballman\.tw/);
-  assert.match(output, /SEQUENCE:0/);
+  assert.doesNotMatch(output, /^SEQUENCE:/m);
   assert.match(output, /DTSTART;TZID=Asia\/Taipei:20261227T034500/);
   assert.match(output, /DTEND;TZID=Asia\/Taipei:20261227T054500/);
   assert.match(output, /STATUS:CONFIRMED/);
   assert.match(output, /TRANSP:OPAQUE/);
   assert.match(output, /SUMMARY:皇家馬德里 vs 巴塞隆納（西甲）/);
+  assert.match(output.replace(/\r\n /g, ""), /重新匯入無法保證自動更新既有行程/);
 
   // Every line must respect RFC 5545 75-octet fold limit.
   const encoder = new TextEncoder();
@@ -159,29 +160,33 @@ test("ICS export handles postponed, suspended, and cancelled fixture states", ()
   const scheduled = ics.buildFixtureIcs({ ...base, status: "scheduled" });
   const postponed = ics.buildFixtureIcs({ ...base, status: "postponed" });
   assert.match(postponed, /STATUS:TENTATIVE/);
-  assert.match(postponed, /SEQUENCE:1/);
   assert.match(postponed, /METHOD:PUBLISH/);
   assert.match(postponed, /TRANSP:TRANSPARENT/);
   assert.match(postponed, /SUMMARY:\[延期\] 兵工廠 vs 利物浦（英超）/);
-  assert.match(postponed, /延期/);
+  assert.match(postponed.replace(/\r\n /g, ""), /重新匯入無法保證自動更新既有行事曆行程/);
+  assert.doesNotMatch(postponed, /^SEQUENCE:/m);
 
   const cancelled = ics.buildFixtureIcs({ ...base, status: "cancelled" });
   assert.match(cancelled, /STATUS:CANCELLED/);
-  assert.match(cancelled, /SEQUENCE:2/);
-  assert.match(cancelled, /METHOD:CANCEL/);
+  assert.match(cancelled, /METHOD:PUBLISH/);
   assert.match(cancelled, /TRANSP:TRANSPARENT/);
   assert.match(cancelled, /SUMMARY:\[取消\] 兵工廠 vs 利物浦（英超）/);
   assert.match(cancelled, /UID:fixture-fix_2002@footballman\.tw/);
+  assert.match(cancelled.replace(/\r\n /g, ""), /無法保證自動刪除或更新已匯入的既有行程/);
+  assert.doesNotMatch(cancelled, /^SEQUENCE:/m);
 
-  // Stable UID must remain identical across scheduled -> postponed -> cancelled.
+  // Stable UID must remain identical across scheduled -> postponed -> cancelled,
+  // while never fabricating a non-monotonic SEQUENCE number from status.
   const extractUid = (text) => text.match(/^UID:(.+)$/m)?.[1];
   assert.equal(extractUid(scheduled), "fixture-fix_2002@footballman.tw");
   assert.equal(extractUid(postponed), extractUid(scheduled));
   assert.equal(extractUid(cancelled), extractUid(scheduled));
+  assert.doesNotMatch(scheduled, /^SEQUENCE:/m);
 
   const suspended = ics.buildFixtureIcs({ ...base, status: "suspended" });
   assert.match(suspended, /STATUS:TENTATIVE/);
-  assert.match(suspended, /SEQUENCE:1/);
+  assert.match(suspended, /METHOD:PUBLISH/);
+  assert.doesNotMatch(suspended, /^SEQUENCE:/m);
   assert.match(suspended, /SUMMARY:\[暫停\] 兵工廠 vs 利物浦（英超）/);
 
   assert.equal(
@@ -317,6 +322,48 @@ test("New search, My Football, and API routes return expected status, scope, and
   const myHtml = await myFootballRes.text();
   assert.match(myHtml, /My Football/);
   assert.match(myHtml, /LocalStorage/);
+});
+
+test("Search category filtering reports consistent active-category count while preserving all tab counts", async () => {
+  const [teamsApiRes, emptyNewsApiRes, emptyNewsPageRes, teamsPageRes] = await Promise.all([
+    fetchWorker("/api/search?q=Arsenal&type=teams"),
+    fetchWorker("/api/search?q=Arsenal&type=news"),
+    fetchWorker("/search?q=Arsenal&type=news"),
+    fetchWorker("/search?q=Arsenal&type=teams"),
+  ]);
+
+  assert.equal(teamsApiRes.status, 200);
+  const teamsJson = await teamsApiRes.json();
+  assert.equal(teamsJson.type, "teams");
+  assert.equal(teamsJson.teams.length, 1);
+  assert.equal(teamsJson.competitions.length, 0);
+  assert.equal(teamsJson.fixtures.length, 0);
+  assert.equal(teamsJson.news.length, 0);
+  assert.equal(teamsJson.visibleCount, 1);
+  assert.equal(teamsJson.counts.teams, 1);
+  assert.ok(teamsJson.counts.total >= 1);
+
+  assert.equal(emptyNewsApiRes.status, 200);
+  const emptyNewsJson = await emptyNewsApiRes.json();
+  assert.equal(emptyNewsJson.type, "news");
+  assert.equal(emptyNewsJson.news.length, 0);
+  assert.equal(emptyNewsJson.visibleCount, 0);
+  assert.equal(emptyNewsJson.counts.news, 0);
+  assert.equal(emptyNewsJson.counts.teams, 1);
+  assert.ok(emptyNewsJson.counts.total >= 1);
+
+  assert.equal(emptyNewsPageRes.status, 200);
+  const emptyNewsHtml = await emptyNewsPageRes.text();
+  assert.match(emptyNewsHtml, /在「(?:<!-- -->)?新聞(?:<!-- -->)?」分類顯示/);
+  assert.match(emptyNewsHtml, /<strong>0<\/strong>\s*筆結果/);
+  assert.match(emptyNewsHtml, /球隊(?:<!-- -->)? \((?:<!-- -->)?1(?:<!-- -->)?\)/);
+  assert.match(emptyNewsHtml, /新聞(?:<!-- -->)? \((?:<!-- -->)?0(?:<!-- -->)?\)/);
+  assert.match(emptyNewsHtml, /在「新聞」分類找不到符合「Arsenal」的結果/);
+
+  assert.equal(teamsPageRes.status, 200);
+  const teamsHtml = await teamsPageRes.text();
+  assert.match(teamsHtml, /在「(?:<!-- -->)?球隊(?:<!-- -->)?」分類顯示/);
+  assert.match(teamsHtml, /<strong>1<\/strong>\s*筆結果/);
 });
 
 test("Search, My Football, and Worker routes enforce release flags, revocation, admin boundary, and no-store isolation on real Miniflare D1", async () => {

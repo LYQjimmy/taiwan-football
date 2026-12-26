@@ -51,10 +51,10 @@ export function CalendarExportButton({
       aria-label={`${baseLabel}（${fixture.homeTeamName} 對 ${fixture.awayTeamName}，.ics 格式）`}
       title={
         fixture.status === "cancelled"
-          ? "下載取消狀態 .ics 行事曆通知（可更新原行程）"
+          ? "下載取消紀錄 .ics 檔（無法保證自動更新或刪除既有行程，請手動確認）"
           : fixture.status === "postponed"
-            ? "下載延期標註 .ics 行事曆檔"
-            : "匯出單場賽事至行事曆（台灣時間 .ics）"
+            ? "下載延期標註 .ics 檔（無法保證自動更新既有行程，請以主辦單位公告為準）"
+            : "匯出單場賽事至行事曆（台灣時間 .ics；若後續異動無法保證自動更新既有行程）"
       }
     >
       <span aria-hidden="true">{downloaded ? "✓" : "＋"}</span>

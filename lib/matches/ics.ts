@@ -95,7 +95,6 @@ export function foldIcsLine(line: string): string {
 
 function icsStatusForFixture(status: FixtureStatus): {
   icsStatus: "CONFIRMED" | "TENTATIVE" | "CANCELLED";
-  sequence: number;
   titlePrefix: string;
   statusNote: string;
   transp: "OPAQUE" | "TRANSPARENT";
@@ -103,35 +102,35 @@ function icsStatusForFixture(status: FixtureStatus): {
   if (status === "postponed") {
     return {
       icsStatus: "TENTATIVE",
-      sequence: 1,
       titlePrefix: "[延期] ",
-      statusNote: "賽事狀態：延期（原訂開賽時間僅供參考，實際補賽時間請以主辦單位最新公告為準）。",
+      statusNote:
+        "賽事狀態：延期（原訂開賽時間僅供參考，實際補賽時間請以主辦單位最新公告為準；本檔為單場匯出，重新匯入無法保證自動更新既有行事曆行程，請手動確認調整）。",
       transp: "TRANSPARENT",
     };
   }
   if (status === "cancelled") {
     return {
       icsStatus: "CANCELLED",
-      sequence: 2,
       titlePrefix: "[取消] ",
-      statusNote: "賽事狀態：已取消（此行事曆檔可更新或取消已匯入的相同賽事行程）。",
+      statusNote:
+        "賽事狀態：已取消（本檔僅供記錄取消狀態，重新匯入無法保證自動刪除或更新已匯入的既有行程，請於您的行事曆中手動移除原行程）。",
       transp: "TRANSPARENT",
     };
   }
   if (status === "suspended") {
     return {
       icsStatus: "TENTATIVE",
-      sequence: 1,
       titlePrefix: "[暫停] ",
-      statusNote: "賽事狀態：暫停（實際恢復或補賽時間請以主辦單位最新公告為準）。",
+      statusNote:
+        "賽事狀態：暫停（實際恢復或補賽時間請以主辦單位最新公告為準；本檔為單場匯出，重新匯入無法保證自動更新既有行事曆行程，請手動確認）。",
       transp: "TRANSPARENT",
     };
   }
   return {
     icsStatus: "CONFIRMED",
-    sequence: 0,
     titlePrefix: "",
-    statusNote: "賽事狀態：預計開賽（時間已換算為台灣時間 Asia/Taipei，賽程以主辦單位公告為準）。",
+    statusNote:
+      "賽事狀態：預計開賽（時間已換算為台灣時間 Asia/Taipei，賽程以主辦單位公告為準；若後續改期、延期或取消，重新匯入無法保證自動更新既有行程）。",
     transp: "OPAQUE",
   };
 }
@@ -162,9 +161,13 @@ export function buildFixtureIcsFilename(fixture: Pick<
 }
 
 /**
- * Generates an RFC 5545 compliant ICS calendar payload for a single fixture,
- * pinned to Asia/Taipei (UTC+8) and accurately reflecting scheduled, postponed,
- * suspended, and cancelled states.
+ * Generates a standalone RFC 5545 single-fixture ICS payload pinned to
+ * Asia/Taipei (UTC+8).
+ *
+ * Intentionally omits `SEQUENCE` because the fixture schema does not store a
+ * monotonic event-revision counter (only sync batch timestamps). Re-importing
+ * a postponed, rescheduled, or cancelled file therefore cannot guarantee
+ * automatic updates to an already-imported calendar entry.
  */
 export function buildFixtureIcs(
   fixture: IcsFixtureInput,
@@ -196,7 +199,7 @@ export function buildFixtureIcs(
     "VERSION:2.0",
     "PRODID:-//Taiwan Football//FOOTBALL 101 Match Centre//ZH-TW",
     "CALSCALE:GREGORIAN",
-    fixture.status === "cancelled" ? "METHOD:CANCEL" : "METHOD:PUBLISH",
+    "METHOD:PUBLISH",
     "X-WR-TIMEZONE:Asia/Taipei",
     "BEGIN:VTIMEZONE",
     "TZID:Asia/Taipei",
@@ -210,7 +213,6 @@ export function buildFixtureIcs(
     "END:VTIMEZONE",
     "BEGIN:VEVENT",
     `UID:${safeUid}`,
-    `SEQUENCE:${state.sequence}`,
     `DTSTAMP:${formatIcsUtc(now)}`,
     `DTSTART;TZID=Asia/Taipei:${formatIcsTaipeiLocal(start)}`,
     `DTEND;TZID=Asia/Taipei:${formatIcsTaipeiLocal(end)}`,
