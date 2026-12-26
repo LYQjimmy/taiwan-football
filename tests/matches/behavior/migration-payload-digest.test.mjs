@@ -270,7 +270,7 @@ function seedPopulatedDatabase(sqlite) {
 test("official 0007 is registered in the Drizzle journal, SQL and 0007 snapshot", async () => {
   assert.deepEqual(
     JOURNAL.entries.map((entry) => entry.idx),
-    [0, 1, 2, 3, 4, 5, 6, 7],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8],
   );
   assert.deepEqual(
     JOURNAL.entries.map((entry) => entry.tag),
@@ -283,6 +283,7 @@ test("official 0007 is registered in the Drizzle journal, SQL and 0007 snapshot"
       "0005_match_quota_ledger",
       "0006_news_observations",
       "0007_fixture_sync_run_payload_digest",
+      "0008_news_intelligence",
     ],
   );
   assert.equal(JOURNAL.entries[7].version, "6");

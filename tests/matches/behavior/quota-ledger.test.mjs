@@ -1820,11 +1820,12 @@ test("migration metadata and the settlement trigger stay in step", async () => {
     await readFile(path.join(ROOT, "drizzle/meta/_journal.json"), "utf8"),
   );
   // 0000-0005 is the historical ledger baseline. The official journal then
-  // adds the news observation migration 0006 and the payload digest 0007.
-  assert.deepEqual(journal.entries.map(entry => entry.idx), [0, 1, 2, 3, 4, 5, 6, 7]);
+  // adds 0006 news observations, 0007 payload digest, and 0008 news intelligence.
+  assert.deepEqual(journal.entries.map(entry => entry.idx), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
   assert.deepEqual(journal.entries.slice(0, 6).map(entry => `drizzle/${entry.tag}.sql`), BASELINE_LEDGER_MIGRATIONS);
   assert.equal(journal.entries[6].tag, "0006_news_observations");
-  assert.equal(journal.entries.at(-1).tag, "0007_fixture_sync_run_payload_digest");
+  assert.equal(journal.entries[7].tag, "0007_fixture_sync_run_payload_digest");
+  assert.equal(journal.entries.at(-1).tag, "0008_news_intelligence");
   assert.equal(journal.entries[5].idx, 5);
   assert.equal(journal.entries[5].tag, "0005_match_quota_ledger");
 
