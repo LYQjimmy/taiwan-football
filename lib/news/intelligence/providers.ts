@@ -181,6 +181,27 @@ function deriveTopicKeyFromUrlOrTitle(
     .slice(0, 80) || "football-news-item";
 }
 
+// A query is a discovery hint, not evidence that every returned article is
+// about the same event. Only allow an explicitly targeted single article to
+// reuse a topic, and only when the requested entities actually appear in it.
+function articleContext(
+  request: ProviderFetchRequest, title: string, excerpt: string, isSingle: boolean,
+) {
+  const norm = (value: string) => value.normalize("NFKC").toLowerCase().trim();
+  const text = norm(`${title} ${excerpt}`);
+  const matched = (values: readonly string[] = []) =>
+    values.filter((value) => norm(value).length > 0 && text.includes(norm(value)));
+  const players = matched(request.players);
+  const clubs = matched(request.clubs);
+  const competitions = matched(request.competitions);
+  const hasRequestedEntity = (request.players?.length ?? 0) + (request.clubs?.length ?? 0) > 0;
+  const explicitTopic = isSingle && hasRequestedEntity &&
+    players.length === (request.players?.length ?? 0) &&
+    clubs.length === (request.clubs?.length ?? 0)
+    ? request.eventTopicKey : undefined;
+  return { players, clubs, competitions, explicitTopic };
+}
+
 async function readBoundedText(
   response: Response,
   maxBytes: number = MAX_HTTP_BODY_BYTES,
@@ -846,9 +867,6 @@ export class OfficialWebsiteProviderAdapter extends BaseCandidateProviderAdapter
     const observations: RawNewsObservation[] = [];
     const limit = Math.max(1, Math.min(request.limit ?? 10, 20));
     const category = request.category ?? "transfer";
-    const players = [...(request.players ?? [])];
-    const clubs = [...(request.clubs ?? [])];
-    const competitions = [...(request.competitions ?? [])];
 
     // Path A: Official club RSS/Atom feed
     if (request.feedUrl) {
@@ -882,7 +900,7 @@ export class OfficialWebsiteProviderAdapter extends BaseCandidateProviderAdapter
       }
       let items: ParsedFeedItem[];
       try {
-        items = parseSafeRssItems(fetched.text).slice(0, limit);
+        items = parseSafeRssItems(fetched.text);
       } catch (err) {
         return {
           ok: false,
@@ -891,8 +909,9 @@ export class OfficialWebsiteProviderAdapter extends BaseCandidateProviderAdapter
           error: err instanceof Error ? err.message : "official_feed_parse_failed",
         };
       }
-      for (const item of items) {
+      for (const item of items.slice(0, limit)) {
         if (!isAllowedSourceUrl(entry, item.link)) continue;
+        const { players, clubs, competitions, explicitTopic } = articleContext(request, item.title, item.description, items.length === 1);
         const normalizedLink = normalizeCanonicalUrl(item.link);
         const pubMs = Date.parse(item.pubDate);
         const publishedAt = Number.isFinite(pubMs)
@@ -917,7 +936,7 @@ export class OfficialWebsiteProviderAdapter extends BaseCandidateProviderAdapter
           eventTopicKey: deriveTopicKeyFromUrlOrTitle(
             normalizedLink,
             item.title,
-            request.eventTopicKey ?? request.query,
+            explicitTopic,
           ),
           players,
           clubs,
@@ -979,6 +998,7 @@ export class OfficialWebsiteProviderAdapter extends BaseCandidateProviderAdapter
       lastStatus = fetched.response.status;
       const parsed = parseOfficialArticleHtml(fetched.text, pageUrl, nowIso);
       if (!parsed || !isAllowedSourceUrl(entry, parsed.canonicalUrl)) continue;
+      const { players, clubs, competitions, explicitTopic } = articleContext(request, parsed.title, parsed.excerpt, request.pageUrls?.length === 1);
       const observationId = await computeStableObservationId(
         "official",
         entry.sourceId,
@@ -998,7 +1018,7 @@ export class OfficialWebsiteProviderAdapter extends BaseCandidateProviderAdapter
         eventTopicKey: deriveTopicKeyFromUrlOrTitle(
           parsed.canonicalUrl,
           parsed.title,
-          request.eventTopicKey ?? request.query,
+          explicitTopic,
         ),
         players,
         clubs,
@@ -1094,13 +1114,11 @@ export class RssFeedProviderAdapter extends BaseCandidateProviderAdapter {
     const limit = Math.max(1, Math.min(request.limit ?? 20, 50));
     const nowIso = new Date(context.nowMs ?? Date.now()).toISOString();
     const category = request.category ?? "transfer";
-    const players = [...(request.players ?? [])];
-    const clubs = [...(request.clubs ?? [])];
-    const competitions = [...(request.competitions ?? [])];
 
     const observations: RawNewsObservation[] = [];
     for (const item of parsed.slice(0, limit)) {
       if (!isAllowedSourceUrl(entry, item.link)) continue;
+      const { players, clubs, competitions, explicitTopic } = articleContext(request, item.title, item.description, parsed.length === 1);
       const normalizedLink = normalizeCanonicalUrl(item.link);
       const publishedMs = Date.parse(item.pubDate);
       const publishedAt = Number.isFinite(publishedMs)
@@ -1129,7 +1147,7 @@ export class RssFeedProviderAdapter extends BaseCandidateProviderAdapter {
         eventTopicKey: deriveTopicKeyFromUrlOrTitle(
           normalizedLink,
           item.title,
-          request.eventTopicKey ?? request.query,
+          explicitTopic,
         ),
         players,
         clubs,
