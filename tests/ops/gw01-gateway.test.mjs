@@ -126,3 +126,17 @@ test("session cannot outlive operating window",async()=>{
   const cookie=r.headers.get("set-cookie").split(";")[0];f.advance(60001);
   assert.equal((await f.request("/",{headers:{cookie}})).status,404);assert.equal(f.calls.length,0);
 });
+
+test("credential forms preserve native same-origin POST, never allow null Origin",async()=>{
+  const f=fixture();
+  for(const path of ["/","/__gw/login","/matches"]){
+    const response=await f.request(path);
+    assert.equal(response.headers.get("referrer-policy"),"same-origin");
+    assert.equal(response.headers.get("content-security-policy"),"default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+  }
+  assert.equal((await f.login(token,{origin:"null"})).status,404);
+  assert.equal((await f.request("/__gw/logout",{method:"POST",headers:{origin:"null"}})).status,404);
+  assert.deepEqual(f.limits,[]);
+  const cookie=await f.session();
+  assert.equal((await f.request("/",{headers:{cookie}})).headers.get("referrer-policy"),"no-referrer");
+});
