@@ -270,10 +270,10 @@ test("TF-11B Module 2: Geometric TeamBadge palette coverage and deterministic fa
   const teamColors = await localService("lib/matches/team-colors.ts");
 
   const classicClubs = [
-    ["Manchester United FC", "MUN", "solid"],
+    ["Manchester United FC", "MUN", "topband"],
     ["Manchester City FC", "MCI", "solid"],
     ["Chelsea FC", "CHE", "solid"],
-    ["Arsenal FC", "ARS", "halves"],
+    ["Arsenal FC", "ARS", "sides"],
     ["Liverpool FC", "LIV", "solid"],
     ["Tottenham Hotspur FC", "TOT", "solid"],
     ["Crystal Palace FC", "CRY", "stripes"],
@@ -288,11 +288,11 @@ test("TF-11B Module 2: Geometric TeamBadge palette coverage and deterministic fa
     ["FC Barcelona", "BAR", "stripes"],
     ["Real Madrid CF", "RMA", "sash"],
     ["Atlético Madrid", "ATM", "stripes"],
-    ["FC Bayern München", "FCB", "solid"],
+    ["FC Bayern München", "BAY", "topband"],
     ["Paris Saint-Germain FC", "PSG", "sash"],
-    ["Coventry City FC", "COV", "solid"],
+    ["Coventry City FC", "COV", "halves"],
     ["Hull City AFC", "HUL", "stripes"],
-    ["Leeds United FC", "LEE", "sash"],
+    ["Leeds United FC", "LEE", "topband"],
   ];
 
   for (const [name, monogram, pattern] of classicClubs) {

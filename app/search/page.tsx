@@ -12,6 +12,7 @@ import {
 } from "../../lib/search.server";
 import type { SearchResultType } from "../../lib/search-utils";
 import { absoluteUrl, SITE_NAME } from "../../lib/seo";
+import { CompetitionBadge } from "../components/CompetitionBadge";
 import {
   FavoriteCompetitionButton,
   FavoriteTeamButton,
@@ -252,11 +253,12 @@ export default async function SearchPage({
                             className="competition-card"
                             href={`/matches/${competition.slug}`}
                           >
-                            <span className="competition-card__logo">
-                              <strong aria-hidden="true">
-                                {competition.footballDataCode ??
-                                  competition.shortName.slice(0, 2)}
-                              </strong>
+                            <span className="competition-card__logo competition-card__logo--badge">
+                              <CompetitionBadge
+                                slug={competition.slug}
+                                fallbackCode={competition.footballDataCode}
+                                size={72}
+                              />
                             </span>
                             <span className="competition-card__copy">
                               <strong>{competition.shortName}</strong>

@@ -52,9 +52,14 @@ const TEAM_ALIASES: Readonly<Record<string, string>> = {
   "real oviedo": "oviedo",
   "real racing": "racing santander",
   "racing de santander": "racing santander",
+  "real racing club de santander": "racing santander",
+  "racing club de santander": "racing santander",
+  "malaga": "malaga",
+  "levante ud": "levante",
   "real sporting de gijon": "sporting gijon",
   "sporting de gijon": "sporting gijon",
   "deportivo de la coruna": "deportivo la coruna",
+  "deportivo la coruna": "deportivo la coruna",
   // Serie A / Italian
   "internazionale milano": "inter milan",
   "internazionale": "inter milan",
@@ -62,6 +67,7 @@ const TEAM_ALIASES: Readonly<Record<string, string>> = {
   "ac milan": "milan",
   "como 1907": "como",
   "bologna 1909": "bologna",
+  "bologna fc 1909": "bologna",
   "hellas verona": "verona",
   "parma calcio 1913": "parma",
   "parma calcio": "parma",
@@ -108,6 +114,7 @@ const TEAM_ALIASES: Readonly<Record<string, string>> = {
   "stade brestois 29": "brest",
   "stade brestois": "brest",
   "stade rennais": "rennes",
+  "stade rennais fc 1901": "rennes",
   "stade de reims": "reims",
   "strasbourg alsace": "strasbourg",
   "angers sco": "angers",
@@ -115,6 +122,18 @@ const TEAM_ALIASES: Readonly<Record<string, string>> = {
   "montpellier hsc": "montpellier",
   "clermont foot 63": "clermont foot",
   "troyes ac": "troyes",
+  "es troyes ac": "troyes",
+  "es troyes": "troyes",
+  "racing club de lens": "lens",
+  "rc lens": "lens",
+  "le mans": "le mans",
+  "sv 07 elversberg": "elversberg",
+  "07 elversberg": "elversberg",
+  "pae aek": "aek athens",
+  "aek athens": "aek athens",
+  "aek": "aek athens",
+  "sabah fk": "sabah",
+  "viking fk": "viking",
   "girondins de bordeaux": "bordeaux",
   "st etienne": "saint etienne",
   // Other UCL regulars
@@ -168,9 +187,12 @@ const TEAM_ALIASES: Readonly<Record<string, string>> = {
 // ("Women", "Femenino") markers are intentionally NOT stripped: those are
 // different teams and must keep different canonical keys.
 const CLUB_PREFIX_TOKENS = [
+  "real racing club de",
+  "racing club de",
   "1 fc",
   "1 fsv",
   "tsg 1899",
+  "sv 07",
   "olympique de",
   "deportivo de",
   "club",
@@ -207,6 +229,8 @@ const CLUB_PREFIX_TOKENS = [
   "rb",
   "fc",
   "cf",
+  "es",
+  "kv",
   "bsc",
   "pae",
   "bfk",
@@ -218,6 +242,8 @@ const CLUB_SUFFIX_TOKENS = [
   "1910",
   "1909",
   "1907",
+  "1904",
+  "1901",
   "1899",
   "1848",
   "1846",
@@ -233,6 +259,7 @@ const CLUB_SUFFIX_TOKENS = [
   "ac",
   "fc",
   "cf",
+  "ud",
   "sc",
   "sv",
   "sk",
@@ -268,24 +295,69 @@ const STATUS_VALUES = new Set<FixtureStatus>([
   "finished",
 ]);
 
+const PROTECTED_CANONICAL_NAMES = new Set([
+  "paris fc",
+  "rb leipzig",
+  "bayer 04 leverkusen",
+  "club brugge",
+  "deportivo la coruna",
+]);
+
+function stripTrailingFoundingYear(key: string) {
+  // Only strip trailing 4-digit founding years (1860-2099) when a real club
+  // name remains before it. Leading-year names like "1860 munich" are untouched.
+  const stripped = key.replace(/\s+(?:18[6-9]\d|19\d{2}|20\d{2})$/, "");
+  return stripped.length >= 2 ? stripped : key;
+}
+
 function stripClubAffixes(key: string) {
-  if (key === "paris fc" || key === "rb leipzig" || key === "bayer 04 leverkusen") {
+  if (PROTECTED_CANONICAL_NAMES.has(key)) {
     return key;
   }
   let next = key;
-  for (const token of CLUB_PREFIX_TOKENS) {
-    if (next.length > token.length && next.startsWith(`${token} `)) {
-      next = next.slice(token.length + 1);
-      break;
-    }
+  if (next === "club brugge kv") return "club brugge";
+  if (next === "deportivo de la coruna") return "deportivo la coruna";
+
+  // Strip trailing founding year first so "Bologna FC 1909" / "Stade Rennais FC 1901"
+  // expose the trailing "fc" marker for clean stripping below.
+  next = stripTrailingFoundingYear(next);
+  if (PROTECTED_CANONICAL_NAMES.has(next)) {
+    return next;
   }
-  for (const token of CLUB_SUFFIX_TOKENS) {
-    if (next.length > token.length && next.endsWith(` ${token}`)) {
-      next = next.slice(0, -(token.length + 1));
-      break;
+
+  for (let pass = 0; pass < 2; pass += 1) {
+    let changed = false;
+    for (const token of CLUB_PREFIX_TOKENS) {
+      if (next.length > token.length + 1 && next.startsWith(`${token} `)) {
+        const candidate = next.slice(token.length + 1);
+        if (PROTECTED_CANONICAL_NAMES.has(candidate)) {
+          return candidate;
+        }
+        next = candidate;
+        changed = true;
+        break;
+      }
     }
+    if (!changed) break;
   }
-  return next;
+
+  for (let pass = 0; pass < 2; pass += 1) {
+    let changed = false;
+    for (const token of CLUB_SUFFIX_TOKENS) {
+      if (next.length > token.length + 1 && next.endsWith(` ${token}`)) {
+        const candidate = next.slice(0, -(token.length + 1));
+        if (PROTECTED_CANONICAL_NAMES.has(candidate)) {
+          return candidate;
+        }
+        next = candidate;
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) break;
+  }
+
+  return stripTrailingFoundingYear(next);
 }
 
 // Stable, non-cryptographic hash used only when a name has no letters or
@@ -327,6 +399,7 @@ export function canonicalTeamKey(name: string) {
 
   if (!normalized) return `unnamed-${nameHash(name)}`;
 
+  if (TEAM_ALIASES[normalized]) return TEAM_ALIASES[normalized];
   const stripped = stripClubAffixes(normalized);
   const key = stripped || normalized;
   return TEAM_ALIASES[key] ?? key;

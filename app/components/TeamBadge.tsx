@@ -14,9 +14,9 @@ const SHIELD_PATH = "M20 2 L35 7.5 V19.5 C35 28.8 28.4 35.1 20 38 C11.6 35.1 5 2
 
 /**
  * Pure geometric inline-SVG team identity badge.
- * Uses only classic kit colors + crisp high-contrast monogram (no external
- * images or trademarked crests) so Clause 9.2 stays strictly enforced while
- * fixtures remain visually scannable on mobile and desktop.
+ * Uses only classic kit colors + crisp high-contrast 3-letter broadcast monogram
+ * (no external images or trademarked crests) so Clause 9.2 stays strictly
+ * enforced while fixtures remain crisp and de-clashed on mobile and desktop.
  */
 export function TeamBadge({
   name,
@@ -45,13 +45,15 @@ export function TeamBadge({
 
   const visual = resolveTeamBadgeVisual(name, nameZh, canonicalKey);
   const labelLen = Array.from(visual.monogram).length;
-  const fontSize = labelLen >= 3 ? 10.5 : labelLen === 2 ? 12.2 : 14;
-  const textY = visual.shape === "shield" ? 21.8 : 23.6;
+  const fontSize = labelLen >= 3 ? 10.6 : 12.2;
+  const textY = visual.shape === "shield" ? 22.8 : 23.8;
 
-  // High-contrast plate keeps monograms crisp across stripes/halves/sash patterns.
+  // Solid high-contrast plate prevents stripes/halves/sash patterns from cutting through letters.
   const usePlate = Boolean(visual.needsPlate);
-  const plateFill = "rgba(19, 28, 25, 0.84)";
+  const plateFill = "rgba(15, 23, 22, 0.92)";
   const monogramFill = usePlate ? "#FFFFFF" : visual.text;
+  const borderStroke = visual.border ?? "rgba(19, 35, 29, 0.28)";
+  const borderWidth = visual.border ? "2.1" : "1.5";
 
   return (
     <span
@@ -101,21 +103,45 @@ export function TeamBadge({
 
           {visual.pattern === "hoops" ? (
             <>
-              <rect x="0" y="9" width="40" height="6" fill={visual.secondary} />
-              <rect x="0" y="25" width="40" height="6" fill={visual.secondary} />
+              <rect x="0" y="8.5" width="40" height="5.8" fill={visual.secondary} />
+              <rect x="0" y="25.5" width="40" height="5.8" fill={visual.secondary} />
             </>
           ) : null}
 
-          {visual.accent ? (
-            <rect x="0" y="0" width="40" height="5.5" fill={visual.accent} opacity="0.92" />
+          {visual.pattern === "sides" ? (
+            <>
+              <rect x="0" y="0" width="9.5" height="40" fill={visual.secondary} />
+              <rect x="30.5" y="0" width="9.5" height="40" fill={visual.secondary} />
+            </>
+          ) : null}
+
+          {visual.pattern === "topband" ? (
+            visual.accent2 ? (
+              <>
+                <rect x="0" y="0" width="20" height="8.5" fill={visual.accent ?? visual.secondary} />
+                <rect x="20" y="0" width="20" height="8.5" fill={visual.accent2} />
+              </>
+            ) : (
+              <rect x="0" y="0" width="40" height="8.5" fill={visual.accent ?? visual.secondary} />
+            )
+          ) : visual.accent ? (
+            <rect x="0" y="0" width="40" height="5.2" fill={visual.accent} opacity="0.94" />
+          ) : null}
+
+          {visual.ring ? (
+            visual.shape === "circle" ? (
+              <circle cx="20" cy="20" r="14.5" stroke={visual.ring} strokeWidth="2.2" fill="none" />
+            ) : (
+              <path d={SHIELD_PATH} stroke={visual.ring} strokeWidth="3.2" fill="none" />
+            )
           ) : null}
 
           {usePlate ? (
             <rect
-              x="6"
-              y={textY - 9.2}
-              width="28"
-              height="12.6"
+              x="5.5"
+              y={textY - 9.4}
+              width="29"
+              height="13"
               rx="2.6"
               fill={plateFill}
             />
@@ -125,8 +151,8 @@ export function TeamBadge({
         {visual.shape === "shield" ? (
           <path
             d={SHIELD_PATH}
-            stroke="rgba(19, 35, 29, 0.24)"
-            strokeWidth="1.5"
+            stroke={borderStroke}
+            strokeWidth={borderWidth}
             fill="none"
           />
         ) : (
@@ -134,8 +160,8 @@ export function TeamBadge({
             cx="20"
             cy="20"
             r="17.5"
-            stroke="rgba(19, 35, 29, 0.24)"
-            strokeWidth="1.5"
+            stroke={borderStroke}
+            strokeWidth={borderWidth}
             fill="none"
           />
         )}
@@ -148,7 +174,7 @@ export function TeamBadge({
           fontFamily="ui-sans-serif, system-ui, -apple-system, 'Noto Sans TC', sans-serif"
           fontSize={fontSize}
           fontWeight="800"
-          letterSpacing={labelLen >= 3 ? "0.02em" : "0.04em"}
+          letterSpacing="0.03em"
         >
           {visual.monogram}
         </text>
