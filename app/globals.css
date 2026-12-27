@@ -220,6 +220,9 @@ h2 { margin: 0 0 clamp(2.5rem, 5vw, 4.5rem); font-size: clamp(2.15rem, 5vw, 4.25
 .competition-card:nth-child(odd) { border-right: 1px solid var(--line); }
 .competition-card:hover, .competition-card:focus-visible { background: var(--accent-soft); color: #123f30; }
 .competition-card__logo { width: 4.5rem; height: 4.5rem; display: grid; place-items: center; padding: .65rem; border: 1px solid var(--line); background: #fff; }
+.competition-card__logo--badge { padding: 0; border: 0; background: transparent; }
+.competition-badge { display: inline-flex; width: 100%; height: 100%; line-height: 0; }
+.competition-badge svg { display: block; width: 100%; height: 100%; }
 .competition-card__logo img { width: 100%; height: 100%; object-fit: contain; }
 .competition-card__copy { display: grid; gap: .35rem; min-width: 0; }
 .competition-card__copy strong { font-size: clamp(1.25rem, 2.3vw, 1.75rem); letter-spacing: -.03em; }

@@ -12,6 +12,7 @@ import {
 import { evaluateMatchFreshness } from "../../lib/matches/freshness";
 import { listAllUpcomingFixtures } from "../../lib/matches/public.server";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
+import { CompetitionBadge } from "../components/CompetitionBadge";
 import { FavoriteCompetitionButton } from "../components/FavoriteButtons";
 import {
   MatchCentreBoard,
@@ -144,10 +145,12 @@ export default async function MatchesPage({
                       className="competition-card"
                       href={`/matches/${competition.slug}`}
                     >
-                      <span className="competition-card__logo">
-                        <strong aria-hidden="true">
-                          {competition.footballDataCode ?? competition.shortName.slice(0, 2)}
-                        </strong>
+                      <span className="competition-card__logo competition-card__logo--badge">
+                        <CompetitionBadge
+                          slug={competition.slug}
+                          fallbackCode={competition.footballDataCode}
+                          size={72}
+                        />
                       </span>
                       <span className="competition-card__copy">
                         <strong>{competition.shortName}</strong>
