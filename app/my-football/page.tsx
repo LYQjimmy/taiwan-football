@@ -38,7 +38,7 @@ export const metadata: Metadata = {
 
 export default async function MyFootballPage() {
   const [fixturesResult, newsResult] = await Promise.all([
-    listAllUpcomingFixtures(200),
+    listAllUpcomingFixtures(500),
     listPublishedNewsWithIntelligence({ limit: 18 })
       .then((data) => ({
         articles: data.articles,
@@ -52,9 +52,10 @@ export default async function MyFootballPage() {
       })),
   ]);
 
-  const syncedTeamsResult = fixturesResult.unavailable
-    ? { teams: [] as PublicTeamSummary[], unavailable: true }
-    : await listSyncedTeams(fixturesResult.fixtures, 250);
+  const syncedTeamsResult =
+    fixturesResult.unavailable || fixturesResult.readState === "disabled"
+      ? { teams: [] as PublicTeamSummary[], unavailable: fixturesResult.unavailable }
+      : await listSyncedTeams(fixturesResult.fixtures, 300);
 
   const todayKey = taipeiDateKey(new Date());
 
@@ -81,6 +82,11 @@ export default async function MyFootballPage() {
         newsIntelligence={newsResult.intelligenceByArticleId}
         todayKey={todayKey}
         matchesUnavailable={fixturesResult.unavailable}
+        matchesReadState={fixturesResult.readState}
+        matchesAttribution={fixturesResult.attribution}
+        matchesLastUpdatedAt={
+          fixturesResult.lastDataReceivedAt ?? fixturesResult.lastSyncedAt
+        }
         newsUnavailable={newsResult.unavailable}
       />
     </main>

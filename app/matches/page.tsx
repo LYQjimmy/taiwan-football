@@ -66,7 +66,7 @@ export default async function MatchesPage({
   const validCompetition = getCompetitionBySlug(rawCompetition)?.slug ?? "";
   const validDate = isValidDateKey(rawDate) ? rawDate : todayKey;
 
-  const result = await listAllUpcomingFixtures(200);
+  const result = await listAllUpcomingFixtures(500);
   const freshness = evaluateMatchFreshness(
     result.lastSyncedAt,
     result.lastDataReceivedAt,
@@ -116,6 +116,8 @@ export default async function MatchesPage({
         <MatchCentreBoard
           fixtures={result.fixtures}
           unavailable={result.unavailable}
+          readState={result.readState}
+          attribution={result.attribution}
           todayKey={todayKey}
           lastSyncedAt={result.lastSyncedAt}
           lastDataReceivedAt={result.lastDataReceivedAt}

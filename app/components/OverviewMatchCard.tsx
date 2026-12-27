@@ -6,8 +6,10 @@ import {
   formatTaipeiKickoff,
 } from "../../lib/matches/normalize";
 import type { PublicOverviewFixture } from "../../lib/matches/types";
+import { displayTeamName } from "../../lib/matches/team-names";
 import { CalendarExportButton } from "./CalendarExportButton";
 import { FavoriteTeamButton } from "./FavoriteButtons";
+import { TeamBadge } from "./TeamBadge";
 
 type OverviewMatchCardProps = {
   fixture: PublicOverviewFixture;
@@ -22,8 +24,8 @@ export function OverviewMatchCard({
 }: OverviewMatchCardProps) {
   const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
   const status = FIXTURE_STATUS_LABELS[fixture.status];
-  const homeDisplay = fixture.homeTeam.nameZh ?? fixture.homeTeam.name;
-  const awayDisplay = fixture.awayTeam.nameZh ?? fixture.awayTeam.name;
+  const homeDisplay = displayTeamName(fixture.homeTeam);
+  const awayDisplay = displayTeamName(fixture.awayTeam);
 
   return (
     <article className="match-card match-card--enhanced">
@@ -45,28 +47,34 @@ export function OverviewMatchCard({
         ) : null}
         <div className="match-card__teams">
           <div className="match-team">
-            <span className="match-team__logo">
-              <span aria-hidden="true">{Array.from(homeDisplay)[0]}</span>
-            </span>
+            <TeamBadge
+              name={fixture.homeTeam.name}
+              nameZh={fixture.homeTeam.nameZh}
+              logoUrl={fixture.homeTeam.logoUrl}
+              size={38}
+            />
             <span className="match-team__name">
               <strong>{homeDisplay}</strong>
             </span>
             <FavoriteTeamButton
               name={fixture.homeTeam.name}
-              nameZh={fixture.homeTeam.nameZh}
+              nameZh={homeDisplay !== fixture.homeTeam.name ? homeDisplay : fixture.homeTeam.nameZh}
               compact
             />
           </div>
           <div className="match-team">
-            <span className="match-team__logo">
-              <span aria-hidden="true">{Array.from(awayDisplay)[0]}</span>
-            </span>
+            <TeamBadge
+              name={fixture.awayTeam.name}
+              nameZh={fixture.awayTeam.nameZh}
+              logoUrl={fixture.awayTeam.logoUrl}
+              size={38}
+            />
             <span className="match-team__name">
               <strong>{awayDisplay}</strong>
             </span>
             <FavoriteTeamButton
               name={fixture.awayTeam.name}
-              nameZh={fixture.awayTeam.nameZh}
+              nameZh={awayDisplay !== fixture.awayTeam.name ? awayDisplay : fixture.awayTeam.nameZh}
               compact
             />
           </div>

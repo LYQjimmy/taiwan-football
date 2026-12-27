@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { isPublicNewsNavEnabled } from "../../db";
 import { getCompetitionBySlug } from "../../lib/matches/catalog";
 import { formatTaipeiDateTime } from "../../lib/matches/normalize";
+import { displayTeamName } from "../../lib/matches/team-names";
 import { assessPublishedArticleIntelligence } from "../../lib/news/intelligence/presentation";
 import {
   runSiteSearch,
@@ -15,6 +17,7 @@ import {
   FavoriteTeamButton,
 } from "../components/FavoriteButtons";
 import { OverviewMatchCard } from "../components/OverviewMatchCard";
+import { TeamBadge } from "../components/TeamBadge";
 import SiteNav from "../SiteNav";
 
 export const dynamic = "force-dynamic";
@@ -73,13 +76,18 @@ export default async function SearchPage({
   const params = await searchParams;
   const q = sanitizeSearchQuery(readParam(params, "q"));
   const type = sanitizeSearchType(readParam(params, "type"));
-  const result = await runSiteSearch(q, type);
+  const [result, newsNavEnabled] = await Promise.all([
+    runSiteSearch(q, type),
+    isPublicNewsNavEnabled(),
+  ]);
 
   const scopeNotes: string[] = [
     `內建 ${result.scope.competitionsTotal} 項聯賽與賽事目錄`,
-    result.scope.matchesUnavailable
-      ? "賽程與已同步球隊資料暫時無法連線（僅提供內建對照）"
-      : `現有已同步未來賽事 ${result.scope.fixturesScanned} 場與球隊 ${result.scope.teamsScanned} 支`,
+    result.scope.matchesReadState === "disabled"
+      ? "動態賽程功能尚未啟用（僅提供內建聯賽與球隊對照）"
+      : result.scope.matchesUnavailable || result.scope.matchesReadState === "error"
+        ? "賽程與已同步球隊資料暫時無法連線（僅提供內建對照）"
+        : `現有已同步未來賽事 ${result.scope.fixturesScanned} 場與球隊 ${result.scope.teamsScanned} 支`,
     result.scope.newsUnavailable
       ? "已發布新聞資料暫時無法連線"
       : `最新 ${result.scope.newsScanned} 則已發布新聞`,
@@ -221,9 +229,11 @@ export default async function SearchPage({
                   <Link className="btn-secondary" href="/matches">
                     前往比賽中心
                   </Link>
-                  <Link className="btn-secondary" href="/transfer-news">
-                    前往轉會＆重大新聞
-                  </Link>
+                  {newsNavEnabled ? (
+                    <Link className="btn-secondary" href="/transfer-news">
+                      前往轉會＆重大新聞
+                    </Link>
+                  ) : null}
                 </div>
               </div>
             ) : (
@@ -278,7 +288,7 @@ export default async function SearchPage({
                     </div>
                     <div className="team-search-grid">
                       {result.teams.map((team) => {
-                        const displayName = team.nameZh ?? team.name;
+                        const displayName = displayTeamName(team);
                         const primarySlug = team.competitionSlugs[0];
                         const primaryComp = primarySlug
                           ? getCompetitionBySlug(primarySlug)
@@ -286,11 +296,12 @@ export default async function SearchPage({
                         return (
                           <article className="team-search-card" key={team.canonicalKey}>
                             <div className="team-search-card__main">
-                              <span className="match-team__logo">
-                                <span aria-hidden="true">
-                                  {Array.from(displayName)[0]}
-                                </span>
-                              </span>
+                              <TeamBadge
+                                name={team.name}
+                                nameZh={team.nameZh}
+                                canonicalKey={team.canonicalKey}
+                                size={38}
+                              />
                               <div className="team-search-card__copy">
                                 <strong>{displayName}</strong>
                                 <small>{team.name}</small>
@@ -305,7 +316,7 @@ export default async function SearchPage({
                               <FavoriteTeamButton
                                 teamKey={team.canonicalKey}
                                 name={team.name}
-                                nameZh={team.nameZh}
+                                nameZh={displayName !== team.name ? displayName : team.nameZh}
                                 compact
                               />
                             </div>
@@ -338,6 +349,19 @@ export default async function SearchPage({
                         前往完整比賽中心 →
                       </Link>
                     </div>
+                    {result.scope.matchesLastUpdatedAt ||
+                    result.scope.matchesAttribution ? (
+                      <p className="match-attribution">
+                        {result.scope.matchesLastUpdatedAt
+                          ? `最後更新：${formatTaipeiDateTime(result.scope.matchesLastUpdatedAt)}（台灣時間）`
+                          : null}
+                        {result.scope.matchesLastUpdatedAt &&
+                        result.scope.matchesAttribution
+                          ? " · "
+                          : null}
+                        {result.scope.matchesAttribution}
+                      </p>
+                    ) : null}
                     <div className="match-grid">
                       {result.fixtures.map((fixture) => (
                         <OverviewMatchCard key={fixture.id} fixture={fixture} />
@@ -352,12 +376,14 @@ export default async function SearchPage({
                       <h2 id="search-news">
                         轉會＆重大新聞（{result.news.length}）
                       </h2>
-                      <Link
-                        className="digest-link"
-                        href={`/transfer-news?q=${encodeURIComponent(q)}#latest-news`}
-                      >
-                        在新聞頁進階篩選 →
-                      </Link>
+                      {newsNavEnabled ? (
+                        <Link
+                          className="digest-link"
+                          href={`/transfer-news?q=${encodeURIComponent(q)}#latest-news`}
+                        >
+                          在新聞頁進階篩選 →
+                        </Link>
+                      ) : null}
                     </div>
                     <div className="news-grid">
                       {result.news.map((article) => {

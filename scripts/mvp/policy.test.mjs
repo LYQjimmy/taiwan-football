@@ -29,15 +29,30 @@ test("throttle to 4, 2 or 1 eligible UTC slots without scheduling anything",()=>
   }
 });
 
-const {matchGrant,allowedEdition}=await load("lib/mvp-release.ts");
+const {matchGrant,matchGrantProvider,footballDataCrestAllowed,allowedEdition}=await load("lib/mvp-release.ts");
 test("source opt-in, expiry, revocation and mixed evidence",()=>{
   const now=Date.UTC(2026,0,1);
   const permit={MVP_STAGE:"production",MVP_MATCHES_SYNC:"api-football",
     MVP_MATCHES_GRANT_REF:"fixture-01",MVP_MATCHES_GRANT_UNTIL:new Date(now+1).toISOString()};
   assert.ok(matchGrant(permit,now));
+  assert.ok(matchGrant(permit,now,"api-football"));
+  assert.ok(!matchGrant(permit,now,"football-data"));
+  assert.equal(matchGrantProvider(permit,now),"api-football");
   assert.ok(!matchGrant(permit,now+1));
   for(const key of Object.keys(permit)) assert.ok(!matchGrant({...permit,[key]:undefined},now));
   assert.ok(!matchGrant({...permit,MVP_STAGE:"staging"},now));
+
+  const fdPermit={...permit,MVP_MATCHES_SYNC:"football-data"};
+  assert.ok(matchGrant(fdPermit,now));
+  assert.ok(matchGrant(fdPermit,now,"football-data"));
+  assert.ok(!matchGrant(fdPermit,now,"api-football"));
+  assert.equal(matchGrantProvider(fdPermit,now),"football-data");
+  assert.equal(footballDataCrestAllowed(fdPermit,now),false);
+  assert.equal(footballDataCrestAllowed({...fdPermit,MVP_MATCHES_CREST_GRANT:"football-data-approved"},now),true);
+  assert.equal(footballDataCrestAllowed({...fdPermit,MVP_MATCHES_CREST_GRANT:"football-data-approved"},now+1),false);
+  assert.ok(!matchGrant({...permit,MVP_MATCHES_SYNC:"both"},now));
+  assert.ok(!matchGrant({...permit,MVP_MATCHES_SYNC:"off"},now));
+
   const a={source:"433",sources:[{name:"433"}]};
   assert.ok(allowedEdition(a));
   assert.ok(!allowedEdition({...a,source:"fabriziorom"}));

@@ -58,7 +58,7 @@ function parseObservation(value: unknown): QuotaObservation | null | undefined {
 }
 
 export async function POST(request: Request) {
-  if (!(await isAuthorizedMatchSidecar(request))) {
+  if (!(await isAuthorizedMatchSidecar(request, "api-football"))) {
     return Response.json({ error: "unauthorized" }, { status: 401, headers: noStoreHeaders });
   }
   const declaredLength = Number(request.headers.get("content-length") ?? 0);

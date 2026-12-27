@@ -1,15 +1,49 @@
+export type MatchSyncProvider = "api-football" | "football-data";
+
 export type MatchRelease = {
   MVP_STAGE?: string;
   MVP_MATCHES_SYNC?: string;
   MVP_MATCHES_GRANT_REF?: string;
   MVP_MATCHES_GRANT_UNTIL?: string;
+  MVP_MATCHES_CREST_GRANT?: string;
 };
 
-export function matchGrant(env: MatchRelease, now = Date.now()) {
-  if (env.MVP_STAGE !== "production" || env.MVP_MATCHES_SYNC !== "api-football" ||
-      !/^[A-Za-z0-9_-]{6,80}$/.test(env.MVP_MATCHES_GRANT_REF ?? "")) return false;
+export function matchGrantProvider(
+  env: MatchRelease,
+  now = Date.now(),
+): MatchSyncProvider | null {
+  if (
+    env.MVP_STAGE !== "production" ||
+    (env.MVP_MATCHES_SYNC !== "api-football" && env.MVP_MATCHES_SYNC !== "football-data") ||
+    !/^[A-Za-z0-9_-]{6,80}$/.test(env.MVP_MATCHES_GRANT_REF ?? "")
+  ) {
+    return null;
+  }
   const end = Date.parse(env.MVP_MATCHES_GRANT_UNTIL ?? "");
-  return Number.isFinite(end) && end > now && new Date(end).toISOString() === env.MVP_MATCHES_GRANT_UNTIL;
+  if (
+    !Number.isFinite(end) ||
+    end <= now ||
+    new Date(end).toISOString() !== env.MVP_MATCHES_GRANT_UNTIL
+  ) {
+    return null;
+  }
+  return env.MVP_MATCHES_SYNC;
+}
+
+export function matchGrant(
+  env: MatchRelease,
+  now = Date.now(),
+  expectedProvider?: MatchSyncProvider,
+) {
+  const provider = matchGrantProvider(env, now);
+  return provider !== null && (expectedProvider === undefined || provider === expectedProvider);
+}
+
+export function footballDataCrestAllowed(env: MatchRelease, now = Date.now()) {
+  return (
+    matchGrant(env, now, "football-data") &&
+    env.MVP_MATCHES_CREST_GRANT === "football-data-approved"
+  );
 }
 
 const PROHIBITED_PUBLIC_SOURCES = new Set([

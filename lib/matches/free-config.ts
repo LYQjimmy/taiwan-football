@@ -78,7 +78,7 @@ export function validateDirectFreeMatchConfig(
     !rawHost.includes("rapidapi") &&
     (rawHost === "" || rawHost === DIRECT_API_HOST);
   const noUnapprovedSecondary = !env.FOOTBALL_DATA_KEY?.trim();
-  const grantOk = matchGrant(env, nowMs);
+  const grantOk = matchGrant(env, nowMs, "api-football");
   const budgetOk = withinBudget(env);
   const hasApiKey = Boolean(env.API_FOOTBALL_KEY?.trim());
   const hasSidecarToken = Boolean(

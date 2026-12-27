@@ -10,6 +10,7 @@ import {
   taipeiDateKey,
 } from "../../../lib/matches/normalize";
 import { listUpcomingFixtures } from "../../../lib/matches/public.server";
+import { displayTeamName } from "../../../lib/matches/team-names";
 import type { PublicFixture } from "../../../lib/matches/types";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../../lib/seo";
 import { CalendarExportButton } from "../../components/CalendarExportButton";
@@ -17,6 +18,7 @@ import {
   FavoriteCompetitionButton,
   FavoriteTeamButton,
 } from "../../components/FavoriteButtons";
+import { TeamBadge } from "../../components/TeamBadge";
 import SiteNav from "../../SiteNav";
 
 export const dynamic = "force-dynamic";
@@ -68,16 +70,23 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 }
 
 function Team({ team }: { team: PublicFixture["homeTeam"] }) {
-  const displayName = team.nameZh ?? team.name;
+  const displayName = displayTeamName(team);
   return (
     <div className="match-team">
-      <span className="match-team__logo">
-        <span aria-hidden="true">{Array.from(displayName)[0]}</span>
-      </span>
+      <TeamBadge
+        name={team.name}
+        nameZh={team.nameZh}
+        logoUrl={team.logoUrl}
+        size={38}
+      />
       <span className="match-team__name">
         <strong>{displayName}</strong>
       </span>
-      <FavoriteTeamButton name={team.name} nameZh={team.nameZh} compact />
+      <FavoriteTeamButton
+        name={team.name}
+        nameZh={displayName !== team.name ? displayName : team.nameZh}
+        compact
+      />
     </div>
   );
 }
@@ -91,8 +100,8 @@ function MatchCard({
 }) {
   const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
   const status = statusLabels[fixture.status];
-  const homeDisplay = fixture.homeTeam.nameZh ?? fixture.homeTeam.name;
-  const awayDisplay = fixture.awayTeam.nameZh ?? fixture.awayTeam.name;
+  const homeDisplay = displayTeamName(fixture.homeTeam);
+  const awayDisplay = displayTeamName(fixture.awayTeam);
   return (
     <article className="match-card">
       <div className="match-card__teams">
@@ -169,24 +178,34 @@ export default async function CompetitionMatchesPage({
   const lastDataReceived = result.lastDataReceivedAt
     ? formatTaipeiSync(result.lastDataReceivedAt)
     : null;
-  const emptyTitle = result.unavailable
-    ? "賽程資料暫時無法載入"
-    : hasActiveDateFilter && result.fixtures.length > 0
-      ? activeRange === "today"
-        ? `今日（${formatTaipeiDateHeading(todayKey)}）沒有${competition.shortName}賽事`
-        : activeRange === "date" && selectedDate
-          ? `${formatTaipeiDateHeading(selectedDate)} 沒有${competition.shortName}賽事`
-          : `未來 7 天內沒有${competition.shortName}賽事`
-      : result.lastSyncedAt === null
-        ? "尚未同步"
-        : "目前尚未有未來賽程";
-  const emptyBody = result.unavailable
-    ? "既有網站其他內容仍可正常使用，請稍後再試。"
-    : hasActiveDateFilter && result.fixtures.length > 0
-      ? `目前共收錄 ${result.fixtures.length} 場未來賽程，請切換為全部未來賽程查看。`
-      : result.lastSyncedAt === null
-        ? "此賽事尚未完成首次完整同步，請先查看主辦單位的公告。"
-        : "上次同步未取得未來場次，請以主辦單位公布的賽程為準。";
+  const emptyTitle =
+    result.readState === "disabled"
+      ? "賽程功能尚未啟用"
+      : result.unavailable
+        ? "賽程資料暫時無法載入"
+        : result.readState === "error"
+          ? "賽程同步失敗或資料異常"
+          : hasActiveDateFilter && result.fixtures.length > 0
+            ? activeRange === "today"
+              ? `今日（${formatTaipeiDateHeading(todayKey)}）沒有${competition.shortName}賽事`
+              : activeRange === "date" && selectedDate
+                ? `${formatTaipeiDateHeading(selectedDate)} 沒有${competition.shortName}賽事`
+                : `未來 7 天內沒有${competition.shortName}賽事`
+            : result.lastSyncedAt === null
+              ? "尚未同步"
+              : "目前尚未有未來賽程";
+  const emptyBody =
+    result.readState === "disabled"
+      ? "目前為賽制指南模式，動態賽程同步尚未開放；你仍可瀏覽賽事導讀與其他靜態內容。"
+      : result.unavailable
+        ? "既有網站其他內容仍可正常使用，請稍後再試。"
+        : result.readState === "error"
+          ? "最近一次賽程同步未成功，目前暫無可顯示場次；既有網站其他內容仍可正常使用，請稍後再試。"
+          : hasActiveDateFilter && result.fixtures.length > 0
+            ? `目前共收錄 ${result.fixtures.length} 場未來賽程，請切換為全部未來賽程查看。`
+            : result.lastSyncedAt === null
+              ? "此賽事尚未完成首次完整同步，請先查看主辦單位的公告。"
+              : "上次同步未取得未來場次，請以主辦單位公布的賽程為準。";
 
   return (
     <main>
@@ -229,10 +248,11 @@ export default async function CompetitionMatchesPage({
             <p className="eyebrow eyebrow--dark">UPCOMING FIXTURES</p>
             <h2>即將進行</h2>
           </div>
-          {result.unavailable ? null : (
+          {result.unavailable || result.readState === "disabled" ? null : (
             <div className="match-list-meta">
               <p>{lastSynced ? `完整同步：${lastSynced}` : "完整同步：尚未同步"}</p>
               {lastDataReceived ? <p>資料更新：{lastDataReceived}</p> : null}
+              {result.attribution ? <p className="match-attribution">{result.attribution}</p> : null}
               {stale ? <p>距上次完整同步已超過 24 小時，請以主辦單位公告為準。</p> : null}
               {!lastSynced && result.fixtures.length > 0 ? <p>僅有部分資料，賽程可能不完整。</p> : null}
             </div>
