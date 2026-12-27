@@ -82,6 +82,17 @@ jobs:
             const res = await runScheduledMatchSync(env, new Date(), {
               footballDataRequestIntervalMs: 1200,
             });
+            const requestedList = (env.FOOTBALL_DATA_COMPETITIONS ?? "")
+              .split(",")
+              .map((item) => item.trim())
+              .filter(Boolean);
+            const requestedCount = res.competitionsRequested ?? requestedList.length;
+            const succeededCount = res.competitionsSucceeded ?? 0;
+            const failedCount = res.competitionsFailed ?? 0;
+            const statusOk =
+              requestedCount === 1
+                ? res.status !== "failed"
+                : res.status === "succeeded";
             const summary = {
               ok: res.ok,
               status: res.status ?? null,
@@ -89,13 +100,21 @@ jobs:
               windowFrom: res.windowFrom ?? null,
               windowTo: res.windowTo ?? null,
               footballDataRequests: res.footballDataRequests ?? 0,
-              competitionsSucceeded: res.competitionsSucceeded ?? null,
-              competitionsFailed: res.competitionsFailed ?? null,
+              competitionsRequested: requestedCount,
+              competitionsSucceeded: succeededCount,
+              competitionsFailed: failedCount,
               reason: res.reason ?? null,
               tags: res.tags ?? [],
             };
             console.log(JSON.stringify(summary));
-            if (!res.ok || res.sitesStatus !== 200) {
+            if (
+              res.ok !== true ||
+              res.sitesStatus !== 200 ||
+              requestedCount <= 0 ||
+              failedCount !== 0 ||
+              succeededCount !== requestedCount ||
+              !statusOk
+            ) {
               process.exitCode = 1;
             }
           '

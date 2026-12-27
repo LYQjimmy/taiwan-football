@@ -2035,8 +2035,8 @@ export async function runGovernedFootballDataOnly(
     catalogRequestsSaved: 0,
   };
 
-  // Single-league runs (TF-11A) and non-production baseline runs (Q-45) keep
-  // the single combined POST contract while still respecting sequential pacing.
+  // Single-league runs (TF-11A) and non-production baseline runs (Q-45/Q-47)
+  // keep the single combined POST contract while still respecting pacing.
   const usePerLeagueIngest =
     fdUpper > 1 && (options.perCompetitionIngest ?? env.MVP_STAGE === "production");
   if (!usePerLeagueIngest) {
@@ -2046,6 +2046,9 @@ export async function runGovernedFootballDataOnly(
     await waitForPacing(ctx, 0);
     const footballData = await governedFootballData(ctx, from, to, scope.selected, fdIntervalMs);
     if (footballData.stop) ctx.tags.add(footballData.stop);
+    const selectedIds = new Set(scope.selected.map((item) => item.id));
+    const selectedResults = footballData.results.filter((item) => selectedIds.has(item.competitionId));
+    const fetchSucceeded = selectedResults.filter((item) => item.success).length;
     const status = summaryStatus(footballData.results);
     const posted = await postIngest(ctx, {
       startedAt,
@@ -2060,7 +2063,9 @@ export async function runGovernedFootballDataOnly(
       runId: ctx.runId,
       tags: [...ctx.tags],
     });
-    return governedRunResult(
+    const competitionsSucceeded = posted.ok ? fetchSucceeded : 0;
+    const competitionsFailed = fdUpper - competitionsSucceeded;
+    const baseResult = governedRunResult(
       ctx,
       from,
       to,
@@ -2068,6 +2073,38 @@ export async function runGovernedFootballDataOnly(
       status,
       footballData.stop ?? undefined,
     );
+    if (env.MVP_STAGE === "production") {
+      const fetchErrorReason =
+        footballData.stop ??
+        selectedResults.find((item) => !item.success)?.errorClass;
+      const allSucceeded =
+        posted.ok &&
+        posted.status === 200 &&
+        competitionsFailed === 0 &&
+        competitionsSucceeded === fdUpper &&
+        competitionsSucceeded > 0;
+      const finalStatus =
+        competitionsSucceeded === 0
+          ? "failed"
+          : baseResult.status;
+      return {
+        ...baseResult,
+        ok: allSucceeded,
+        status: finalStatus,
+        ...(allSucceeded || baseResult.reason || !fetchErrorReason
+          ? {}
+          : { reason: fetchErrorReason }),
+        competitionsRequested: fdUpper,
+        competitionsSucceeded,
+        competitionsFailed,
+      };
+    }
+    return {
+      ...baseResult,
+      competitionsRequested: fdUpper,
+      competitionsSucceeded,
+      competitionsFailed,
+    };
   }
 
   // Multi-league run (e.g. PL,PD,SA,BL1,FL1,CL): throttle sequentially between
@@ -2176,23 +2213,31 @@ export async function runGovernedFootballDataOnly(
   }
 
   const allIngestsOk = perCompetition.every((item) => item.sitesStatus === 200);
+  const allSucceeded =
+    allIngestsOk &&
+    competitionsFailed === 0 &&
+    competitionsSucceeded === fdUpper &&
+    competitionsSucceeded > 0;
   const aggregateStatus: "succeeded" | "partial" | "failed" =
-    competitionsSucceeded === scope.selected.length
+    allSucceeded
       ? "succeeded"
       : competitionsSucceeded > 0
         ? "partial"
         : "failed";
-  const finalReason = !allIngestsOk ? lastErrorReason : stop ?? undefined;
+  const finalReason = !allIngestsOk
+    ? lastErrorReason
+    : stop ?? (competitionsFailed > 0 ? lastErrorReason : undefined);
 
   return {
-    ok: allIngestsOk,
+    ok: allSucceeded,
     ...(finalReason ? { reason: finalReason } : {}),
-    status: allIngestsOk ? aggregateStatus : "partial" === aggregateStatus ? "partial" : "failed",
+    status: aggregateStatus,
     windowFrom: from,
     windowTo: to,
     apiFootballRequests: 0,
     footballDataRequests: ctx.footballDataRequests,
     sitesStatus: allIngestsOk ? 200 : lastSitesStatus,
+    competitionsRequested: fdUpper,
     competitionsSucceeded,
     competitionsFailed,
     perCompetition,

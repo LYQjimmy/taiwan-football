@@ -648,6 +648,151 @@ test("TF-11B Module 4: prepare-v11.mjs outputs BOM-free JSON with crons:[] and n
   assert.match(workflowText, /MATCHES_SYNC_ENABLED/);
   assert.match(workflowText, /exit 0/);
   assert.match(workflowText, /runScheduledMatchSync/);
-  assert.match(workflowText, /res\.ok \|\| res\.sitesStatus !== 200/);
+  assert.match(workflowText, /res\.ok !== true \|\|/);
+  assert.match(workflowText, /res\.sitesStatus !== 200/);
+  assert.match(workflowText, /failedCount !== 0/);
+  assert.match(workflowText, /succeededCount !== requestedCount/);
+  assert.match(workflowText, /res\.status === "succeeded"/);
   assert.doesNotMatch(workflowText, /echo.*\$\{\{\s*secrets\./, "never log secrets");
+});
+
+async function evaluateWorkflowGateFromFile(res, competitionsCsv = "PL,PD,SA,BL1,FL1,CL") {
+  const workflowText = await readFile(path.resolve(root, ".github/workflows/matches-sync.yml"), "utf8");
+  const match = workflowText.match(/const requestedList = [\s\S]*?process\.exitCode = 1;\s*\}/);
+  assert.ok(match, "workflow evaluation block must exist in matches-sync.yml");
+  const runner = new Function("env", "res", "console", "process", match[0]);
+  const proc = { exitCode: 0 };
+  const logs = [];
+  runner(
+    { FOOTBALL_DATA_COMPETITIONS: competitionsCsv },
+    res,
+    { log: (line) => logs.push(line) },
+    proc,
+  );
+  return { exitCode: proc.exitCode, summary: JSON.parse(logs[0] ?? "{}") };
+}
+
+test("TF11B-R01 scenario 1: 6/6 leagues succeed (HTTP 200) -> res.ok true, workflow exit 0", async (t) => {
+  const baseDate = new Date();
+  const leaguePayloads = Object.fromEntries(
+    SIX_LEAGUES.map((league) => [league.code, buildLeaguePayload(league.code, 2, baseDate)]),
+  );
+  const mock = installFetchMock((url) => {
+    if (url.origin === INTERNAL_ORIGIN && url.pathname === INGEST_PATH) {
+      return Response.json({ ok: true }, { status: 200 });
+    }
+    if (url.origin === "https://api.football-data.org") {
+      const code = url.pathname.split("/")[3];
+      return Response.json(leaguePayloads[code]);
+    }
+    throw new Error(`unexpected outbound call: ${url.href}`);
+  });
+  t.after(() => mock.restore());
+
+  const res = await runScheduledMatchSync(
+    {
+      ...v11Bindings(),
+      FOOTBALL_DATA_KEY: "synthetic-fd-key",
+      FOOTBALL_DATA_COMPETITIONS: "PL,PD,SA,BL1,FL1,CL",
+      SITES_INTERNAL_BASE_URL: INTERNAL_ORIGIN,
+    },
+    baseDate,
+    { clock: () => baseDate, sleep: async () => {}, footballDataRequestIntervalMs: 0 },
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.status, "succeeded");
+  assert.equal(res.sitesStatus, 200);
+  assert.equal(res.competitionsRequested, 6);
+  assert.equal(res.competitionsSucceeded, 6);
+  assert.equal(res.competitionsFailed, 0);
+
+  const wf = await evaluateWorkflowGateFromFile(res);
+  assert.equal(wf.exitCode, 0);
+  assert.equal(wf.summary.competitionsSucceeded, 6);
+  assert.equal(wf.summary.competitionsFailed, 0);
+});
+
+test("TF11B-R01 scenario 2: 5/6 succeed and 1/6 fetch fails with HTTP 200 ingest -> res.ok false, workflow exit 1", async (t) => {
+  const baseDate = new Date();
+  const leaguePayloads = Object.fromEntries(
+    SIX_LEAGUES.map((league) => [league.code, buildLeaguePayload(league.code, 2, baseDate)]),
+  );
+  const mock = installFetchMock((url) => {
+    if (url.origin === INTERNAL_ORIGIN && url.pathname === INGEST_PATH) {
+      return Response.json({ ok: true }, { status: 200 });
+    }
+    if (url.origin === "https://api.football-data.org") {
+      const code = url.pathname.split("/")[3];
+      if (code === "CL") {
+        return new Response(JSON.stringify({ message: "upstream 500" }), { status: 500 });
+      }
+      return Response.json(leaguePayloads[code]);
+    }
+    throw new Error(`unexpected outbound call: ${url.href}`);
+  });
+  t.after(() => mock.restore());
+
+  const res = await runScheduledMatchSync(
+    {
+      ...v11Bindings(),
+      FOOTBALL_DATA_KEY: "synthetic-fd-key",
+      FOOTBALL_DATA_COMPETITIONS: "PL,PD,SA,BL1,FL1,CL",
+      SITES_INTERNAL_BASE_URL: INTERNAL_ORIGIN,
+    },
+    baseDate,
+    { clock: () => baseDate, sleep: async () => {}, footballDataRequestIntervalMs: 0 },
+  );
+
+  assert.equal(res.ok, false, "1 failed fetch must set res.ok=false even when all ingests return HTTP 200");
+  assert.equal(res.status, "partial");
+  assert.equal(res.sitesStatus, 200);
+  assert.equal(res.reason, "provider_5xx");
+  assert.equal(res.competitionsRequested, 6);
+  assert.equal(res.competitionsSucceeded, 5);
+  assert.equal(res.competitionsFailed, 1);
+
+  const wf = await evaluateWorkflowGateFromFile(res);
+  assert.equal(wf.exitCode, 1, "workflow must fail on 5/6 partial sync");
+  assert.equal(wf.summary.ok, false);
+  assert.equal(wf.summary.competitionsFailed, 1);
+});
+
+test("TF11B-R01 scenario 3: 0/6 fetch fail with HTTP 200 ingest -> res.ok false, res.status failed, workflow exit 1", async (t) => {
+  const baseDate = new Date();
+  const mock = installFetchMock((url) => {
+    if (url.origin === INTERNAL_ORIGIN && url.pathname === INGEST_PATH) {
+      return Response.json({ ok: true }, { status: 200 });
+    }
+    if (url.origin === "https://api.football-data.org") {
+      return new Response(JSON.stringify({ message: "upstream 500" }), { status: 500 });
+    }
+    throw new Error(`unexpected outbound call: ${url.href}`);
+  });
+  t.after(() => mock.restore());
+
+  const res = await runScheduledMatchSync(
+    {
+      ...v11Bindings(),
+      FOOTBALL_DATA_KEY: "synthetic-fd-key",
+      FOOTBALL_DATA_COMPETITIONS: "PL,PD,SA,BL1,FL1,CL",
+      SITES_INTERNAL_BASE_URL: INTERNAL_ORIGIN,
+    },
+    baseDate,
+    { clock: () => baseDate, sleep: async () => {}, footballDataRequestIntervalMs: 0 },
+  );
+
+  assert.equal(res.ok, false);
+  assert.equal(res.status, "failed");
+  assert.equal(res.sitesStatus, 200);
+  assert.equal(res.reason, "provider_5xx");
+  assert.equal(res.competitionsRequested, 6);
+  assert.equal(res.competitionsSucceeded, 0);
+  assert.equal(res.competitionsFailed, 6);
+
+  const wf = await evaluateWorkflowGateFromFile(res);
+  assert.equal(wf.exitCode, 1, "workflow must fail on 0/6 sync");
+  assert.equal(wf.summary.status, "failed");
+  assert.equal(wf.summary.competitionsSucceeded, 0);
+  assert.equal(wf.summary.competitionsFailed, 6);
 });
