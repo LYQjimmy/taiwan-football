@@ -2035,8 +2035,11 @@ export async function runGovernedFootballDataOnly(
     catalogRequestsSaved: 0,
   };
 
-  // Single-league run preserves the exact 1-GET + 1-POST contract (TF-11A).
-  if (fdUpper === 1) {
+  // Single-league runs (TF-11A) and non-production baseline runs (Q-45) keep
+  // the single combined POST contract while still respecting sequential pacing.
+  const usePerLeagueIngest =
+    fdUpper > 1 && (options.perCompetitionIngest ?? env.MVP_STAGE === "production");
+  if (!usePerLeagueIngest) {
     if (ctx.budget.used + fdUpper + 1 > limit) {
       return unsuccessfulRun("subrequest_budget_exhausted", from, to, { tags: [] });
     }
@@ -2252,6 +2255,8 @@ type RunOptions = {
   footballDataCompetitions?: readonly string[];
   /** Optional delay between football-data.org requests (default 1200ms). */
   footballDataRequestIntervalMs?: number;
+  /** Split multi-league football-data runs into one ingest POST per competition (default: true in production). */
+  perCompetitionIngest?: boolean;
 };
 
 function unsuccessfulRun(

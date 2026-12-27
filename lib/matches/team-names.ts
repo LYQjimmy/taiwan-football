@@ -49,7 +49,6 @@ export const TEAM_NAMES_ZH: Readonly<Record<string, string>> = {
   "west bromwich albion": "西布朗",
   "west ham united": "西漢姆聯",
   "wolves": "狼隊",
-  "wrexham": "雷克斯漢姆",
 
   // ===== LaLiga (Spain) + recent promoted/relegated =====
   "alaves": "阿拉維斯",
