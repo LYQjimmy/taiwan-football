@@ -6,6 +6,7 @@ import {
   HOME_DESCRIPTION,
   SITE_NAME,
 } from "../lib/seo";
+import { isPublicNewsNavEnabled } from "../db";
 import { listPublishedNewsWithIntelligence } from "../lib/news/public.server";
 import { assessPublishedArticleIntelligence } from "../lib/news/intelligence/presentation";
 import { COMPETITIONS } from "../lib/matches/catalog";
@@ -125,9 +126,10 @@ const newsStatusLabels: Record<string, string> = {
 export const dynamic = "force-dynamic";
 
 export default async function Home() {
-  const [latest, matchesResult] = await Promise.all([
+  const [latest, matchesResult, newsNavEnabled] = await Promise.all([
     listPublishedNewsWithIntelligence({ limit: 4 }).catch(() => null),
     listAllUpcomingFixtures(40),
+    isPublicNewsNavEnabled(),
   ]);
 
   const todayKey = taipeiDateKey(new Date());
@@ -324,7 +326,11 @@ export default async function Home() {
             <div className="home-news-column">
               <p className="eyebrow eyebrow--dark">LATEST NEWS</p>
               <h2>最新足球新聞</h2>
-              {!latest ? (
+              {!newsNavEnabled ? (
+                <div className="inline-state">
+                  <p>轉會與重大新聞專區正在整備中，即將推出。歡迎先瀏覽今日賽程與歐洲五大聯賽入坑指南。</p>
+                </div>
+              ) : !latest ? (
                 <div className="inline-state" role="alert">
                   <p>新聞資料暫時無法載入，請稍後再試。</p>
                 </div>
@@ -380,9 +386,15 @@ export default async function Home() {
                   })}
                 </ul>
               )}
-              <Link className="digest-link" href="/transfer-news#latest-news">
-                搜尋與瀏覽全部新聞 →
-              </Link>
+              {newsNavEnabled ? (
+                <Link className="digest-link" href="/transfer-news#latest-news">
+                  搜尋與瀏覽全部新聞 →
+                </Link>
+              ) : (
+                <span className="digest-link digest-link--soon" aria-disabled="true">
+                  新聞專區即將推出
+                </span>
+              )}
             </div>
 
             <div className="home-side-column">

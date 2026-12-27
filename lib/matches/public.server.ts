@@ -2,7 +2,8 @@ import "server-only";
 
 import { deployedReads, getD1 } from "../../db";
 import { COMPETITIONS, type CompetitionCategory } from "./catalog";
-import { baseTeamKey } from "./normalize";
+import { baseTeamKey, canonicalTeamKey } from "./normalize";
+import { controlledChineseTeamName } from "./team-names";
 import {
   FOOTBALL_DATA_ATTRIBUTION,
   type FixtureProvider,
@@ -19,14 +20,34 @@ type PublicFixtureRow = {
   round: string | null;
   primary_provider: FixtureProvider;
   home_team_id: string;
+  home_canonical_key: string;
   home_name: string;
   home_name_zh: string | null;
   home_logo_url: string | null;
   away_team_id: string;
+  away_canonical_key: string;
   away_name: string;
   away_name_zh: string | null;
   away_logo_url: string | null;
 };
+
+/**
+ * Enriches team display names with the latest controlled Traditional Chinese
+ * dictionary at read time so older English-only D1 rows display zh-TW right
+ * away without a data migration. Provider-scoped duplicate keys ("#") keep
+ * their stored value to preserve R-02 disambiguation safety.
+ */
+function resolveReadTimeNameZh(
+  name: string,
+  storedNameZh: string | null,
+  canonicalKey: string,
+): string | null {
+  if (canonicalKey.includes("#")) return storedNameZh;
+  const fromName = controlledChineseTeamName(canonicalTeamKey(name));
+  if (fromName) return fromName;
+  if (storedNameZh) return storedNameZh;
+  return controlledChineseTeamName(canonicalKey);
+}
 
 export type UpcomingFixtureResult = {
   fixtures: PublicFixture[];
@@ -161,10 +182,10 @@ export async function listUpcomingFixtures(
     const rows = (await database.prepare(`
       SELECT
         f.fixture_id, f.kickoff_at, f.status, f.round, f.primary_provider,
-        home.team_id AS home_team_id, home.name AS home_name,
-        home.name_zh AS home_name_zh, home.logo_url AS home_logo_url,
-        away.team_id AS away_team_id, away.name AS away_name,
-        away.name_zh AS away_name_zh, away.logo_url AS away_logo_url
+        home.team_id AS home_team_id, home.canonical_key AS home_canonical_key,
+        home.name AS home_name, home.name_zh AS home_name_zh, home.logo_url AS home_logo_url,
+        away.team_id AS away_team_id, away.canonical_key AS away_canonical_key,
+        away.name AS away_name, away.name_zh AS away_name_zh, away.logo_url AS away_logo_url
       FROM fixtures AS f
       JOIN competitions AS c ON c.competition_id = f.competition_id
       JOIN teams AS home ON home.team_id = f.home_team_id
@@ -236,13 +257,13 @@ export async function listUpcomingFixtures(
         homeTeam: {
           id: row.home_team_id,
           name: row.home_name,
-          nameZh: row.home_name_zh,
+          nameZh: resolveReadTimeNameZh(row.home_name, row.home_name_zh, row.home_canonical_key),
           logoUrl: projectPublicTeamLogoUrl(row.home_logo_url, row.primary_provider, crestAllowed),
         },
         awayTeam: {
           id: row.away_team_id,
           name: row.away_name,
-          nameZh: row.away_name_zh,
+          nameZh: resolveReadTimeNameZh(row.away_name, row.away_name_zh, row.away_canonical_key),
           logoUrl: projectPublicTeamLogoUrl(row.away_logo_url, row.primary_provider, crestAllowed),
         },
       })),
@@ -334,7 +355,7 @@ export async function listAllUpcomingFixtures(
     const disruptionCutoff = new Date(
       now.getTime() - 30 * 24 * 60 * 60 * 1_000,
     ).toISOString();
-    const safeLimit = Math.max(1, Math.min(300, Math.trunc(limit)));
+    const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
     const providerClause = singleProvider ? "AND f.primary_provider = ?" : "";
     const revocationClause = enforceProductionRevocation
       ? `AND NOT EXISTS (
@@ -357,10 +378,10 @@ export async function listAllUpcomingFixtures(
         c.name AS competition_name,
         c.name_zh AS competition_name_zh,
         c.category AS competition_category,
-        home.team_id AS home_team_id, home.name AS home_name,
-        home.name_zh AS home_name_zh, home.logo_url AS home_logo_url,
-        away.team_id AS away_team_id, away.name AS away_name,
-        away.name_zh AS away_name_zh, away.logo_url AS away_logo_url
+        home.team_id AS home_team_id, home.canonical_key AS home_canonical_key,
+        home.name AS home_name, home.name_zh AS home_name_zh, home.logo_url AS home_logo_url,
+        away.team_id AS away_team_id, away.canonical_key AS away_canonical_key,
+        away.name AS away_name, away.name_zh AS away_name_zh, away.logo_url AS away_logo_url
       FROM fixtures AS f
       JOIN competitions AS c ON c.competition_id = f.competition_id
       JOIN teams AS home ON home.team_id = f.home_team_id
@@ -436,13 +457,13 @@ export async function listAllUpcomingFixtures(
         homeTeam: {
           id: row.home_team_id,
           name: row.home_name,
-          nameZh: row.home_name_zh,
+          nameZh: resolveReadTimeNameZh(row.home_name, row.home_name_zh, row.home_canonical_key),
           logoUrl: projectPublicTeamLogoUrl(row.home_logo_url, row.primary_provider, crestAllowed),
         },
         awayTeam: {
           id: row.away_team_id,
           name: row.away_name,
-          nameZh: row.away_name_zh,
+          nameZh: resolveReadTimeNameZh(row.away_name, row.away_name_zh, row.away_canonical_key),
           logoUrl: projectPublicTeamLogoUrl(row.away_logo_url, row.primary_provider, crestAllowed),
         },
       };
@@ -550,6 +571,7 @@ export async function listSyncedTeams(
     const byBaseKey = new Map<string, PublicTeamSummary>();
     for (const row of rows) {
       const key = baseTeamKey(row.canonical_key);
+      const resolvedNameZh = resolveReadTimeNameZh(row.name, row.name_zh, row.canonical_key);
       const stats = fixtureStats.get(row.team_id);
       const existing = byBaseKey.get(key);
       if (!existing) {
@@ -557,7 +579,7 @@ export async function listSyncedTeams(
           id: row.team_id,
           canonicalKey: key,
           name: row.name,
-          nameZh: row.name_zh,
+          nameZh: resolvedNameZh,
           upcomingCount: stats?.count ?? 0,
           competitionSlugs: stats ? [...stats.slugs] : [],
           source: "database",
@@ -571,7 +593,7 @@ export async function listSyncedTeams(
             }
           }
         }
-        if (!existing.nameZh && row.name_zh) existing.nameZh = row.name_zh;
+        if (!existing.nameZh && resolvedNameZh) existing.nameZh = resolvedNameZh;
       }
     }
 

@@ -10,6 +10,7 @@ import {
   taipeiDateKey,
 } from "../../../lib/matches/normalize";
 import { listUpcomingFixtures } from "../../../lib/matches/public.server";
+import { displayTeamName } from "../../../lib/matches/team-names";
 import type { PublicFixture } from "../../../lib/matches/types";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../../lib/seo";
 import { CalendarExportButton } from "../../components/CalendarExportButton";
@@ -17,6 +18,7 @@ import {
   FavoriteCompetitionButton,
   FavoriteTeamButton,
 } from "../../components/FavoriteButtons";
+import { TeamBadge } from "../../components/TeamBadge";
 import SiteNav from "../../SiteNav";
 
 export const dynamic = "force-dynamic";
@@ -68,16 +70,23 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 }
 
 function Team({ team }: { team: PublicFixture["homeTeam"] }) {
-  const displayName = team.nameZh ?? team.name;
+  const displayName = displayTeamName(team);
   return (
     <div className="match-team">
-      <span className="match-team__logo">
-        <span aria-hidden="true">{Array.from(displayName)[0]}</span>
-      </span>
+      <TeamBadge
+        name={team.name}
+        nameZh={team.nameZh}
+        logoUrl={team.logoUrl}
+        size={38}
+      />
       <span className="match-team__name">
         <strong>{displayName}</strong>
       </span>
-      <FavoriteTeamButton name={team.name} nameZh={team.nameZh} compact />
+      <FavoriteTeamButton
+        name={team.name}
+        nameZh={displayName !== team.name ? displayName : team.nameZh}
+        compact
+      />
     </div>
   );
 }
@@ -91,8 +100,8 @@ function MatchCard({
 }) {
   const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
   const status = statusLabels[fixture.status];
-  const homeDisplay = fixture.homeTeam.nameZh ?? fixture.homeTeam.name;
-  const awayDisplay = fixture.awayTeam.nameZh ?? fixture.awayTeam.name;
+  const homeDisplay = displayTeamName(fixture.homeTeam);
+  const awayDisplay = displayTeamName(fixture.awayTeam);
   return (
     <article className="match-card">
       <div className="match-card__teams">

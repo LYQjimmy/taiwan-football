@@ -42,6 +42,18 @@ export function tokenizeSearchQuery(query: string): string[] {
   return normalized.split(" ").filter(Boolean).slice(0, 8);
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function containsSearchTerm(haystack: string, term: string): boolean {
+  if (!term) return false;
+  if (/^[a-z0-9]{1,3}$/.test(term)) {
+    return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(term)}(?:$|[^a-z0-9])`).test(haystack);
+  }
+  return haystack.includes(term);
+}
+
 /**
  * Expands a single token with known bilingual football equivalents so searching
  * e.g. "皇馬" also matches English-only news mentioning "Real Madrid", and
@@ -51,14 +63,32 @@ export function expandBilingualToken(token: string): string[] {
   const variants = new Set<string>([token]);
 
   for (const team of KNOWN_TEAMS) {
-    const bag = [
+    // Only emit canonical names & unambiguous nicknames into the expansion bag.
+    // Short 2-3 letter codes (TLAs like ARS, BAR, FCB, BRE, OM) are matched
+    // directly against the raw user token so searching "巴薩" never expands
+    // to "FCB" (Bayern) and searching "Arsenal" never expands to "ARS".
+    const directBag = [
+      team.canonicalKey,
+      team.name,
+      team.nameZh,
+      ...(team.tla ? [team.tla] : []),
+      ...team.aliases,
+    ].map(normalizeSearchText);
+    const expansionBag = [
       team.canonicalKey,
       team.name,
       team.nameZh,
       ...team.aliases,
-    ].map(normalizeSearchText);
-    if (bag.some((entry) => entry === token || (token.length >= 2 && entry.includes(token)))) {
-      for (const entry of bag) {
+    ]
+      .map(normalizeSearchText)
+      .filter((entry) => !/^[a-z0-9]{2,3}$/.test(entry));
+
+    const isExact = directBag.some((entry) => entry === token);
+    const isSubstring = token.length >= 2 &&
+      !(/^[a-z0-9]{2,3}$/.test(token)) &&
+      expansionBag.some((entry) => entry.includes(token));
+    if (isExact || isSubstring) {
+      for (const entry of expansionBag) {
         if (entry) variants.add(entry);
       }
     }
@@ -74,7 +104,7 @@ export function expandBilingualToken(token: string): string[] {
       ...(competition.footballDataCode ? [competition.footballDataCode] : []),
       ...aliases,
     ].map(normalizeSearchText);
-    if (bag.some((entry) => entry === token || (token.length >= 2 && entry.includes(token)))) {
+    if (bag.some((entry) => entry === token || (token.length >= 2 && !(/^[a-z0-9]{2,3}$/.test(token)) && entry.includes(token)))) {
       for (const entry of bag) {
         if (entry) variants.add(entry);
       }
@@ -93,9 +123,9 @@ function matchesTokens(haystackParts: readonly (string | null | undefined)[], to
   if (!haystack) return false;
 
   return tokens.every((token) => {
-    if (haystack.includes(token)) return true;
+    if (containsSearchTerm(haystack, token)) return true;
     const expanded = expandBilingualToken(token);
-    return expanded.some((variant) => variant.length >= 2 && haystack.includes(variant));
+    return expanded.some((variant) => variant.length >= 2 && containsSearchTerm(haystack, variant));
   });
 }
 
@@ -151,7 +181,7 @@ export function searchTeams(
         team.name,
         team.nameZh,
         team.canonicalKey,
-        ...(known ? [known.name, known.nameZh, ...known.aliases] : []),
+        ...(known ? [known.name, known.nameZh, known.tla, ...known.aliases] : []),
       ],
       tokens,
     );
@@ -185,10 +215,10 @@ export function searchFixtures(
         [
           fixture.homeTeam.name,
           fixture.homeTeam.nameZh,
-          ...(homeKnown ? homeKnown.aliases : []),
+          ...(homeKnown ? [homeKnown.nameZh, homeKnown.tla, ...homeKnown.aliases] : []),
           fixture.awayTeam.name,
           fixture.awayTeam.nameZh,
-          ...(awayKnown ? awayKnown.aliases : []),
+          ...(awayKnown ? [awayKnown.nameZh, awayKnown.tla, ...awayKnown.aliases] : []),
           fixture.competition.shortName,
           fixture.competition.name,
           fixture.competition.nameZh,

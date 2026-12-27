@@ -15,7 +15,7 @@ import {
   shiftTaipeiDateKey,
   taipeiDateKey,
 } from "../../lib/matches/normalize";
-import { controlledChineseTeamName } from "../../lib/matches/team-names";
+import { controlledChineseTeamName, displayTeamName } from "../../lib/matches/team-names";
 import type {
   MatchReadState,
   PublicOverviewFixture,
@@ -149,10 +149,10 @@ export function MatchCentreBoard({
     if (!selectedTeam) return null;
     for (const fixture of fixtures) {
       if (canonicalTeamKey(fixture.homeTeam.name) === selectedTeam) {
-        return fixture.homeTeam.nameZh ?? fixture.homeTeam.name;
+        return displayTeamName(fixture.homeTeam);
       }
       if (canonicalTeamKey(fixture.awayTeam.name) === selectedTeam) {
-        return fixture.awayTeam.nameZh ?? fixture.awayTeam.name;
+        return displayTeamName(fixture.awayTeam);
       }
     }
     return controlledChineseTeamName(selectedTeam) ?? selectedTeam;

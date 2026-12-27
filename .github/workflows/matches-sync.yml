@@ -1,0 +1,101 @@
+name: Matches Sync (football-data.org)
+
+on:
+  workflow_dispatch:
+    inputs:
+      competitions:
+        description: "Comma-separated football-data competition codes (e.g. PL,PD,SA,BL1,FL1,CL)"
+        required: false
+        default: "PL,PD,SA,BL1,FL1,CL"
+        type: string
+  schedule:
+    # Twice daily: 00:00 and 12:00 UTC (08:00 and 20:00 Asia/Taipei)
+    - cron: "0 0,12 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: matches-sync-football-data
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync 6 leagues to Sites D1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check kill switch / enable flag
+        id: gate
+        env:
+          MATCHES_SYNC_ENABLED: ${{ vars.MATCHES_SYNC_ENABLED }}
+        run: |
+          if [ "${MATCHES_SYNC_ENABLED:-}" != "true" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Matches sync skipped safely: repository variable MATCHES_SYNC_ENABLED is not 'true'."
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Check out source
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked dependencies
+        if: steps.gate.outputs.enabled == 'true'
+        run: npm ci --ignore-scripts --no-audit
+
+      - name: Build matches-sidecar bundle
+        if: steps.gate.outputs.enabled == 'true'
+        run: npm run build:matches-sidecar
+
+      - name: Run governed football-data.org sync
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          FOOTBALL_DATA_KEY: ${{ secrets.FOOTBALL_DATA_KEY }}
+          MATCHES_SIDECAR_TOKEN: ${{ secrets.MATCHES_SIDECAR_TOKEN }}
+          SITES_INTERNAL_BASE_URL: ${{ vars.SITES_INTERNAL_BASE_URL }}
+          MVP_MATCHES_GRANT_REF: ${{ vars.MVP_MATCHES_GRANT_REF }}
+          MVP_MATCHES_GRANT_UNTIL: ${{ vars.MVP_MATCHES_GRANT_UNTIL }}
+          FOOTBALL_DATA_COMPETITIONS: ${{ github.event.inputs.competitions || vars.FOOTBALL_DATA_COMPETITIONS || 'PL,PD,SA,BL1,FL1,CL' }}
+          MVP_STAGE: production
+          MVP_MATCHES_SYNC: football-data
+          MATCHES_QUOTA_GOVERNANCE: enabled
+          MATCHES_QUOTA_LIMIT: "1"
+          MATCHES_QUOTA_CAP_SCHEDULE: "0"
+          MATCHES_QUOTA_CAP_RETRY: "0"
+          MATCHES_QUOTA_CAP_MANUAL: "0"
+          MATCHES_QUOTA_SAFETY_BUFFER: "1"
+        run: |
+          node --input-type=module -e '
+            import { runScheduledMatchSync } from "./matches-sidecar/dist/index.js";
+            const env = { ...process.env };
+            const res = await runScheduledMatchSync(env, new Date(), {
+              footballDataRequestIntervalMs: 1200,
+            });
+            const summary = {
+              ok: res.ok,
+              status: res.status ?? null,
+              sitesStatus: res.sitesStatus ?? null,
+              windowFrom: res.windowFrom ?? null,
+              windowTo: res.windowTo ?? null,
+              footballDataRequests: res.footballDataRequests ?? 0,
+              competitionsSucceeded: res.competitionsSucceeded ?? null,
+              competitionsFailed: res.competitionsFailed ?? null,
+              reason: res.reason ?? null,
+              tags: res.tags ?? [],
+            };
+            console.log(JSON.stringify(summary));
+            if (!res.ok || res.sitesStatus !== 200) {
+              process.exitCode = 1;
+            }
+          '

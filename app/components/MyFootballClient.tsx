@@ -13,7 +13,7 @@ import {
   shiftTaipeiDateKey,
   taipeiDateKey,
 } from "../../lib/matches/normalize";
-import { KNOWN_TEAMS } from "../../lib/matches/team-names";
+import { KNOWN_TEAMS, displayTeamName } from "../../lib/matches/team-names";
 import type {
   MatchReadState,
   PublicOverviewFixture,
@@ -26,6 +26,7 @@ import {
 } from "../../lib/news/intelligence/presentation";
 import { normalizeSearchText } from "../../lib/search-utils";
 import { OverviewMatchCard } from "./OverviewMatchCard";
+import { TeamBadge } from "./TeamBadge";
 import { useFavorites } from "./useFavorites";
 
 type MyFootballClientProps = {
@@ -554,8 +555,15 @@ export function MyFootballClient({
                   aria-pressed="true"
                   onClick={() => toggleTeam(team)}
                 >
+                  <TeamBadge
+                    name={team.name}
+                    nameZh={team.nameZh}
+                    canonicalKey={team.key}
+                    size={22}
+                    className="team-badge--chip"
+                  />
+                  <span>{displayTeamName({ name: team.name, nameZh: team.nameZh, canonicalKey: team.key })}</span>
                   <span aria-hidden="true">★</span>
-                  <span>{team.nameZh ?? team.name}</span>
                 </button>
               ))}
             </div>
@@ -565,7 +573,7 @@ export function MyFootballClient({
         <div className="picker-chip-grid">
           {selectableTeams.map((team) => {
             const saved = savedTeamKeySet.has(team.key);
-            const label = team.nameZh ?? team.name;
+            const label = displayTeamName({ name: team.name, nameZh: team.nameZh, canonicalKey: team.key });
             return (
               <button
                 key={team.key}
@@ -576,13 +584,20 @@ export function MyFootballClient({
                   toggleTeam({
                     key: team.key,
                     name: team.name,
-                    nameZh: team.nameZh,
+                    nameZh: label !== team.name ? label : team.nameZh,
                   })
                 }
               >
-                <span aria-hidden="true">{saved ? "★" : "☆"}</span>
+                <TeamBadge
+                  name={team.name}
+                  nameZh={team.nameZh}
+                  canonicalKey={team.key}
+                  size={22}
+                  className="team-badge--chip"
+                />
                 <span>{label}</span>
-                {team.nameZh ? <small>{team.name}</small> : null}
+                {label !== team.name ? <small>{team.name}</small> : null}
+                <span aria-hidden="true">{saved ? "★" : "☆"}</span>
               </button>
             );
           })}

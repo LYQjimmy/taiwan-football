@@ -221,7 +221,7 @@ test("public pages query only their competition and remain safe on provider fail
   assert.match(publicServer, /WHERE c\.slug = \?/);
   assert.match(publicServer, /catch \{/);
   assert.match(publicServer, /unavailable: true/);
-  assert.match(page, /team\.nameZh \?\? team\.name/);
+  assert.match(page, /(?:displayTeamName\(team\)|team\.nameZh \?\? team\.name)/);
   assert.doesNotMatch(page + api, /API_FOOTBALL_KEY|FOOTBALL_DATA_KEY|x-apisports-key|X-Auth-Token/);
   assert.doesNotMatch(page + api, /api-football|football-data\.org/);
 });

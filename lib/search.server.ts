@@ -76,7 +76,7 @@ export async function runSiteSearch(
   const type = sanitizeSearchType(rawType);
 
   const [fixturesResult, newsResult] = await Promise.all([
-    listAllUpcomingFixtures(200),
+    listAllUpcomingFixtures(500),
     listPublishedNewsWithIntelligence({ limit: 24 })
       .then((data) => ({
         articles: data.articles,
@@ -93,7 +93,7 @@ export async function runSiteSearch(
   const syncedTeamsResult =
     fixturesResult.unavailable || fixturesResult.readState === "disabled"
       ? { teams: [] as PublicTeamSummary[], unavailable: fixturesResult.unavailable }
-      : await listSyncedTeams(fixturesResult.fixtures, 250);
+      : await listSyncedTeams(fixturesResult.fixtures, 300);
 
   const scope: SiteSearchScope = {
     competitionsTotal: COMPETITIONS.length,
