@@ -66,7 +66,7 @@ export default async function MatchesPage({
   const validCompetition = getCompetitionBySlug(rawCompetition)?.slug ?? "";
   const validDate = isValidDateKey(rawDate) ? rawDate : todayKey;
 
-  const result = await listAllUpcomingFixtures(200);
+  const result = await listAllUpcomingFixtures(500);
   const freshness = evaluateMatchFreshness(
     result.lastSyncedAt,
     result.lastDataReceivedAt,

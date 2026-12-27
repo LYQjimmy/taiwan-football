@@ -40,6 +40,7 @@ export async function deployedReads() {
           : ["api_football", "football_data"];
     return {
       stage: flags.MVP_STAGE ?? null,
+      releaseMode: (env as { MVP_RELEASE_MODE?: string }).MVP_RELEASE_MODE ?? null,
       news: newsMode !== "off",
       newsMode,
       matches: matchesEnabled,
@@ -49,6 +50,20 @@ export async function deployedReads() {
   } catch {
     return null;
   }
+}
+
+/**
+ * Returns whether public UI navigation should link to `/transfer-news`.
+ * In `v1.1-matches` mode the Worker blocks `/transfer-news` with 404, and when
+ * `MVP_NEWS_READ === "off"` news reads are disabled, so links are hidden or
+ * rendered as a non-clickable "coming soon" label to prevent dead clicks.
+ */
+export async function isPublicNewsNavEnabled(): Promise<boolean> {
+  const reads = await deployedReads();
+  if (!reads) return true;
+  if (reads.releaseMode === "v1.1-matches") return false;
+  if (reads.newsMode === "off") return false;
+  return true;
 }
 
 export async function getD1(): Promise<D1Database> {

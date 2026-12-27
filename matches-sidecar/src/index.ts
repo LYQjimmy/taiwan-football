@@ -346,6 +346,7 @@ function failure(
 }
 
 const API_FOOTBALL_REQUEST_INTERVAL_MS = 7_000;
+const FOOTBALL_DATA_REQUEST_INTERVAL_MS = 1_200;
 
 function apiFootballSeasonsForWindow(value: unknown, from: string, to: string) {
   if (!isRecord(value) || !Array.isArray(value.seasons)) return [];
@@ -1248,11 +1249,20 @@ function resolveFootballDataCompetitions(
   return { ok: true as const, selected: [...matched.values()] };
 }
 
+function footballDataAvailableRequests(headers: Headers): number | null {
+  return (
+    readInteger(headers.get("x-requests-available-minute")) ??
+    readInteger(headers.get("x-requestsavailable"))
+  );
+}
+
 async function governedFootballData(
   ctx: GovernedContext,
   from: string,
   to: string,
   selectedCompetitions?: readonly (typeof COMPETITIONS)[number][],
+  requestIntervalMs = FOOTBALL_DATA_REQUEST_INTERVAL_MS,
+  hasMoreAfter = false,
 ): Promise<{ results: CompetitionSyncResult[]; stop: string | null }> {
   const supported = selectedCompetitions
     ? selectedCompetitions.filter((competition) => competition.footballDataCode)
@@ -1281,9 +1291,16 @@ async function governedFootballData(
   }
 
   let stop: string | null = null;
-  // 6 parallel calls is exactly the 6-connection ceiling and 6/10 of the
-  // minute cap. A failed call is not retried inside the run (§7.6).
-  const results = await Promise.all(supported.map(async (competition) => {
+  const results: CompetitionSyncResult[] = [];
+  for (let index = 0; index < supported.length; index += 1) {
+    const competition = supported[index];
+    if (stop) {
+      results.push(failure(competition.id, "football_data", stop));
+      continue;
+    }
+    if (index > 0) {
+      await waitForPacing(ctx, requestIntervalMs);
+    }
     try {
       const url = new URL(
         `https://api.football-data.org/v4/competitions/${competition.footballDataCode}/matches`,
@@ -1294,13 +1311,18 @@ async function governedFootballData(
         headers: footballDataHeaders(ctx.env),
       }, { tail: 1 });
       ctx.footballDataRequests += 1;
+      ctx.nextRequestAt = Math.max(
+        ctx.nextRequestAt,
+        ctx.clock().getTime() + requestIntervalMs,
+      );
 
-      const available = readInteger(result.response.headers.get("x-requestsavailable"));
+      const available = footballDataAvailableRequests(result.response.headers);
       const reset = readInteger(result.response.headers.get("x-requestcounter-reset"));
-      if (available !== null && reset !== null && available <= 2) {
+      if (available !== null && available <= 2) {
+        const waitMs = reset !== null && reset > 0 ? reset * 1_000 + 250 : 60_250;
         ctx.minuteCooldownUntil = Math.max(
           ctx.minuteCooldownUntil,
-          ctx.clock().getTime() + reset * 1_000 + 250,
+          ctx.clock().getTime() + waitMs,
         );
       }
 
@@ -1311,37 +1333,43 @@ async function governedFootballData(
         if (code === "quota_rate_limited" || code === "provider_auth") {
           stop = code;
         }
-        return failure(competition.id, "football_data", code);
+        results.push(failure(competition.id, "football_data", code));
+        continue;
       }
       if (!isRecord(result.body) || !Array.isArray(result.body.matches)) {
-        return failure(competition.id, "football_data", result.readFailure ?? "provider_invalid_response");
+        results.push(failure(competition.id, "football_data", result.readFailure ?? "provider_invalid_response"));
+        continue;
       }
       const fixtures = result.body.matches.flatMap((fixture) => {
         const parsed = parseFootballDataFixture(fixture, competition.id);
         return parsed ? [parsed] : [];
       });
-      return {
+      results.push({
         competitionId: competition.id,
         provider: "football_data" as const,
         supported: true,
         success: true,
         fixtures,
-      };
+      });
+      if (available !== null && available <= 0 && (index + 1 < supported.length || hasMoreAfter)) {
+        stop = "quota_rate_limited";
+      }
     } catch (error) {
       if (error instanceof GovernedStop) {
         stop = error.code;
-        return failure(competition.id, "football_data", error.code);
+        results.push(failure(competition.id, "football_data", error.code));
+        continue;
       }
       ctx.footballDataRequests += 1;
-      return failure(
+      results.push(failure(
         competition.id,
         "football_data",
         error instanceof DOMException && error.name === "AbortError"
           ? "provider_timeout"
           : "provider_network",
-      );
+      ));
     }
-  }));
+  }
 
   return { results: [...results, ...unsupported], stop };
 }
@@ -1913,7 +1941,8 @@ async function runGovernedMatchSync(
   if (includeAudit && stop === null) {
     if (ctx.budget.used + fdUpper + 1 <= limit) {
       await waitForPacing(ctx, 0);
-      const footballData = await governedFootballData(ctx, from, to);
+      const fdInterval = options.footballDataRequestIntervalMs ?? options.requestIntervalMs ?? FOOTBALL_DATA_REQUEST_INTERVAL_MS;
+      const footballData = await governedFootballData(ctx, from, to, undefined, fdInterval);
       results.push(...footballData.results);
       if (footballData.stop) {
         stop = footballData.stop;
@@ -1979,6 +2008,11 @@ export async function runGovernedFootballDataOnly(
   const startedAt = runNow.toISOString();
   const limit = options.subrequestLimit ?? MAX_SUBREQUESTS;
   const fdUpper = scope.selected.length;
+  const fdIntervalMs =
+    options.footballDataRequestIntervalMs ??
+    options.requestIntervalMs ??
+    FOOTBALL_DATA_REQUEST_INTERVAL_MS;
+
   const ctx: GovernedContext = {
     env,
     clock,
@@ -2001,36 +2035,217 @@ export async function runGovernedFootballDataOnly(
     catalogRequestsSaved: 0,
   };
 
-  if (ctx.budget.used + fdUpper + 1 > limit) {
-    return unsuccessfulRun("subrequest_budget_exhausted", from, to, { tags: [] });
+  // Single-league runs (TF-11A) and non-production baseline runs (Q-45/Q-47)
+  // keep the single combined POST contract while still respecting pacing.
+  const usePerLeagueIngest =
+    fdUpper > 1 && (options.perCompetitionIngest ?? env.MVP_STAGE === "production");
+  if (!usePerLeagueIngest) {
+    if (ctx.budget.used + fdUpper + 1 > limit) {
+      return unsuccessfulRun("subrequest_budget_exhausted", from, to, { tags: [] });
+    }
+    await waitForPacing(ctx, 0);
+    const footballData = await governedFootballData(ctx, from, to, scope.selected, fdIntervalMs);
+    if (footballData.stop) ctx.tags.add(footballData.stop);
+    const selectedIds = new Set(scope.selected.map((item) => item.id));
+    const selectedResults = footballData.results.filter((item) => selectedIds.has(item.competitionId));
+    const fetchSucceeded = selectedResults.filter((item) => item.success).length;
+    const status = summaryStatus(footballData.results);
+    const posted = await postIngest(ctx, {
+      startedAt,
+      completedAt: clock().toISOString(),
+      windowFrom: from,
+      windowTo: to,
+      requestCounts: {
+        apiFootball: 0,
+        footballData: ctx.footballDataRequests,
+      },
+      results: footballData.results,
+      runId: ctx.runId,
+      tags: [...ctx.tags],
+    });
+    const competitionsSucceeded = posted.ok ? fetchSucceeded : 0;
+    const competitionsFailed = fdUpper - competitionsSucceeded;
+    const baseResult = governedRunResult(
+      ctx,
+      from,
+      to,
+      posted,
+      status,
+      footballData.stop ?? undefined,
+    );
+    if (env.MVP_STAGE === "production") {
+      const fetchErrorReason =
+        footballData.stop ??
+        selectedResults.find((item) => !item.success)?.errorClass;
+      const allSucceeded =
+        posted.ok &&
+        posted.status === 200 &&
+        competitionsFailed === 0 &&
+        competitionsSucceeded === fdUpper &&
+        competitionsSucceeded > 0;
+      const finalStatus =
+        competitionsSucceeded === 0
+          ? "failed"
+          : baseResult.status;
+      return {
+        ...baseResult,
+        ok: allSucceeded,
+        status: finalStatus,
+        ...(allSucceeded || baseResult.reason || !fetchErrorReason
+          ? {}
+          : { reason: fetchErrorReason }),
+        competitionsRequested: fdUpper,
+        competitionsSucceeded,
+        competitionsFailed,
+      };
+    }
+    return {
+      ...baseResult,
+      competitionsRequested: fdUpper,
+      competitionsSucceeded,
+      competitionsFailed,
+    };
   }
-  // No API-Football claim is made: football-data is rate-only and the ledger
-  // would refuse a claim for it. The same budget and pacing guards still apply.
-  await waitForPacing(ctx, 0);
-  const footballData = await governedFootballData(ctx, from, to, scope.selected);
-  if (footballData.stop) ctx.tags.add(footballData.stop);
-  const status = summaryStatus(footballData.results);
-  const posted = await postIngest(ctx, {
-    startedAt,
-    completedAt: clock().toISOString(),
+
+  // Multi-league run (e.g. PL,PD,SA,BL1,FL1,CL): throttle sequentially between
+  // leagues and ingest each competition independently so a single Worker call
+  // never hits CPU/payload/D1 batch limits and one failure cannot block others.
+  if (ctx.budget.used + fdUpper * 2 > limit) {
+    return unsuccessfulRun("subrequest_budget_exhausted", from, to, { tags: ["football_data_only"] });
+  }
+
+  const perCompetition: Array<{
+    code: string | null;
+    slug: string;
+    runId: string;
+    fetchOk: boolean;
+    fixturesCount: number;
+    sitesStatus: number;
+    ok: boolean;
+    reason?: string;
+  }> = [];
+  let stop: string | null = null;
+  let lastSitesStatus = 200;
+  let lastErrorReason: string | undefined;
+  let competitionsSucceeded = 0;
+  let competitionsFailed = 0;
+
+  for (let index = 0; index < scope.selected.length; index += 1) {
+    const competition = scope.selected[index];
+    if (index > 0 && !stop) {
+      await waitForPacing(ctx, fdIntervalMs);
+    }
+    const compStartedAt = clock().toISOString();
+    const compRunId = `run_${crypto.randomUUID().replace(/-/g, "")}`;
+    const beforeRequests = ctx.footballDataRequests;
+
+    let compResults: CompetitionSyncResult[];
+    let compStop: string | null = null;
+    if (stop) {
+      compResults = [
+        failure(competition.id, "football_data", stop),
+        ...COMPETITIONS.filter((item) => item.id !== competition.id).map((item) => ({
+          competitionId: item.id,
+          provider: "football_data" as const,
+          supported: false,
+          success: true,
+          fixtures: [],
+        })),
+      ];
+    } else {
+      const fetched = await governedFootballData(
+        ctx,
+        from,
+        to,
+        [competition],
+        fdIntervalMs,
+        index + 1 < scope.selected.length,
+      );
+      compResults = fetched.results;
+      compStop = fetched.stop;
+      if (compStop) {
+        stop = compStop;
+        ctx.tags.add(compStop);
+      }
+    }
+
+    const ownResult = compResults.find((item) => item.competitionId === competition.id);
+    const fetchOk = Boolean(ownResult?.success);
+    const fixturesCount = ownResult?.fixtures.length ?? 0;
+    const compTags = [...ctx.tags, ...(compStop ? [compStop] : [])];
+    const uniqueCompTags = [...new Set(compTags)];
+
+    const posted = await postIngest(ctx, {
+      startedAt: compStartedAt,
+      completedAt: clock().toISOString(),
+      windowFrom: from,
+      windowTo: to,
+      requestCounts: {
+        apiFootball: 0,
+        footballData: ctx.footballDataRequests - beforeRequests,
+      },
+      results: compResults,
+      runId: compRunId,
+      tags: uniqueCompTags,
+    });
+
+    if (posted.ok && fetchOk) {
+      competitionsSucceeded += 1;
+    } else {
+      competitionsFailed += 1;
+      if (!posted.ok) {
+        lastSitesStatus = posted.status || lastSitesStatus;
+        lastErrorReason = posted.reason;
+      } else if (ownResult?.errorClass) {
+        lastErrorReason = ownResult.errorClass;
+      }
+    }
+    perCompetition.push({
+      code: competition.footballDataCode,
+      slug: competition.slug,
+      runId: compRunId,
+      fetchOk,
+      fixturesCount,
+      sitesStatus: posted.status,
+      ok: posted.ok && fetchOk,
+      ...(posted.ok ? (ownResult?.errorClass ? { reason: ownResult.errorClass } : {}) : { reason: posted.reason }),
+    });
+  }
+
+  const allIngestsOk = perCompetition.every((item) => item.sitesStatus === 200);
+  const allSucceeded =
+    allIngestsOk &&
+    competitionsFailed === 0 &&
+    competitionsSucceeded === fdUpper &&
+    competitionsSucceeded > 0;
+  const aggregateStatus: "succeeded" | "partial" | "failed" =
+    allSucceeded
+      ? "succeeded"
+      : competitionsSucceeded > 0
+        ? "partial"
+        : "failed";
+  const finalReason = !allIngestsOk
+    ? lastErrorReason
+    : stop ?? (competitionsFailed > 0 ? lastErrorReason : undefined);
+
+  return {
+    ok: allSucceeded,
+    ...(finalReason ? { reason: finalReason } : {}),
+    status: aggregateStatus,
     windowFrom: from,
     windowTo: to,
-    requestCounts: {
-      apiFootball: 0,
-      footballData: ctx.footballDataRequests,
-    },
-    results: footballData.results,
+    apiFootballRequests: 0,
+    footballDataRequests: ctx.footballDataRequests,
+    sitesStatus: allIngestsOk ? 200 : lastSitesStatus,
+    competitionsRequested: fdUpper,
+    competitionsSucceeded,
+    competitionsFailed,
+    perCompetition,
     runId: ctx.runId,
     tags: [...ctx.tags],
-  });
-  return governedRunResult(
-    ctx,
-    from,
-    to,
-    posted,
-    status,
-    footballData.stop ?? undefined,
-  );
+    catalogCache: ctx.catalogCache,
+    catalogRequestsSaved: ctx.catalogRequestsSaved,
+  };
 }
 
 async function postToSites(env: Env, payload: MatchSyncPayload) {
@@ -2083,6 +2298,10 @@ type RunOptions = {
   catalogCache?: CatalogCacheStore | null;
   /** Optional single/subset competition allowlist for football-data runs. */
   footballDataCompetitions?: readonly string[];
+  /** Optional delay between football-data.org requests (default 1200ms). */
+  footballDataRequestIntervalMs?: number;
+  /** Split multi-league football-data runs into one ingest POST per competition (default: true in production). */
+  perCompetitionIngest?: boolean;
 };
 
 function unsuccessfulRun(

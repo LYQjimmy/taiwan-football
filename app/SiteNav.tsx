@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useFavorites } from "./components/useFavorites";
+import { useNewsNavEnabled } from "./components/SiteNavConfig";
 
 export type SiteNavActive =
   | "rules"
@@ -21,6 +22,7 @@ export default function SiteNav({ active }: SiteNavProps) {
   const guideIsActive = active === "rules" || active === "leagues";
   const [menuOpen, setMenuOpen] = useState(false);
   const { totalCount } = useFavorites();
+  const newsNavEnabled = useNewsNavEnabled();
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -79,14 +81,20 @@ export default function SiteNav({ active }: SiteNavProps) {
           >
             比賽中心
           </Link>
-          <Link
-            className={active === "transfer-news" ? "is-active" : undefined}
-            href="/transfer-news"
-            aria-current={active === "transfer-news" ? "page" : undefined}
-            onClick={closeMenu}
-          >
-            轉會&amp;重大新聞
-          </Link>
+          {newsNavEnabled ? (
+            <Link
+              className={active === "transfer-news" ? "is-active" : undefined}
+              href="/transfer-news"
+              aria-current={active === "transfer-news" ? "page" : undefined}
+              onClick={closeMenu}
+            >
+              轉會&amp;重大新聞
+            </Link>
+          ) : (
+            <span className="site-nav__disabled" aria-disabled="true" title="新聞功能即將推出">
+              轉會新聞 <small className="site-nav__soon">即將推出</small>
+            </span>
+          )}
           <Link
             className={active === "my-football" ? "is-active" : undefined}
             href="/my-football"

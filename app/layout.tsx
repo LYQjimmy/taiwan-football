@@ -1,10 +1,12 @@
 import type { Metadata } from "next";
+import { isPublicNewsNavEnabled } from "../db";
 import {
   getRobotsMetadata,
   SITE_DESCRIPTION,
   SITE_NAME,
   SITE_URL,
 } from "../lib/seo";
+import { SiteNavConfigProvider } from "./components/SiteNavConfig";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -29,14 +31,19 @@ export const metadata: Metadata = {
   },
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  const newsNavEnabled = await isPublicNewsNavEnabled();
   return (
     <html lang="zh-Hant-TW">
-      <body>{children}</body>
+      <body>
+        <SiteNavConfigProvider newsNavEnabled={newsNavEnabled}>
+          {children}
+        </SiteNavConfigProvider>
+      </body>
     </html>
   );
 }
