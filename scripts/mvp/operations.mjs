@@ -4,7 +4,7 @@ import {site,migrate,seedMatches,localService} from "./local.mjs";
 import {mkdir, mkdtemp, writeFile} from "node:fs/promises";
 import {render} from "./ops/view.mjs";
 
-const app=await site({MVP_MATCHES_READ:"enabled"});
+const app=await site({MVP_STAGE:"staging",MVP_MATCHES_READ:"enabled"});
 try {
   const harness=await startHarness(["drift","diagnostics","quotaDashboard","alertRules"]);
   try {
