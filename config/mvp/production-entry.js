@@ -18,14 +18,20 @@ function grantedMatchProvider(env, now = Date.now()) {
 
 export default {
   async fetch(request,env,ctx) {
-    if (env.MVP_STAGE !== "production" || env.P0_PUBLIC !== "enabled" ||
-        env.MVP_NEWS_READ !== "off" || env.MVP_NEWS_INTEL_INGEST !== "off") return deny();
+    if (env.MVP_STAGE !== "production" || env.P0_PUBLIC !== "enabled") return deny();
     const isP0 = (!env.MVP_RELEASE_MODE || env.MVP_RELEASE_MODE === "p0") &&
-      env.MVP_MATCHES_READ === "off" && env.MVP_MATCHES_SYNC === "off";
+      env.MVP_MATCHES_READ === "off" && env.MVP_MATCHES_SYNC === "off" &&
+      env.MVP_NEWS_READ === "off" && env.MVP_NEWS_INTEL_INGEST === "off";
     const isV11Matches = env.MVP_RELEASE_MODE === "v1.1-matches" &&
       (env.MVP_MATCHES_READ === "enabled" || env.MVP_MATCHES_READ === "off") &&
-      (env.MVP_MATCHES_SYNC === "football-data" || env.MVP_MATCHES_SYNC === "api-football" || env.MVP_MATCHES_SYNC === "off");
-    if (!isP0 && !isV11Matches) return deny();
+      (env.MVP_MATCHES_SYNC === "football-data" || env.MVP_MATCHES_SYNC === "api-football" || env.MVP_MATCHES_SYNC === "off") &&
+      env.MVP_NEWS_READ === "off" && env.MVP_NEWS_INTEL_INGEST === "off";
+    const isV12News = env.MVP_RELEASE_MODE === "v1.2-news" &&
+      (env.MVP_MATCHES_READ === "enabled" || env.MVP_MATCHES_READ === "off") &&
+      (env.MVP_MATCHES_SYNC === "football-data" || env.MVP_MATCHES_SYNC === "api-football" || env.MVP_MATCHES_SYNC === "off") &&
+      (env.MVP_NEWS_READ === "multi-source" || env.MVP_NEWS_READ === "off") &&
+      (env.MVP_NEWS_INTEL_INGEST === "enabled" || env.MVP_NEWS_INTEL_INGEST === "off");
+    if (!isP0 && !isV11Matches && !isV12News) return deny();
 
     const {pathname:p} = new URL(request.url);
     // Strict raw-path allowlist: no encoded separators, aliases, internal endpoints,
@@ -33,13 +39,19 @@ export default {
     if (p.includes("%") || p.includes("//") || p.includes("\\")) return deny();
 
     if (request.method === "POST") {
-      if (!isV11Matches) return deny();
-      const provider = grantedMatchProvider(env);
+      if (isP0) return deny();
       const auth = request.headers.get("authorization") ?? "";
-      const allowedInternal =
-        p === "/api/internal/matches-sidecar/ingest" ||
-        (provider === "api-football" && p === "/api/internal/matches-sidecar/quota/claim");
-      if (!provider || !auth.startsWith("Bearer ") || !allowedInternal) return deny();
+      if (!auth.startsWith("Bearer ")) return deny();
+      const provider = grantedMatchProvider(env);
+      const allowedMatchInternal =
+        provider !== null &&
+        (p === "/api/internal/matches-sidecar/ingest" ||
+          (provider === "api-football" && p === "/api/internal/matches-sidecar/quota/claim"));
+      const allowedIntelInternal =
+        isV12News &&
+        env.MVP_NEWS_INTEL_INGEST === "enabled" &&
+        p === "/api/internal/news-intel/ingest";
+      if (!allowedMatchInternal && !allowedIntelInternal) return deny();
       const response = await site.fetch(request,env,ctx);
       const headers = new Headers(response.headers);
       headers.set("X-Content-Type-Options","nosniff");
@@ -51,8 +63,9 @@ export default {
 
     if (!["GET","HEAD"].includes(request.method)) return deny();
     const isAsset = asset.test(p);
-    const pages = isV11Matches ? v11Pages : p0Pages;
-    const api = isV11Matches ? v11Api : p0Api;
+    const newsPublicAllowed = isP0 || (isV12News && env.MVP_NEWS_READ === "multi-source");
+    const pages = newsPublicAllowed ? p0Pages : v11Pages;
+    const api = newsPublicAllowed ? p0Api : v11Api;
     if (!isAsset && !["/","/.rsc","/index.rsc","/robots.txt","/sitemap.xml"].includes(p) &&
         !pages.test(p) && !api.test(p)) return deny();
     const response = isAsset ? await env.ASSETS.fetch(request) : await site.fetch(request,env,ctx);

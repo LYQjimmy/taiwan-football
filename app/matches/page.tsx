@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { isPublicNewsNavEnabled } from "../../db";
 import {
   COMPETITION_CATEGORIES,
   COMPETITIONS,
@@ -11,6 +12,11 @@ import {
 } from "../../lib/matches/normalize";
 import { evaluateMatchFreshness } from "../../lib/matches/freshness";
 import { listAllUpcomingFixtures } from "../../lib/matches/public.server";
+import {
+  listPublishedNewsWithIntelligence,
+  type PublicNewsArticle,
+} from "../../lib/news/public.server";
+import type { ArticleIntelligenceSummary } from "../../lib/news/intelligence/presentation";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
 import { CompetitionBadge } from "../components/CompetitionBadge";
 import { FavoriteCompetitionButton } from "../components/FavoriteButtons";
@@ -67,7 +73,21 @@ export default async function MatchesPage({
   const validCompetition = getCompetitionBySlug(rawCompetition)?.slug ?? "";
   const validDate = isValidDateKey(rawDate) ? rawDate : todayKey;
 
-  const result = await listAllUpcomingFixtures(500);
+  const [result, newsNavEnabled] = await Promise.all([
+    listAllUpcomingFixtures(500),
+    isPublicNewsNavEnabled(),
+  ]);
+  let publishedNews: PublicNewsArticle[] = [];
+  let newsIntelligence: Record<string, ArticleIntelligenceSummary> = {};
+  if (newsNavEnabled) {
+    try {
+      const loaded = await listPublishedNewsWithIntelligence({ limit: 18 });
+      publishedNews = loaded.articles;
+      newsIntelligence = loaded.intelligenceByArticleId;
+    } catch {
+      publishedNews = [];
+    }
+  }
   const freshness = evaluateMatchFreshness(
     result.lastSyncedAt,
     result.lastDataReceivedAt,
@@ -127,6 +147,9 @@ export default async function MatchesPage({
           initialDate={validDate}
           initialCompetition={validCompetition}
           initialTeam={rawTeam}
+          relatedNews={publishedNews}
+          relatedNewsIntel={newsIntelligence}
+          newsNavEnabled={newsNavEnabled}
         />
 
         <div id="competition-directory" className="competition-directory">

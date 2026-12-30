@@ -1840,6 +1840,47 @@ h2 { margin: 0 0 clamp(2.5rem, 5vw, 4.5rem); font-size: clamp(2.15rem, 5vw, 4.25
   font-weight: 700;
 }
 
+.related-news-slot {
+  margin-top: 2.5rem;
+  padding-top: 2rem;
+  border-top: 1px solid var(--line);
+}
+.related-news-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(17.5rem, 1fr));
+  gap: 1.15rem;
+}
+.related-news-card h3 {
+  margin: .85rem 0 .55rem;
+  font-size: 1.1rem;
+  line-height: 1.4;
+}
+.related-news-card h3 a {
+  color: inherit;
+  text-decoration: none;
+}
+.related-news-card h3 a:hover {
+  color: var(--accent);
+}
+.related-news-card__sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .45rem .8rem;
+  margin-top: .85rem;
+  padding-top: .7rem;
+  border-top: 1px dashed var(--line);
+  font-size: .8rem;
+}
+.source-attribution-link {
+  color: var(--accent);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+.source-attribution-fallback {
+  color: var(--muted);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .skeleton {
     animation: none;

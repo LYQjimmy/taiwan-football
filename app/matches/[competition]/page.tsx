@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { isPublicNewsNavEnabled } from "../../../db";
 import { COMPETITIONS, getCompetitionBySlug } from "../../../lib/matches/catalog";
 import {
   formatTaipeiDateHeading,
@@ -12,12 +13,19 @@ import {
 import { listUpcomingFixtures } from "../../../lib/matches/public.server";
 import { displayTeamName } from "../../../lib/matches/team-names";
 import type { PublicFixture } from "../../../lib/matches/types";
+import {
+  listPublishedNewsWithIntelligence,
+  type PublicNewsArticle,
+} from "../../../lib/news/public.server";
+import type { ArticleIntelligenceSummary } from "../../../lib/news/intelligence/presentation";
+import { normalizeSearchText } from "../../../lib/search-utils";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../../lib/seo";
 import { CalendarExportButton } from "../../components/CalendarExportButton";
 import {
   FavoriteCompetitionButton,
   FavoriteTeamButton,
 } from "../../components/FavoriteButtons";
+import { RelatedNewsSlot } from "../../components/RelatedNewsSlot";
 import { TeamBadge } from "../../components/TeamBadge";
 import SiteNav from "../../SiteNav";
 
@@ -149,7 +157,51 @@ export default async function CompetitionMatchesPage({
   const competition = getCompetitionBySlug(slug);
   if (!competition) notFound();
 
-  const result = await listUpcomingFixtures(competition.slug);
+  const [result, newsNavEnabled] = await Promise.all([
+    listUpcomingFixtures(competition.slug),
+    isPublicNewsNavEnabled(),
+  ]);
+  let relatedNews: PublicNewsArticle[] = [];
+  let relatedNewsIntel: Record<string, ArticleIntelligenceSummary> = {};
+  if (newsNavEnabled) {
+    try {
+      const loadedNews = await listPublishedNewsWithIntelligence({ limit: 12 });
+      const compTokens = [
+        competition.shortName,
+        competition.name,
+        competition.nameZh,
+        competition.slug,
+      ]
+        .map(normalizeSearchText)
+        .filter((token) => token.length >= 2);
+      const fixtureTeamTokens = [
+        ...new Set(
+          result.fixtures.flatMap((f) => [
+            normalizeSearchText(f.homeTeam.name),
+            normalizeSearchText(displayTeamName(f.homeTeam)),
+            normalizeSearchText(f.awayTeam.name),
+            normalizeSearchText(displayTeamName(f.awayTeam)),
+          ]),
+        ),
+      ].filter((token) => token.length >= 2);
+      const matchTokens = [...compTokens, ...fixtureTeamTokens];
+      relatedNews = loadedNews.articles.filter((article) => {
+        const hay = normalizeSearchText(
+          [
+            article.title,
+            article.summary,
+            ...article.competitions,
+            ...article.clubs,
+            ...article.players,
+          ].join(" "),
+        );
+        return matchTokens.some((token) => hay.includes(token));
+      });
+      relatedNewsIntel = loadedNews.intelligenceByArticleId;
+    } catch {
+      relatedNews = [];
+    }
+  }
   const todayKey = taipeiDateKey(new Date());
   const weekEndKey = shiftTaipeiDateKey(todayKey, 6);
   const rawRange = typeof query.range === "string" ? query.range.trim() : "";
@@ -323,6 +375,14 @@ export default async function CompetitionMatchesPage({
             ) : null}
           </div>
         )}
+
+        <RelatedNewsSlot
+          heading={`${competition.shortName}相關轉會與動態`}
+          articles={relatedNews}
+          intelligenceByArticleId={relatedNewsIntel}
+          newsEnabled={newsNavEnabled}
+          maxItems={3}
+        />
       </div>
     </main>
   );
