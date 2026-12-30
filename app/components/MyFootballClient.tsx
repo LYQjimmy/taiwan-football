@@ -8,11 +8,13 @@ import {
   COMPETITIONS,
 } from "../../lib/matches/catalog";
 import {
+  canonicalTeamKey,
   formatTaipeiDateHeading,
   formatTaipeiDateTime,
   shiftTaipeiDateKey,
   taipeiDateKey,
 } from "../../lib/matches/normalize";
+import type { IcsFixtureInput } from "../../lib/matches/ics";
 import { KNOWN_TEAMS, displayTeamName } from "../../lib/matches/team-names";
 import type {
   MatchReadState,
@@ -27,6 +29,7 @@ import {
 import { normalizeSearchText } from "../../lib/search-utils";
 import { OverviewMatchCard } from "./OverviewMatchCard";
 import { TeamBadge } from "./TeamBadge";
+import { TeamCalendarExportButton } from "./TeamCalendarExportButton";
 import { useFavorites } from "./useFavorites";
 
 type MyFootballClientProps = {
@@ -61,6 +64,7 @@ export function MyFootballClient({
   const { favorites, toggleCompetition, toggleTeam, clearAll, totalCount } =
     useFavorites();
   const [range, setRange] = useState<MyScheduleRange>("all");
+  const [exportTeamKey, setExportTeamKey] = useState("");
   const [teamFilter, setTeamFilter] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
 
@@ -221,6 +225,34 @@ export function MyFootballClient({
     [matchedFixtures, todayKey],
   );
 
+  const selectedExportTeam = useMemo(() => {
+    if (favorites.teams.length === 0) return null;
+    return (
+      favorites.teams.find((t) => t.key === exportTeamKey) ?? favorites.teams[0]
+    );
+  }, [favorites.teams, exportTeamKey]);
+
+  const selectedExportTeamIcsFixtures = useMemo<IcsFixtureInput[]>(() => {
+    if (!selectedExportTeam) return [];
+    return fixtures
+      .filter(
+        (fixture) =>
+          canonicalTeamKey(fixture.homeTeam.name) === selectedExportTeam.key ||
+          canonicalTeamKey(fixture.awayTeam.name) === selectedExportTeam.key,
+      )
+      .map((fixture) => ({
+        id: fixture.id,
+        kickoffAt: fixture.kickoffAt,
+        status: fixture.status,
+        round: fixture.round,
+        competitionNameZh: fixture.competition.nameZh,
+        competitionShortName: fixture.competition.shortName,
+        competitionSlug: fixture.competition.slug,
+        homeTeamName: displayTeamName(fixture.homeTeam),
+        awayTeamName: displayTeamName(fixture.awayTeam),
+      }));
+  }, [fixtures, selectedExportTeam]);
+
   return (
     <div className="my-football-shell">
       <section className="my-football-stats" aria-label="個人收藏摘要">
@@ -329,6 +361,44 @@ export function MyFootballClient({
             </div>
           ) : null}
         </div>
+
+        {selectedExportTeam &&
+        !matchesUnavailable &&
+        effectiveMatchesState === "ready" &&
+        fixtures.length > 0 ? (
+          <div className="my-team-export-bar" aria-label="單一球隊整季或區間行事曆匯出">
+            <div className="my-team-export-bar__picker">
+              <strong>單一球隊賽程 .ics 匯出</strong>
+              <label>
+                <span className="sr-only">選擇要匯出的收藏球隊</span>
+                <select
+                  value={selectedExportTeam.key}
+                  onChange={(event) => setExportTeamKey(event.target.value)}
+                >
+                  {favorites.teams.map((team) => (
+                    <option key={team.key} value={team.key}>
+                      {displayTeamName({
+                        name: team.name,
+                        nameZh: team.nameZh,
+                        canonicalKey: team.key,
+                      })}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <TeamCalendarExportButton
+              teamName={displayTeamName({
+                name: selectedExportTeam.name,
+                nameZh: selectedExportTeam.nameZh,
+                canonicalKey: selectedExportTeam.key,
+              })}
+              teamKey={selectedExportTeam.key}
+              fixtures={selectedExportTeamIcsFixtures}
+              todayKey={todayKey}
+            />
+          </div>
+        ) : null}
 
         {totalCount === 0 ? (
           <div className="match-empty">

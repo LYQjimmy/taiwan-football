@@ -12,6 +12,17 @@ export type IcsFixtureInput = {
   homeTeamName: string;
   awayTeamName: string;
   siteUrl?: string;
+  broadcastNote?: string | null;
+};
+
+export type TeamScheduleIcsInput = {
+  teamName: string;
+  teamKey?: string;
+  fixtures: readonly IcsFixtureInput[];
+  rangeLabel?: string;
+  fromDateKey?: string | null;
+  toDateKey?: string | null;
+  siteUrl?: string;
 };
 
 const DEFAULT_MATCH_DURATION_MS = 2 * 60 * 60 * 1_000;
@@ -160,6 +171,123 @@ export function buildFixtureIcsFilename(fixture: Pick<
   return `${fixture.competitionSlug}-${datePart}-${home}-vs-${away}${statusSuffix}.ics`;
 }
 
+function buildVeventLines(
+  fixture: IcsFixtureInput,
+  dtStamp: string,
+  siteUrl?: string,
+  isBatch = false,
+): string[] {
+  const start = new Date(fixture.kickoffAt);
+  if (Number.isNaN(start.getTime())) {
+    throw new Error("invalid_fixture_kickoff");
+  }
+  const end = new Date(start.getTime() + DEFAULT_MATCH_DURATION_MS);
+  const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
+  const state = icsStatusForFixture(fixture.status);
+  const effectiveSiteUrl = fixture.siteUrl ?? siteUrl;
+
+  const summary = `${state.titlePrefix}${fixture.homeTeamName} vs ${fixture.awayTeamName}（${fixture.competitionShortName}）`;
+  const detailLines = [
+    `賽事：${fixture.competitionNameZh}（${fixture.competitionShortName}）`,
+    fixture.round ? `輪次：${fixture.round}` : null,
+    `對戰：${fixture.homeTeamName} vs ${fixture.awayTeamName}`,
+    `台灣時間：${kickoff.date} ${kickoff.time} (UTC+8)`,
+    fixture.broadcastNote ? `台灣轉播參考：${fixture.broadcastNote}` : null,
+    isBatch
+      ? `${state.statusNote}（本檔為球隊批次賽程匯出）`
+      : state.statusNote,
+    effectiveSiteUrl
+      ? `更多賽程：${effectiveSiteUrl.replace(/\/+$/, "")}/matches/${fixture.competitionSlug}`
+      : null,
+  ].filter((line): line is string => Boolean(line));
+
+  const safeUid = `fixture-${fixture.id.replace(/[^a-zA-Z0-9._-]/g, "_")}@footballman.tw`;
+  return [
+    "BEGIN:VEVENT",
+    `UID:${safeUid}`,
+    `DTSTAMP:${dtStamp}`,
+    `DTSTART;TZID=Asia/Taipei:${formatIcsTaipeiLocal(start)}`,
+    `DTEND;TZID=Asia/Taipei:${formatIcsTaipeiLocal(end)}`,
+    `SUMMARY:${escapeIcsText(summary)}`,
+    `DESCRIPTION:${escapeIcsText(detailLines.join("\n"))}`,
+    `STATUS:${state.icsStatus}`,
+    `TRANSP:${state.transp}`,
+    `CATEGORIES:${escapeIcsText(fixture.competitionShortName)},足球賽事`,
+    ...(effectiveSiteUrl
+      ? [`URL:${effectiveSiteUrl.replace(/\/+$/, "")}/matches/${fixture.competitionSlug}`]
+      : []),
+    "END:VEVENT",
+  ];
+}
+
+const VTIMEZONE_TAIPEI_LINES: readonly string[] = [
+  "BEGIN:VTIMEZONE",
+  "TZID:Asia/Taipei",
+  "X-LIC-LOCATION:Asia/Taipei",
+  "BEGIN:STANDARD",
+  "TZOFFSETFROM:+0800",
+  "TZOFFSETTO:+0800",
+  "TZNAME:CST",
+  "DTSTART:19700101T000000",
+  "END:STANDARD",
+  "END:VTIMEZONE",
+];
+
+/**
+ * Filters fixtures by inclusive Asia/Taipei date-key bounds (`YYYY-MM-DD`),
+ * deduplicates by `id`, and sorts chronologically by `kickoffAt`.
+ */
+export function filterFixturesByTaipeiRange<T extends Pick<IcsFixtureInput, "id" | "kickoffAt">>(
+  fixtures: readonly T[],
+  fromDateKey?: string | null,
+  toDateKey?: string | null,
+): T[] {
+  const from = fromDateKey?.trim() || null;
+  const to = toDateKey?.trim() || null;
+  const byId = new Map<string, T>();
+  for (const fixture of fixtures) {
+    const start = new Date(fixture.kickoffAt);
+    if (Number.isNaN(start.getTime())) continue;
+    const dayKey = taipeiDateKey(fixture.kickoffAt);
+    if (from && dayKey < from) continue;
+    if (to && dayKey > to) continue;
+    if (!byId.has(fixture.id)) {
+      byId.set(fixture.id, fixture);
+    }
+  }
+  return [...byId.values()].sort(
+    (a, b) => Date.parse(a.kickoffAt) - Date.parse(b.kickoffAt) || a.id.localeCompare(b.id),
+  );
+}
+
+export function buildTeamScheduleIcsFilename(options: {
+  teamName: string;
+  teamKey?: string;
+  fromDateKey?: string | null;
+  toDateKey?: string | null;
+  rangeSlug?: string | null;
+}): string {
+  const slugify = (text: string) =>
+    text
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32);
+  const teamPart = slugify(options.teamKey || options.teamName) || "team";
+  const fromPart = options.fromDateKey?.replace(/-/g, "");
+  const toPart = options.toDateKey?.replace(/-/g, "");
+  const rangePart =
+    fromPart && toPart
+      ? `${fromPart}-${toPart}`
+      : fromPart
+        ? `from-${fromPart}`
+        : toPart
+          ? `until-${toPart}`
+          : slugify(options.rangeSlug || "") || "season";
+  return `team-${teamPart}-${rangePart}.ics`;
+}
+
 /**
  * Generates a standalone RFC 5545 single-fixture ICS payload pinned to
  * Asia/Taipei (UTC+8).
@@ -173,27 +301,8 @@ export function buildFixtureIcs(
   fixture: IcsFixtureInput,
   now: Date = new Date(),
 ): string {
-  const start = new Date(fixture.kickoffAt);
-  if (Number.isNaN(start.getTime())) {
-    throw new Error("invalid_fixture_kickoff");
-  }
-  const end = new Date(start.getTime() + DEFAULT_MATCH_DURATION_MS);
-  const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
-  const state = icsStatusForFixture(fixture.status);
-
-  const summary = `${state.titlePrefix}${fixture.homeTeamName} vs ${fixture.awayTeamName}（${fixture.competitionShortName}）`;
-  const detailLines = [
-    `賽事：${fixture.competitionNameZh}（${fixture.competitionShortName}）`,
-    fixture.round ? `輪次：${fixture.round}` : null,
-    `對戰：${fixture.homeTeamName} vs ${fixture.awayTeamName}`,
-    `台灣時間：${kickoff.date} ${kickoff.time} (UTC+8)`,
-    state.statusNote,
-    fixture.siteUrl
-      ? `更多賽程：${fixture.siteUrl.replace(/\/+$/, "")}/matches/${fixture.competitionSlug}`
-      : null,
-  ].filter((line): line is string => Boolean(line));
-
-  const safeUid = `fixture-${fixture.id.replace(/[^a-zA-Z0-9._-]/g, "_")}@footballman.tw`;
+  const dtStamp = formatIcsUtc(now);
+  const eventLines = buildVeventLines(fixture, dtStamp, fixture.siteUrl, false);
   const lines: string[] = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
@@ -201,30 +310,53 @@ export function buildFixtureIcs(
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
     "X-WR-TIMEZONE:Asia/Taipei",
-    "BEGIN:VTIMEZONE",
-    "TZID:Asia/Taipei",
-    "X-LIC-LOCATION:Asia/Taipei",
-    "BEGIN:STANDARD",
-    "TZOFFSETFROM:+0800",
-    "TZOFFSETTO:+0800",
-    "TZNAME:CST",
-    "DTSTART:19700101T000000",
-    "END:STANDARD",
-    "END:VTIMEZONE",
-    "BEGIN:VEVENT",
-    `UID:${safeUid}`,
-    `DTSTAMP:${formatIcsUtc(now)}`,
-    `DTSTART;TZID=Asia/Taipei:${formatIcsTaipeiLocal(start)}`,
-    `DTEND;TZID=Asia/Taipei:${formatIcsTaipeiLocal(end)}`,
-    `SUMMARY:${escapeIcsText(summary)}`,
-    `DESCRIPTION:${escapeIcsText(detailLines.join("\n"))}`,
-    `STATUS:${state.icsStatus}`,
-    `TRANSP:${state.transp}`,
-    `CATEGORIES:${escapeIcsText(fixture.competitionShortName)},足球賽事`,
-    ...(fixture.siteUrl
-      ? [`URL:${fixture.siteUrl.replace(/\/+$/, "")}/matches/${fixture.competitionSlug}`]
-      : []),
-    "END:VEVENT",
+    ...VTIMEZONE_TAIPEI_LINES,
+    ...eventLines,
+    "END:VCALENDAR",
+  ];
+
+  return `${lines.map(foldIcsLine).join("\r\n")}\r\n`;
+}
+
+/**
+ * Generates a multi-event RFC 5545 ICS calendar for a single team's season or
+ * Taipei date-range schedule. Preserves Asia/Taipei cross-day times, postponed/
+ * cancelled/suspended markers, stable per-fixture UIDs, and omits `SEQUENCE`.
+ */
+export function buildTeamScheduleIcs(
+  input: TeamScheduleIcsInput,
+  now: Date = new Date(),
+): string {
+  const selected = filterFixturesByTaipeiRange(
+    input.fixtures,
+    input.fromDateKey,
+    input.toDateKey,
+  );
+  if (selected.length === 0) {
+    throw new Error("empty_team_schedule");
+  }
+  const dtStamp = formatIcsUtc(now);
+  const rangeLabel =
+    input.rangeLabel?.trim() ||
+    (input.fromDateKey && input.toDateKey
+      ? `${input.fromDateKey} 至 ${input.toDateKey}`
+      : "整季已同步賽程");
+  const calName = `${input.teamName}賽程（${rangeLabel}）｜FOOTBALL 101`;
+  const calDesc = `台灣足球人 FOOTBALL 101 匯出：${input.teamName} ${rangeLabel}（共 ${selected.length} 場，台灣時間 Asia/Taipei）。若後續賽程異動，重新匯入無法保證自動更新既有行事曆行程。`;
+
+  const lines: string[] = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Taiwan Football//FOOTBALL 101 Match Centre//ZH-TW",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    `X-WR-CALNAME:${escapeIcsText(calName)}`,
+    `X-WR-CALDESC:${escapeIcsText(calDesc)}`,
+    "X-WR-TIMEZONE:Asia/Taipei",
+    ...VTIMEZONE_TAIPEI_LINES,
+    ...selected.flatMap((fixture) =>
+      buildVeventLines(fixture, dtStamp, input.siteUrl, true),
+    ),
     "END:VCALENDAR",
   ];
 

@@ -1,0 +1,119 @@
+/* Lightweight static-shell Service Worker for 台灣足球人 (FOOTBALL 101).
+ *
+ * Strict compliance invariants:
+ * - NEVER caches dynamic HTML pages, RSC (.rsc) payloads, /api/*, /admin*,
+ *   or any response carrying Cache-Control: no-store / private.
+ * - ONLY caches immutable static assets (/_next/static/, /assets/, SVG icons,
+ *   manifest.webmanifest) for fast mobile repeat loads.
+ * - For navigation requests, always uses network-first and falls back to an
+ *   inline offline notice ONLY when the network is completely unreachable.
+ */
+const STATIC_CACHE = "tf-static-v1";
+const PRECACHE_URLS = [
+  "/favicon.svg",
+  "/pwa-icon.svg",
+  "/manifest.webmanifest",
+];
+
+const STATIC_ASSET_RE =
+  /^\/(?:_next\/static\/|assets\/)[a-zA-Z0-9_./-]+$|^\/(?:favicon|pwa-icon)\.svg$|^\/manifest\.webmanifest$/;
+const NEVER_CACHE_RE =
+  /^\/(?:api|admin|_vinext\/image)(?:\/|$)|\.rsc$/i;
+
+const OFFLINE_HTML = `<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>目前離線｜FOOTBALL 101</title>
+<style>
+  body{margin:0;min-height:100svh;display:grid;place-items:center;padding:1.5rem;background:#0b2019;color:#f7f5ef;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif}
+  main{max-width:28rem;padding:2rem;border:1px solid rgba(255,255,255,.22);background:#102a21;line-height:1.7}
+  h1{margin:0 0 .75rem;font-size:1.35rem}
+  p{margin:0 0 1.25rem;color:#d7e3dc;font-size:.95rem}
+  button{padding:.65rem 1.2rem;border:1px solid #8ec2a7;background:#173f31;color:#fff;font:inherit;font-weight:700;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+  <h1>目前處於離線狀態</h1>
+  <p>台灣足球人（FOOTBALL 101）為確保賽程與新聞狀態即時一致，不快取動態資料頁。請於恢復網路連線後重新整理。</p>
+  <button type="button" onclick="location.reload()">重新連線載入</button>
+</main>
+</body>
+</html>`;
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches
+      .open(STATIC_CACHE)
+      .then((cache) => cache.addAll(PRECACHE_URLS).catch(() => undefined))
+      .then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key !== STATIC_CACHE)
+            .map((key) => caches.delete(key)),
+        ),
+      )
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  const { request } = event;
+  if (request.method !== "GET") return;
+
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return;
+  }
+  if (url.origin !== self.location.origin) return;
+  if (NEVER_CACHE_RE.test(url.pathname)) return;
+
+  // Navigation requests: strictly network-first, never stored in cache.
+  if (request.mode === "navigate") {
+    event.respondWith(
+      fetch(request).catch(
+        () =>
+          new Response(OFFLINE_HTML, {
+            status: 503,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "private, no-store",
+            },
+          }),
+      ),
+    );
+    return;
+  }
+
+  // Immutable static assets only.
+  if (!STATIC_ASSET_RE.test(url.pathname)) return;
+
+  event.respondWith(
+    caches.match(request).then(async (cached) => {
+      if (cached) return cached;
+      const response = await fetch(request);
+      const cacheControl = (response.headers.get("cache-control") || "").toLowerCase();
+      if (
+        response.ok &&
+        !cacheControl.includes("no-store") &&
+        !cacheControl.includes("private")
+      ) {
+        const clone = response.clone();
+        caches.open(STATIC_CACHE).then((cache) => cache.put(request, clone)).catch(() => undefined);
+      }
+      return response;
+    }),
+  );
+});

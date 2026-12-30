@@ -5,7 +5,7 @@ const p0Pages = /^\/(?:leagues|matches(?:\/[a-z0-9-]+)?|transfer-news(?:\/[a-zA-
 const p0Api = /^\/api\/(?:matches|news(?:\/[a-zA-Z0-9_-]+)?|search)\/?$/;
 const v11Pages = /^\/(?:leagues|matches(?:\/[a-z0-9-]+)?|search|my-football|about)(?:\/|\.rsc)?$/;
 const v11Api = /^\/api\/(?:matches|search)\/?$/;
-const asset = /^\/(?:_next\/static\/|assets\/)[a-zA-Z0-9_./-]+$|^\/[a-zA-Z0-9_-]+\.(?:svg|png|ico|webp|jpg|jpeg|avif|woff2?)$/;
+const asset = /^\/(?:_next\/static\/|assets\/)[a-zA-Z0-9_./-]+$|^\/[a-zA-Z0-9_-]+\.(?:svg|png|ico|webp|jpg|jpeg|avif|woff2?)$|^\/(?:manifest\.webmanifest|sw\.js)$/;
 
 function grantedMatchProvider(env, now = Date.now()) {
   if (env.MVP_STAGE !== "production" ||
@@ -60,6 +60,8 @@ export default {
     headers.set("X-Content-Type-Options","nosniff");
     headers.set("Referrer-Policy","strict-origin-when-cross-origin");
     if (!isAsset) headers.set("Cache-Control","private, no-store");
+    if (p === "/sw.js") headers.set("Cache-Control","no-cache");
+    if (p === "/manifest.webmanifest") headers.set("Content-Type","application/manifest+json; charset=utf-8");
     if (headers.get("Content-Type")?.includes("text/html")) {
       headers.set("Content-Security-Policy","img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'");
     }

@@ -21,7 +21,9 @@ import type {
   PublicOverviewFixture,
 } from "../../lib/matches/types";
 import type { MatchFreshnessAssessment } from "../../lib/matches/freshness";
+import type { IcsFixtureInput } from "../../lib/matches/ics";
 import { OverviewMatchCard } from "./OverviewMatchCard";
+import { TeamCalendarExportButton } from "./TeamCalendarExportButton";
 
 export type ScheduleViewMode = "today" | "week" | "upcoming" | "date";
 
@@ -157,6 +159,21 @@ export function MatchCentreBoard({
     }
     return controlledChineseTeamName(selectedTeam) ?? selectedTeam;
   }, [fixtures, selectedTeam]);
+
+  const activeTeamIcsFixtures = useMemo<IcsFixtureInput[]>(() => {
+    if (!selectedTeam) return [];
+    return baseFiltered.map((fixture) => ({
+      id: fixture.id,
+      kickoffAt: fixture.kickoffAt,
+      status: fixture.status,
+      round: fixture.round,
+      competitionNameZh: fixture.competition.nameZh,
+      competitionShortName: fixture.competition.shortName,
+      competitionSlug: fixture.competition.slug,
+      homeTeamName: displayTeamName(fixture.homeTeam),
+      awayTeamName: displayTeamName(fixture.awayTeam),
+    }));
+  }, [baseFiltered, selectedTeam]);
 
   function selectDate(nextKey: string) {
     if (!isValidDateKey(nextKey)) return;
@@ -355,9 +372,20 @@ export function MatchCentreBoard({
             <span>
               目前篩選球隊：<strong>{activeTeamLabel}</strong>
             </span>
-            <button type="button" onClick={() => setSelectedTeam("")}>
-              清除球隊篩選
-            </button>
+            <div className="active-filter-banner__actions">
+              {activeTeamIcsFixtures.length > 0 ? (
+                <TeamCalendarExportButton
+                  teamName={activeTeamLabel}
+                  teamKey={selectedTeam}
+                  fixtures={activeTeamIcsFixtures}
+                  todayKey={todayKey}
+                  compact
+                />
+              ) : null}
+              <button type="button" onClick={() => setSelectedTeam("")}>
+                清除球隊篩選
+              </button>
+            </div>
           </div>
         ) : null}
       </div>

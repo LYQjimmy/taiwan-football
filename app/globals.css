@@ -1786,6 +1786,60 @@ h2 { margin: 0 0 clamp(2.5rem, 5vw, 4.5rem); font-size: clamp(2.15rem, 5vw, 4.25
   font-variant-numeric: tabular-nums;
 }
 
+.active-filter-banner__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+.team-ics-export {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+}
+.team-ics-export__range select {
+  min-height: 36px;
+  padding: .25rem .55rem;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: .82rem;
+  font-weight: 600;
+}
+.my-team-export-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem 1rem;
+  margin-bottom: 1.5rem;
+  padding: .85rem 1rem;
+  border: 1px solid var(--line);
+  background: var(--accent-soft);
+}
+.my-team-export-bar__picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .6rem;
+}
+.my-team-export-bar__picker strong {
+  color: #144b37;
+  font-size: .88rem;
+}
+.my-team-export-bar__picker select {
+  min-height: 36px;
+  padding: .25rem .6rem;
+  border: 1px solid #74847a;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: .86rem;
+  font-weight: 700;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .skeleton {
     animation: none;
