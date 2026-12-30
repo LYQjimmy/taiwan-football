@@ -1,17 +1,32 @@
 import { formatTaipeiKickoff } from "./normalize";
 
+export type BroadcastVerificationLevel =
+  | "primary_rights"
+  | "unverified"
+  | "announcement_pending";
+
 export type TaiwanBroadcastRule = {
   competitionSlug: string;
+  season: string;
+  rightsHolderZh: string;
+  coverageScopeZh: string;
   platformsZh: readonly string[];
   shortLabelZh: string;
   disclaimerZh: string;
-  verifiedLevel: "primary_rights" | "seasonal_rights" | "event_based";
+  verifiedLevel: BroadcastVerificationLevel;
+  sourceUrl: string | null;
+  verifiedAt: string | null;
 };
 
 export type BroadcastOverrideEntry = {
   platformsZh: readonly string[];
   shortLabelZh: string;
   disclaimerZh?: string;
+  season?: string;
+  rightsHolderZh?: string;
+  coverageScopeZh?: string;
+  sourceUrl?: string | null;
+  verifiedAt?: string | null;
 };
 
 export type BroadcastOverrideTable = {
@@ -20,10 +35,16 @@ export type BroadcastOverrideTable = {
 };
 
 export type ResolvedTaiwanBroadcast = {
+  season: string;
+  rightsHolderZh: string;
+  coverageScopeZh: string;
   platformsZh: readonly string[];
   shortLabelZh: string;
   fullLabelZh: string;
   disclaimerZh: string;
+  verifiedLevel: BroadcastVerificationLevel;
+  sourceUrl: string | null;
+  verifiedAt: string | null;
   isOverride: boolean;
 };
 
@@ -33,113 +54,220 @@ export type TaipeiViewingSlot = {
   hintZh: string;
 };
 
-const DEFAULT_DISCLAIMER = "實際轉播場次與頻道以各合法平台節目表為準";
+const ELTA_ANNOUNCEMENT_SOURCE =
+  "https://eltaott.tv/customer/announcement_content/51";
+const DAZN_TW_NEWS_SOURCE = "https://www.dazn.com/zh-TW/news";
+const VERIFIED_SEASON_26_27 = "2026/27";
+const VERIFIED_DATE = "2026-12-31";
+const DEFAULT_DISCLAIMER = "實際轉播場次與頻道以各合法平台官方節目表為準";
 
 /**
- * Zero-API-cost deterministic Taiwan legal broadcast reference rules by competition.
- * Can be overridden per competition or per fixture via BroadcastOverrideTable
- * without consuming any upstream football API quota.
+ * Zero-API-cost deterministic Taiwan legal broadcast rules by competition
+ * verified for the 2026/27 season. International tournaments that are not
+ * verified per-season are explicitly marked `announcement_pending` (`sourceUrl: null`).
  */
 export const LEAGUE_BROADCAST_RULES: Record<string, TaiwanBroadcastRule> = {
   "premier-league": {
     competitionSlug: "premier-league",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "中華電信 MOD"],
+    season: VERIFIED_SEASON_26_27,
+    rightsHolderZh: "愛爾達電視（ELTA）",
+    coverageScopeZh: "全季 380 場（Hami Video 無授權播出）",
+    platformsZh: ["愛爾達體育台（ELTA.tv）", "中華電信 MOD"],
     shortLabelZh: "愛爾達 / MOD",
-    disclaimerZh: DEFAULT_DISCLAIMER,
+    disclaimerZh:
+      "Hami Video 無授權播出英超；實際轉播頻道與時段以愛爾達／MOD 官方節目表為準",
     verifiedLevel: "primary_rights",
+    sourceUrl: ELTA_ANNOUNCEMENT_SOURCE,
+    verifiedAt: VERIFIED_DATE,
   },
   laliga: {
     competitionSlug: "laliga",
-    platformsZh: ["DAZN Taiwan", "愛爾達體育台（依賽季授權）"],
-    shortLabelZh: "DAZN / 愛爾達",
-    disclaimerZh: DEFAULT_DISCLAIMER,
-    verifiedLevel: "seasonal_rights",
+    season: VERIFIED_SEASON_26_27,
+    rightsHolderZh: "DAZN Taiwan（全台獨家）",
+    coverageScopeZh: "全季 38 輪 380 場",
+    platformsZh: ["DAZN Taiwan"],
+    shortLabelZh: "DAZN 獨家",
+    disclaimerZh:
+      "2026/27 賽季西甲由 DAZN Taiwan 全台獨家播映；實際場次排播以 DAZN 官方節目表為準",
+    verifiedLevel: "primary_rights",
+    sourceUrl: DAZN_TW_NEWS_SOURCE,
+    verifiedAt: VERIFIED_DATE,
   },
   bundesliga: {
     competitionSlug: "bundesliga",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "DAZN Taiwan（依賽季授權）"],
-    shortLabelZh: "愛爾達 / DAZN",
-    disclaimerZh: DEFAULT_DISCLAIMER,
-    verifiedLevel: "seasonal_rights",
+    season: VERIFIED_SEASON_26_27,
+    rightsHolderZh: "愛爾達電視（ELTA）",
+    coverageScopeZh: "每輪精選場次（Hami Video 同步精選場次）",
+    platformsZh: [
+      "愛爾達體育台（ELTA.tv）",
+      "中華電信 MOD",
+      "Hami Video（精選場次）",
+    ],
+    shortLabelZh: "愛爾達 / MOD / Hami",
+    disclaimerZh:
+      "Hami Video 僅提供精選場次；實際轉播場次以愛爾達／MOD 官方節目表為準",
+    verifiedLevel: "primary_rights",
+    sourceUrl: ELTA_ANNOUNCEMENT_SOURCE,
+    verifiedAt: VERIFIED_DATE,
   },
   "serie-a": {
     competitionSlug: "serie-a",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "中華電信 MOD"],
-    shortLabelZh: "愛爾達 / MOD",
-    disclaimerZh: DEFAULT_DISCLAIMER,
-    verifiedLevel: "seasonal_rights",
+    season: VERIFIED_SEASON_26_27,
+    rightsHolderZh: "愛爾達電視（ELTA）",
+    coverageScopeZh: "每輪精選場次（Hami Video 同步精選場次）",
+    platformsZh: [
+      "愛爾達體育台（ELTA.tv）",
+      "中華電信 MOD",
+      "Hami Video（精選場次）",
+    ],
+    shortLabelZh: "愛爾達 / MOD / Hami",
+    disclaimerZh:
+      "Hami Video 僅提供精選場次；實際轉播場次以愛爾達／MOD 官方節目表為準",
+    verifiedLevel: "primary_rights",
+    sourceUrl: ELTA_ANNOUNCEMENT_SOURCE,
+    verifiedAt: VERIFIED_DATE,
   },
   "ligue-1": {
     competitionSlug: "ligue-1",
-    platformsZh: ["台灣合法授權平台（視賽季公告）"],
-    shortLabelZh: "依賽季授權公告",
-    disclaimerZh: "法甲台灣轉播權依賽季變動，請查詢愛爾達或 DAZN 官方節目表",
-    verifiedLevel: "seasonal_rights",
+    season: VERIFIED_SEASON_26_27,
+    rightsHolderZh: "愛爾達電視（ELTA）",
+    coverageScopeZh: "每輪精選場次（Hami Video 同步精選場次）",
+    platformsZh: [
+      "愛爾達體育台（ELTA.tv）",
+      "中華電信 MOD",
+      "Hami Video（精選場次）",
+    ],
+    shortLabelZh: "愛爾達 / MOD / Hami",
+    disclaimerZh:
+      "Hami Video 僅提供精選場次；實際轉播場次以愛爾達／MOD 官方節目表為準",
+    verifiedLevel: "primary_rights",
+    sourceUrl: ELTA_ANNOUNCEMENT_SOURCE,
+    verifiedAt: VERIFIED_DATE,
   },
   "champions-league": {
     competitionSlug: "champions-league",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "中華電信 MOD"],
+    season: VERIFIED_SEASON_26_27,
+    rightsHolderZh: "愛爾達電視（ELTA）",
+    coverageScopeZh: "聯賽階段至決賽轉播（Hami Video 無授權播出）",
+    platformsZh: ["愛爾達體育台（ELTA.tv）", "中華電信 MOD"],
     shortLabelZh: "愛爾達 / MOD",
-    disclaimerZh: DEFAULT_DISCLAIMER,
+    disclaimerZh:
+      "Hami Video 無授權播出歐冠；實際轉播場次以愛爾達／MOD 官方節目表為準",
     verifiedLevel: "primary_rights",
+    sourceUrl: ELTA_ANNOUNCEMENT_SOURCE,
+    verifiedAt: VERIFIED_DATE,
   },
   "europa-league": {
     competitionSlug: "europa-league",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "中華電信 MOD"],
-    shortLabelZh: "愛爾達 / MOD",
-    disclaimerZh: DEFAULT_DISCLAIMER,
+    season: VERIFIED_SEASON_26_27,
+    rightsHolderZh: "愛爾達電視（ELTA）",
+    coverageScopeZh: "各輪精選場次（Hami Video 同步精選場次）",
+    platformsZh: [
+      "愛爾達體育台（ELTA.tv）",
+      "中華電信 MOD",
+      "Hami Video（精選場次）",
+    ],
+    shortLabelZh: "愛爾達 / MOD / Hami",
+    disclaimerZh:
+      "Hami Video 僅提供精選場次；實際轉播場次以愛爾達／MOD 官方節目表為準",
     verifiedLevel: "primary_rights",
+    sourceUrl: ELTA_ANNOUNCEMENT_SOURCE,
+    verifiedAt: VERIFIED_DATE,
   },
   "conference-league": {
     competitionSlug: "conference-league",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "中華電信 MOD"],
-    shortLabelZh: "愛爾達 / MOD",
-    disclaimerZh: DEFAULT_DISCLAIMER,
+    season: VERIFIED_SEASON_26_27,
+    rightsHolderZh: "愛爾達電視（ELTA）",
+    coverageScopeZh: "各輪精選場次（Hami Video 同步精選場次）",
+    platformsZh: [
+      "愛爾達體育台（ELTA.tv）",
+      "中華電信 MOD",
+      "Hami Video（精選場次）",
+    ],
+    shortLabelZh: "愛爾達 / MOD / Hami",
+    disclaimerZh:
+      "Hami Video 僅提供精選場次；實際轉播場次以愛爾達／MOD 官方節目表為準",
     verifiedLevel: "primary_rights",
+    sourceUrl: ELTA_ANNOUNCEMENT_SOURCE,
+    verifiedAt: VERIFIED_DATE,
   },
   "nations-league": {
     competitionSlug: "nations-league",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "UEFA.tv（部分場次）"],
-    shortLabelZh: "愛爾達 / UEFA.tv",
-    disclaimerZh: DEFAULT_DISCLAIMER,
-    verifiedLevel: "event_based",
+    season: VERIFIED_SEASON_26_27,
+    rightsHolderZh: "愛爾達電視（ELTA）",
+    coverageScopeZh: "精選場次（實際場次依官方賽前節目表為準）",
+    platformsZh: [
+      "愛爾達體育台（ELTA.tv）",
+      "中華電信 MOD",
+      "Hami Video（精選場次）",
+    ],
+    shortLabelZh: "愛爾達 / MOD / Hami",
+    disclaimerZh: "實際轉播場次與串流安排依官方賽前節目表為準",
+    verifiedLevel: "primary_rights",
+    sourceUrl: ELTA_ANNOUNCEMENT_SOURCE,
+    verifiedAt: VERIFIED_DATE,
   },
   euro: {
     competitionSlug: "euro",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "中華電信 MOD"],
-    shortLabelZh: "愛爾達 / MOD",
-    disclaimerZh: DEFAULT_DISCLAIMER,
-    verifiedLevel: "event_based",
+    season: "依當屆公告",
+    rightsHolderZh: "待當屆台灣官方轉播公告",
+    coverageScopeZh: "依當屆台灣官方轉播公告為準",
+    platformsZh: ["依當屆台灣官方轉播公告為準"],
+    shortLabelZh: "依當屆官方公告",
+    disclaimerZh: "國際盃賽未逐季預先鎖定授權，請依當屆台灣官方轉播公告為準",
+    verifiedLevel: "announcement_pending",
+    sourceUrl: null,
+    verifiedAt: null,
   },
   "copa-america": {
     competitionSlug: "copa-america",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "中華電信 MOD"],
-    shortLabelZh: "愛爾達 / MOD",
-    disclaimerZh: DEFAULT_DISCLAIMER,
-    verifiedLevel: "event_based",
+    season: "依當屆公告",
+    rightsHolderZh: "待當屆台灣官方轉播公告",
+    coverageScopeZh: "依當屆台灣官方轉播公告為準",
+    platformsZh: ["依當屆台灣官方轉播公告為準"],
+    shortLabelZh: "依當屆官方公告",
+    disclaimerZh: "國際盃賽未逐季預先鎖定授權，請依當屆台灣官方轉播公告為準",
+    verifiedLevel: "announcement_pending",
+    sourceUrl: null,
+    verifiedAt: null,
   },
   "asian-cup": {
     competitionSlug: "asian-cup",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "中華電信 MOD"],
-    shortLabelZh: "愛爾達 / MOD",
-    disclaimerZh: DEFAULT_DISCLAIMER,
-    verifiedLevel: "event_based",
+    season: "依當屆公告",
+    rightsHolderZh: "待當屆台灣官方轉播公告",
+    coverageScopeZh: "依當屆台灣官方轉播公告為準",
+    platformsZh: ["依當屆台灣官方轉播公告為準"],
+    shortLabelZh: "依當屆官方公告",
+    disclaimerZh: "國際盃賽未逐季預先鎖定授權，請依當屆台灣官方轉播公告為準",
+    verifiedLevel: "announcement_pending",
+    sourceUrl: null,
+    verifiedAt: null,
   },
   "world-cup-qualifiers": {
     competitionSlug: "world-cup-qualifiers",
-    platformsZh: ["愛爾達體育台（ELTA TV）", "中華電信 MOD / 授權平台"],
-    shortLabelZh: "愛爾達 / 授權平台",
-    disclaimerZh: "各洲資格賽轉播權依賽區與賽事期間公告為準",
-    verifiedLevel: "event_based",
+    season: "依當屆公告",
+    rightsHolderZh: "待當屆台灣官方轉播公告",
+    coverageScopeZh: "依當屆台灣官方轉播公告為準",
+    platformsZh: ["依當屆台灣官方轉播公告為準"],
+    shortLabelZh: "依當屆官方公告",
+    disclaimerZh: "各洲資格賽未逐季預先鎖定授權，請依當屆台灣官方轉播公告為準",
+    verifiedLevel: "announcement_pending",
+    sourceUrl: null,
+    verifiedAt: null,
   },
 };
 
 const FALLBACK_BROADCAST: TaiwanBroadcastRule = {
   competitionSlug: "default",
-  platformsZh: ["台灣合法授權轉播平台"],
-  shortLabelZh: "依官方節目表",
+  season: "依當屆公告",
+  rightsHolderZh: "尚未驗證",
+  coverageScopeZh: "依當屆台灣官方轉播公告為準",
+  platformsZh: ["依當屆台灣官方轉播公告為準"],
+  shortLabelZh: "依官方公告",
   disclaimerZh: DEFAULT_DISCLAIMER,
-  verifiedLevel: "event_based",
+  verifiedLevel: "unverified",
+  sourceUrl: null,
+  verifiedAt: null,
 };
 
 function sanitizeOverrideEntry(raw: unknown): BroadcastOverrideEntry | null {
@@ -158,7 +286,36 @@ function sanitizeOverrideEntry(raw: unknown): BroadcastOverrideEntry | null {
     typeof obj.disclaimerZh === "string" && obj.disclaimerZh.trim()
       ? obj.disclaimerZh.trim().slice(0, 120)
       : undefined;
-  return { platformsZh, shortLabelZh, disclaimerZh };
+  const season =
+    typeof obj.season === "string" && obj.season.trim()
+      ? obj.season.trim().slice(0, 24)
+      : undefined;
+  const rightsHolderZh =
+    typeof obj.rightsHolderZh === "string" && obj.rightsHolderZh.trim()
+      ? obj.rightsHolderZh.trim().slice(0, 64)
+      : undefined;
+  const coverageScopeZh =
+    typeof obj.coverageScopeZh === "string" && obj.coverageScopeZh.trim()
+      ? obj.coverageScopeZh.trim().slice(0, 80)
+      : undefined;
+  const sourceUrl =
+    typeof obj.sourceUrl === "string" && obj.sourceUrl.startsWith("https://")
+      ? obj.sourceUrl.trim().slice(0, 256)
+      : undefined;
+  const verifiedAt =
+    typeof obj.verifiedAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(obj.verifiedAt.trim())
+      ? obj.verifiedAt.trim()
+      : undefined;
+  return {
+    platformsZh,
+    shortLabelZh,
+    disclaimerZh,
+    season,
+    rightsHolderZh,
+    coverageScopeZh,
+    sourceUrl,
+    verifiedAt,
+  };
 }
 
 /**
@@ -204,16 +361,30 @@ export function resolveTaiwanBroadcast(
   input: { competitionSlug: string; fixtureId?: string },
   overrides?: BroadcastOverrideTable,
 ): ResolvedTaiwanBroadcast {
+  const baseRule = LEAGUE_BROADCAST_RULES[input.competitionSlug] ?? FALLBACK_BROADCAST;
+
   const fixtureOverride =
     input.fixtureId && overrides?.byFixtureId?.[input.fixtureId]
       ? overrides.byFixtureId[input.fixtureId]
       : null;
   if (fixtureOverride) {
     return {
+      season: fixtureOverride.season ?? baseRule.season,
+      rightsHolderZh: fixtureOverride.rightsHolderZh ?? baseRule.rightsHolderZh,
+      coverageScopeZh: fixtureOverride.coverageScopeZh ?? baseRule.coverageScopeZh,
       platformsZh: fixtureOverride.platformsZh,
       shortLabelZh: fixtureOverride.shortLabelZh,
       fullLabelZh: fixtureOverride.platformsZh.join("、"),
       disclaimerZh: fixtureOverride.disclaimerZh ?? DEFAULT_DISCLAIMER,
+      verifiedLevel: baseRule.verifiedLevel,
+      sourceUrl:
+        fixtureOverride.sourceUrl !== undefined
+          ? fixtureOverride.sourceUrl
+          : baseRule.sourceUrl,
+      verifiedAt:
+        fixtureOverride.verifiedAt !== undefined
+          ? fixtureOverride.verifiedAt
+          : baseRule.verifiedAt,
       isOverride: true,
     };
   }
@@ -221,20 +392,33 @@ export function resolveTaiwanBroadcast(
   const compOverride = overrides?.byCompetitionSlug?.[input.competitionSlug] ?? null;
   if (compOverride) {
     return {
+      season: compOverride.season ?? baseRule.season,
+      rightsHolderZh: compOverride.rightsHolderZh ?? baseRule.rightsHolderZh,
+      coverageScopeZh: compOverride.coverageScopeZh ?? baseRule.coverageScopeZh,
       platformsZh: compOverride.platformsZh,
       shortLabelZh: compOverride.shortLabelZh,
       fullLabelZh: compOverride.platformsZh.join("、"),
       disclaimerZh: compOverride.disclaimerZh ?? DEFAULT_DISCLAIMER,
+      verifiedLevel: baseRule.verifiedLevel,
+      sourceUrl:
+        compOverride.sourceUrl !== undefined ? compOverride.sourceUrl : baseRule.sourceUrl,
+      verifiedAt:
+        compOverride.verifiedAt !== undefined ? compOverride.verifiedAt : baseRule.verifiedAt,
       isOverride: true,
     };
   }
 
-  const rule = LEAGUE_BROADCAST_RULES[input.competitionSlug] ?? FALLBACK_BROADCAST;
   return {
-    platformsZh: rule.platformsZh,
-    shortLabelZh: rule.shortLabelZh,
-    fullLabelZh: rule.platformsZh.join("、"),
-    disclaimerZh: rule.disclaimerZh,
+    season: baseRule.season,
+    rightsHolderZh: baseRule.rightsHolderZh,
+    coverageScopeZh: baseRule.coverageScopeZh,
+    platformsZh: baseRule.platformsZh,
+    shortLabelZh: baseRule.shortLabelZh,
+    fullLabelZh: baseRule.platformsZh.join("、"),
+    disclaimerZh: baseRule.disclaimerZh,
+    verifiedLevel: baseRule.verifiedLevel,
+    sourceUrl: baseRule.sourceUrl,
+    verifiedAt: baseRule.verifiedAt,
     isOverride: false,
   };
 }

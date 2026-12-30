@@ -4,7 +4,7 @@ import path from "node:path";
 import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
-import { migrate, seed, site } from "../../scripts/mvp/local.mjs";
+import { localService, migrate, seed, site } from "../../scripts/mvp/local.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -30,14 +30,63 @@ after(async () => {
   await vite?.close();
 });
 
-test("Wave 3: Taiwan broadcast rule mapping, configurable overrides, and Asia/Taipei viewing slot badges", () => {
-  // Default league rules
-  const pl = broadcastMod.resolveTaiwanBroadcast({ competitionSlug: "premier-league" });
-  assert.match(pl.fullLabelZh, /愛爾達/);
-  assert.equal(pl.isOverride, false);
+test("Wave 3 (F-01..F-05): Verified 2026/27 Taiwan broadcast rules, metadata fields, overrides, and Asia/Taipei viewing slots", () => {
+  const ELTA_URL = "https://eltaott.tv/customer/announcement_content/51";
+  const DAZN_URL = "https://www.dazn.com/zh-TW/news";
 
+  // F-01: Premier League & Champions League -> ELTA.tv + MOD only (Hami Video excluded)
+  for (const slug of ["premier-league", "champions-league"]) {
+    const rule = broadcastMod.resolveTaiwanBroadcast({ competitionSlug: slug });
+    assert.equal(rule.season, "2026/27", slug);
+    assert.equal(rule.verifiedLevel, "primary_rights", slug);
+    assert.equal(rule.sourceUrl, ELTA_URL, slug);
+    assert.equal(rule.verifiedAt, "2026-12-31", slug);
+    assert.ok(rule.rightsHolderZh.includes("愛爾達"), slug);
+    assert.ok(rule.coverageScopeZh.includes("Hami Video 無授權播出"), slug);
+    assert.deepEqual(rule.platformsZh, ["愛爾達體育台（ELTA.tv）", "中華電信 MOD"], slug);
+    assert.equal(rule.isOverride, false);
+  }
+
+  // F-02: LaLiga -> DAZN Taiwan exclusive (NO ELTA!)
   const laliga = broadcastMod.resolveTaiwanBroadcast({ competitionSlug: "laliga" });
-  assert.match(laliga.fullLabelZh, /DAZN/);
+  assert.equal(laliga.season, "2026/27");
+  assert.equal(laliga.verifiedLevel, "primary_rights");
+  assert.equal(laliga.sourceUrl, DAZN_URL);
+  assert.equal(laliga.verifiedAt, "2026-12-31");
+  assert.deepEqual(laliga.platformsZh, ["DAZN Taiwan"]);
+  assert.doesNotMatch(laliga.fullLabelZh, /愛爾達/);
+  assert.match(laliga.coverageScopeZh, /380/);
+
+  // F-03 & F-04: Bundesliga, Serie A, Ligue 1, Europa League, Conference League, Nations League -> ELTA + MOD + Hami (NO DAZN, NO UEFA.tv)
+  for (const slug of [
+    "bundesliga",
+    "serie-a",
+    "ligue-1",
+    "europa-league",
+    "conference-league",
+    "nations-league",
+  ]) {
+    const rule = broadcastMod.resolveTaiwanBroadcast({ competitionSlug: slug });
+    assert.equal(rule.season, "2026/27", slug);
+    assert.equal(rule.verifiedLevel, "primary_rights", slug);
+    assert.equal(rule.sourceUrl, ELTA_URL, slug);
+    assert.equal(rule.verifiedAt, "2026-12-31", slug);
+    assert.deepEqual(
+      rule.platformsZh,
+      ["愛爾達體育台（ELTA.tv）", "中華電信 MOD", "Hami Video（精選場次）"],
+      slug,
+    );
+    assert.doesNotMatch(rule.fullLabelZh, /DAZN|UEFA\.tv/i, slug);
+  }
+
+  // F-05: Unverified international tournaments -> announcement_pending, null sourceUrl/verifiedAt
+  for (const slug of ["euro", "copa-america", "asian-cup", "world-cup-qualifiers"]) {
+    const rule = broadcastMod.resolveTaiwanBroadcast({ competitionSlug: slug });
+    assert.equal(rule.verifiedLevel, "announcement_pending", slug);
+    assert.equal(rule.sourceUrl, null, slug);
+    assert.equal(rule.verifiedAt, null, slug);
+    assert.match(rule.fullLabelZh, /依當屆台灣官方轉播公告為準/, slug);
+  }
 
   // Override precedence: fixtureId > competitionSlug > default rule
   const overrides = broadcastMod.parseBroadcastOverridesJson(
@@ -50,8 +99,8 @@ test("Wave 3: Taiwan broadcast rule mapping, configurable overrides, and Asia/Ta
       },
       byFixtureId: {
         fix_clasico: {
-          platformsZh: ["愛爾達體育 1 台", "中華電信 MOD"],
-          shortLabelZh: "愛爾達 1 台",
+          platformsZh: ["DAZN Taiwan 1 台"],
+          shortLabelZh: "DAZN 1 台",
           disclaimerZh: "國家德比特約轉播",
         },
       },
@@ -70,36 +119,32 @@ test("Wave 3: Taiwan broadcast rule mapping, configurable overrides, and Asia/Ta
     overrides,
   );
   assert.equal(fixOverride.isOverride, true);
-  assert.equal(fixOverride.shortLabelZh, "愛爾達 1 台");
+  assert.equal(fixOverride.shortLabelZh, "DAZN 1 台");
   assert.equal(fixOverride.disclaimerZh, "國家德比特約轉播");
 
   // Malformed JSON fails closed cleanly
   assert.deepEqual(broadcastMod.parseBroadcastOverridesJson("{broken"), {});
 
   // Viewing slot classification in Asia/Taipei (UTC+8)
-  // 12:30Z = 20:30 Taipei -> prime
   assert.equal(
     broadcastMod.classifyTaipeiViewingSlot("2026-12-26T12:30:00.000Z").kind,
     "prime",
   );
-  // 15:30Z = 23:30 Taipei -> late_night
   assert.equal(
     broadcastMod.classifyTaipeiViewingSlot("2026-12-26T15:30:00.000Z").kind,
     "late_night",
   );
-  // 19:45Z = 03:45 Taipei -> overnight
   assert.equal(
     broadcastMod.classifyTaipeiViewingSlot("2026-12-26T19:45:00.000Z").kind,
     "overnight",
   );
-  // 04:00Z = 12:00 Taipei -> daytime
   assert.equal(
     broadcastMod.classifyTaipeiViewingSlot("2026-12-26T04:00:00.000Z").kind,
     "daytime",
   );
 });
 
-test("Wave 3: Editorial guides enforce draft/published isolation and safe structured Markdown parsing", () => {
+test("Wave 3 (F-06..F-07): Editorial guides enforce draft/published isolation, safe Markdown parsing, and verified 2026/27 facts", () => {
   const published = guidesMod.listPublishedGuides();
   assert.ok(published.length >= 3);
   assert.ok(published.every((g) => g.status === "published"));
@@ -123,6 +168,26 @@ test("Wave 3: Editorial guides enforce draft/published isolation and safe struct
   assert.ok(blocks.some((b) => b.type === "ul"));
   assert.ok(blocks.some((b) => b.type === "quote"));
   assert.ok(blocks.some((b) => b.type === "p"));
+
+  // F-06: Focus match preview guide accurately states both Bundesliga and Ligue 1 are 18-team, 34-round leagues
+  const previewGuide = guidesMod.getPublishedGuideBySlug("focus-match-preview-checklist");
+  assert.ok(previewGuide);
+  assert.match(previewGuide.markdownBody, /德甲與法甲皆採 18 隊、34 輪/);
+  assert.match(previewGuide.markdownBody, /英超、西甲與義甲採 20 隊、38 輪/);
+
+  // F-07: Broadcast guide accurately aligns with 2026/27 rights (DAZN exclusive LaLiga, no Hami for PL/CL, Hami精選 for BL1/SA/FL1/EL/UECL)
+  const broadcastGuide = guidesMod.getPublishedGuideBySlug("taiwan-legal-broadcast-guide");
+  assert.ok(broadcastGuide);
+  const broadcastText = [
+    broadcastGuide.subtitle,
+    broadcastGuide.summary,
+    ...broadcastGuide.keyTakeaways,
+    broadcastGuide.markdownBody,
+  ].join("\n");
+  assert.match(broadcastText, /DAZN Taiwan 全台獨家/);
+  assert.match(broadcastText, /Hami Video 無授權播出/);
+  assert.match(broadcastText, /德甲、義甲、法甲、歐霸、歐會/);
+  assert.doesNotMatch(broadcastText, /UEFA\.tv/i);
 });
 
 test("Wave 3: SportsEvent JSON-LD and NewsArticle JSON-LD emit valid Schema.org structures", () => {
@@ -280,7 +345,101 @@ test("Wave 3: v1.3-full feature flag smoothly enables /guides + sitemap + Sports
     assert.doesNotMatch(v11HomeHtml, /href="\/transfer-news/);
     const v11Sitemap = await (await v11App.dispatch(new URL("/sitemap.xml", v11App.url))).text();
     assert.doesNotMatch(v11Sitemap, /\/guides/);
+    assert.doesNotMatch(v11Sitemap, /\/transfer-news/, "P1-03: v1.1-matches sitemap must NOT include /transfer-news");
   } finally {
     await v11App.close();
   }
+
+  // 3. P1-03: Verify v1.2-news mode sitemap includes /transfer-news and excludes /guides;
+  //    and P0 mode sitemap includes /transfer-news (matching production-entry p0Pages) and excludes /guides
+  const v12App = await site(
+    {
+      MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
+      MVP_RELEASE_MODE: "v1.2-news",
+      MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
+      MVP_NEWS_READ: "multi-source",
+      MVP_NEWS_INTEL_INGEST: "off",
+    },
+    pkgDir,
+    persistDir,
+  );
+  try {
+    const v12Sitemap = await (await v12App.dispatch(new URL("/sitemap.xml", v12App.url))).text();
+    assert.match(v12Sitemap, /\/transfer-news</);
+    assert.doesNotMatch(v12Sitemap, /\/guides/);
+    assert.equal((await v12App.dispatch(new URL("/guides", v12App.url))).status, 404);
+  } finally {
+    await v12App.close();
+  }
+
+  const p0App = await site(
+    {
+      MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
+      MVP_RELEASE_MODE: "p0",
+      MVP_MATCHES_READ: "off",
+      MVP_MATCHES_SYNC: "off",
+      MVP_NEWS_READ: "off",
+      MVP_NEWS_INTEL_INGEST: "off",
+    },
+    pkgDir,
+    persistDir,
+  );
+  try {
+    const p0Sitemap = await (await p0App.dispatch(new URL("/sitemap.xml", p0App.url))).text();
+    assert.match(p0Sitemap, /\/transfer-news</);
+    assert.doesNotMatch(p0Sitemap, /\/guides/);
+    assert.equal((await p0App.dispatch(new URL("/guides", p0App.url))).status, 404);
+  } finally {
+    await p0App.close();
+  }
+
+  // 4. Direct unit matrix check for P1-03 + P1-01 fail-closed in buildSitemapEntries
+  const dbMod = await localService("db/index.ts");
+  const sitemapMod = await localService("app/sitemap.ts");
+  const urlsFor = async (reads) =>
+    (await sitemapMod.buildSitemapEntries(reads, true)).map((entry) => new URL(entry.url).pathname);
+
+  const closedUrls = await urlsFor(dbMod.CLOSED_DEPLOYED_READS);
+  assert.equal(closedUrls.includes("/matches"), true, "fail-closed sitemap keeps core static routes");
+  assert.equal(closedUrls.includes("/transfer-news"), false, "fail-closed sitemap must omit /transfer-news");
+  assert.equal(closedUrls.includes("/guides"), false, "fail-closed sitemap must omit /guides");
+
+  const v11Urls = await urlsFor(
+    dbMod.resolveDeployedReadsFromEnv({
+      MVP_STAGE: "production",
+      MVP_RELEASE_MODE: "v1.1-matches",
+      MVP_MATCHES_READ: "enabled",
+      MVP_NEWS_READ: "off",
+    }),
+  );
+  assert.equal(v11Urls.includes("/transfer-news"), false);
+  assert.equal(v11Urls.includes("/guides"), false);
+
+  const v12NewsOffUrls = await urlsFor(
+    dbMod.resolveDeployedReadsFromEnv({
+      MVP_STAGE: "production",
+      MVP_RELEASE_MODE: "v1.2-news",
+      MVP_MATCHES_READ: "enabled",
+      MVP_NEWS_READ: "off",
+    }),
+  );
+  assert.equal(v12NewsOffUrls.includes("/transfer-news"), false);
+  assert.equal(v12NewsOffUrls.includes("/guides"), false);
+
+  const v13Urls = await urlsFor(
+    dbMod.resolveDeployedReadsFromEnv({
+      MVP_STAGE: "production",
+      MVP_RELEASE_MODE: "v1.3-full",
+      MVP_MATCHES_READ: "enabled",
+      MVP_NEWS_READ: "multi-source",
+      MVP_GUIDES_ENABLED: "enabled",
+    }),
+  );
+  assert.equal(v13Urls.includes("/transfer-news"), true);
+  assert.equal(v13Urls.includes("/guides"), true);
+  assert.equal(v13Urls.includes("/guides/taiwan-late-night-football-guide"), true);
+  assert.equal(v13Urls.includes("/guides/internal-draft-preview-not-public"), false);
 });

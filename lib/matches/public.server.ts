@@ -109,8 +109,9 @@ async function isProductionProviderStillAuthorized(
 ): Promise<boolean> {
   const freshReads = await deployedReads();
   if (
-    freshReads &&
-    (!freshReads.matches || !freshReads.allowedMatchProviders.includes(provider))
+    freshReads.isFailClosed ||
+    !freshReads.matches ||
+    !freshReads.allowedMatchProviders.includes(provider)
   ) {
     return false;
   }
@@ -136,10 +137,10 @@ export async function listUpcomingFixtures(
 ): Promise<UpcomingFixtureResult> {
   try {
     const reads = await deployedReads();
-    if (reads && !reads.matches) {
+    if (reads.isFailClosed || !reads.matches) {
       return disabledUpcomingResult(true);
     }
-    if (reads && reads.allowedMatchProviders.length === 0) {
+    if (reads.allowedMatchProviders.length === 0) {
       return disabledUpcomingResult(false);
     }
     const database = await getD1();
@@ -332,10 +333,10 @@ export async function listAllUpcomingFixtures(
 ): Promise<AllUpcomingFixturesResult> {
   try {
     const reads = await deployedReads();
-    if (reads && !reads.matches) {
+    if (reads.isFailClosed || !reads.matches) {
       return disabledOverviewResult(true);
     }
-    if (reads && reads.allowedMatchProviders.length === 0) {
+    if (reads.allowedMatchProviders.length === 0) {
       return disabledOverviewResult(false);
     }
     const database = await getD1();
@@ -501,10 +502,10 @@ export async function listSyncedTeams(
 ): Promise<{ teams: PublicTeamSummary[]; readState: MatchReadState; unavailable: boolean }> {
   try {
     const reads = await deployedReads();
-    if (reads && !reads.matches) {
+    if (reads.isFailClosed || !reads.matches) {
       return { teams: [], readState: "disabled", unavailable: true };
     }
-    if (reads && reads.allowedMatchProviders.length === 0) {
+    if (reads.allowedMatchProviders.length === 0) {
       return { teams: [], readState: "disabled", unavailable: false };
     }
     const database = await getD1();

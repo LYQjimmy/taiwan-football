@@ -360,3 +360,93 @@ test("Wave 2: RelatedNewsSlot hides cleanly in v1.1-matches (zero 404 links) and
     await v11App.close();
   }
 });
+
+test("Wave 2 (P1-01): Flag evaluation & news readers fail closed on production/runtime errors without touching D1", async () => {
+  const dbMod = await localService("db/index.ts");
+  const newsPubMod = await localService("lib/news/public.server.ts");
+
+  // 1. Throwing env loader in Worker runtime -> strictly CLOSED_DEPLOYED_READS
+  const workerThrow = await dbMod.evaluateDeployedReads({
+    isWorkerRuntime: true,
+    isNodeRuntime: false,
+    loadEnv: async () => {
+      throw new Error("env_binding_unavailable");
+    },
+  });
+  assert.equal(workerThrow.isFailClosed, true);
+  assert.equal(workerThrow.news, false);
+  assert.equal(workerThrow.newsMode, "off");
+  assert.equal(workerThrow.matches, false);
+  assert.equal(workerThrow.guides, false);
+  assert.deepEqual(workerThrow.allowedMatchProviders, []);
+
+  // 2. Missing/null env even in non-worker runtime -> strictly CLOSED_DEPLOYED_READS
+  const nullEnv = await dbMod.evaluateDeployedReads({
+    isWorkerRuntime: false,
+    isNodeRuntime: true,
+    loadEnv: async () => null,
+  });
+  assert.equal(nullEnv.isFailClosed, true);
+  assert.equal(nullEnv.news, false);
+  assert.equal(nullEnv.guides, false);
+  assert.equal(nullEnv.matches, false);
+
+  // 3. MVP_STAGE=production with missing cloudflare:workers -> strictly CLOSED_DEPLOYED_READS (never fail-open!)
+  const prodMissing = await dbMod.evaluateDeployedReads({
+    isWorkerRuntime: false,
+    isNodeRuntime: true,
+    processEnv: { MVP_STAGE: "production", MVP_GUIDES_ENABLED: "enabled", MVP_NEWS_READ: "multi-source" },
+    loadEnv: async () => {
+      const err = new Error("Only URLs with a scheme in: file, data, and node are supported");
+      err.code = "ERR_UNSUPPORTED_ESM_URL_SCHEME";
+      throw err;
+    },
+  });
+  assert.equal(prodMissing.isFailClosed, true);
+  assert.equal(prodMissing.news, false);
+  assert.equal(prodMissing.guides, false);
+  assert.equal(prodMissing.matches, false);
+
+  // 4. Nav & sitemap helpers strictly return false on CLOSED_DEPLOYED_READS
+  assert.equal(await dbMod.isPublicNewsNavEnabled(workerThrow), false);
+  assert.equal(await dbMod.isPublicGuidesNavEnabled(workerThrow), false);
+  assert.equal(await dbMod.isPublicNewsSitemapEnabled(workerThrow), false);
+
+  // 5. News public readers MUST return empty/null WITHOUT calling db.prepare() when flags fail closed or news=off
+  let d1Calls = 0;
+  const spyDb = {
+    prepare() {
+      d1Calls += 1;
+      throw new Error("D1 must never be queried when fail-closed or news is disabled");
+    },
+  };
+  const listedClosed = await newsPubMod.listPublishedNewsWithIntelligence(
+    { readsOverride: workerThrow },
+    spyDb,
+  );
+  assert.deepEqual(listedClosed.articles, []);
+  assert.equal(d1Calls, 0);
+
+  const detailClosed = await newsPubMod.getPublishedNewsArticleWithIntelligence(
+    "00000000-0000-4000-8000-000000000001",
+    spyDb,
+    Date.now(),
+    workerThrow,
+  );
+  assert.equal(detailClosed, null);
+  assert.equal(d1Calls, 0);
+
+  // 6. Explicit MVP_NEWS_READ=off also skips D1 completely
+  const newsOff = dbMod.resolveDeployedReadsFromEnv({
+    MVP_STAGE: "production",
+    MVP_RELEASE_MODE: "v1.1-matches",
+    MVP_MATCHES_READ: "enabled",
+    MVP_NEWS_READ: "off",
+  });
+  const listedOff = await newsPubMod.listPublishedNewsWithIntelligence(
+    { readsOverride: newsOff },
+    spyDb,
+  );
+  assert.deepEqual(listedOff.articles, []);
+  assert.equal(d1Calls, 0);
+});

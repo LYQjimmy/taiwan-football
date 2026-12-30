@@ -1,5 +1,9 @@
 import type { MetadataRoute } from "next";
-import { isPublicGuidesNavEnabled } from "../db";
+import {
+  isPublicGuidesNavEnabled,
+  isPublicNewsSitemapEnabled,
+  type DeployedReads,
+} from "../db";
 import { listPublishedGuides } from "../lib/editorial/guides";
 import {
   absoluteUrl,
@@ -7,16 +11,29 @@ import {
   isIndexableEnvironment,
 } from "../lib/seo";
 
-export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
-  if (!isIndexableEnvironment()) {
+export async function buildSitemapEntries(
+  readsOverride?: DeployedReads,
+  indexable: boolean = isIndexableEnvironment(),
+): Promise<MetadataRoute.Sitemap> {
+  if (!indexable) {
     return [];
   }
 
   const fallback: MetadataRoute.Sitemap = [{ url: absoluteUrl("/") }];
 
   try {
-    const guidesEnabled = await isPublicGuidesNavEnabled();
-    const routes: string[] = [...INDEXABLE_ROUTES];
+    const [newsEnabled, guidesEnabled] = await Promise.all([
+      isPublicNewsSitemapEnabled(readsOverride),
+      isPublicGuidesNavEnabled(readsOverride),
+    ]);
+
+    const routes: string[] = [];
+    for (const route of INDEXABLE_ROUTES) {
+      if (route === "/about" && newsEnabled) {
+        routes.push("/transfer-news");
+      }
+      routes.push(route);
+    }
     if (guidesEnabled) {
       routes.push("/guides");
       for (const guide of listPublishedGuides()) {
@@ -42,4 +59,8 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   } catch {
     return fallback;
   }
+}
+
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  return buildSitemapEntries();
 }

@@ -168,7 +168,7 @@ test("Wave 1: Single-team season/range .ics export preserves Asia/Taipei cross-d
   );
 });
 
-test("Wave 1: PWA manifest and static-only service worker preserve no-store and SSR/RSC safety", async () => {
+test("Wave 1: PWA manifest and P1-02 hardened service worker enforce precache headers, _rsc bypass, MIME checks, and network-first unhashed assets", async () => {
   const manifestRaw = await readFile(
     path.resolve(root, "public/manifest.webmanifest"),
     "utf8",
@@ -180,14 +180,170 @@ test("Wave 1: PWA manifest and static-only service worker preserve no-store and 
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 1);
   assert.ok(manifest.icons.some((icon) => icon.src === "/pwa-icon.svg"));
 
-  const swSource = await readFile(path.resolve(root, "lib/pwa/service-worker.ts"), "utf8");
-  assert.match(swSource, /NEVER_CACHE_RE/);
-  assert.match(swSource, /no-store/);
-  assert.match(swSource, /private/);
-  assert.match(swSource, /rsc/);
-  assert.match(swSource, /request\.mode === "navigate"/);
-  // Offline fallback response itself must remain private, no-store
+  const swMod = await vite.ssrLoadModule("/lib/pwa/service-worker.ts");
+  const swSource = swMod.SERVICE_WORKER_SOURCE;
+  assert.doesNotMatch(swSource, /cache\.addAll\(/, "must not blindly call cache.addAll without header/MIME checks");
+  assert.match(swSource, /searchParams\.has\("_rsc"\)/);
+  assert.match(swSource, /FORBIDDEN_CONTENT_TYPES/);
+  assert.match(swSource, /MUTABLE_STATIC_ASSET_RE/);
+  assert.match(swSource, /IMMUTABLE_HASHED_ASSET_RE/);
   assert.match(swSource, /"Cache-Control":\s*"private, no-store"/);
+
+  // Execute the actual SERVICE_WORKER_SOURCE inside an in-memory ServiceWorker mock harness
+  const listeners = new Map();
+  const stores = new Map([["tf-static-v1", new Map([["/old", new Response("stale")]] )]]);
+  const makeCache = (name) => {
+    if (!stores.has(name)) stores.set(name, new Map());
+    const map = stores.get(name);
+    const keyOf = (req) => (typeof req === "string" ? req : new URL(req.url).pathname);
+    return {
+      put: async (req, res) => { map.set(keyOf(req), res); },
+      match: async (req) => map.get(keyOf(req)),
+      delete: async (req) => map.delete(keyOf(req)),
+    };
+  };
+  const cachesMock = {
+    open: async (name) => makeCache(name),
+    keys: async () => [...stores.keys()],
+    delete: async (name) => stores.delete(name),
+    match: async (req) => {
+      for (const name of stores.keys()) {
+        const hit = await makeCache(name).match(req);
+        if (hit) return hit;
+      }
+      return undefined;
+    },
+  };
+  let mockFetchHandler = async () => new Response("missing", { status: 404 });
+  const mockSelf = {
+    location: { origin: PRODUCTION_URL },
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    skipWaiting: async () => undefined,
+    clients: { claim: async () => undefined },
+  };
+  const runner = new Function("self", "caches", "fetch", "Response", "URL", swSource);
+  runner(mockSelf, cachesMock, (req, init) => mockFetchHandler(req, init), Response, URL);
+
+  // 1. Install precache checks no-store/private & Content-Type (skips unsafe responses)
+  mockFetchHandler = async (input) => {
+    const p = typeof input === "string" ? input : new URL(input.url).pathname;
+    if (p === "/favicon.svg") {
+      return new Response("<svg/>", {
+        status: 200,
+        headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=3600" },
+      });
+    }
+    if (p === "/pwa-icon.svg") {
+      // Must NOT be cached because Cache-Control has no-store
+      return new Response("<svg/>", {
+        status: 200,
+        headers: { "Content-Type": "image/svg+xml", "Cache-Control": "private, no-store" },
+      });
+    }
+    if (p === "/manifest.webmanifest") {
+      // Must NOT be cached when returning text/html error page
+      return new Response("<html>error</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  const installWaits = [];
+  listeners.get("install")({ waitUntil: (p) => installWaits.push(p) });
+  await Promise.all(installWaits);
+  const v2Store = stores.get("tf-static-v2");
+  assert.ok(v2Store.has("/favicon.svg"), "valid 200 static svg should be precached");
+  assert.equal(v2Store.has("/pwa-icon.svg"), false, "no-store asset must NOT be precached");
+  assert.equal(v2Store.has("/manifest.webmanifest"), false, "text/html response must NOT be precached");
+
+  // Activate cleans up stale cache version tf-static-v1
+  const activateWaits = [];
+  listeners.get("activate")({ waitUntil: (p) => activateWaits.push(p) });
+  await Promise.all(activateWaits);
+  assert.equal(stores.has("tf-static-v1"), false, "activate must remove stale cache versions");
+
+  // Helper to dispatch fetch event to SW
+  const dispatchSwFetch = async (urlStr, { method = "GET", mode = "cors", headers = {} } = {}) => {
+    let responded = null;
+    const req = {
+      url: urlStr,
+      method,
+      mode,
+      headers: new Headers(headers),
+    };
+    listeners.get("fetch")({
+      request: req,
+      respondWith: (promise) => { responded = promise; },
+    });
+    return responded ? { intercepted: true, response: await responded } : { intercepted: false, response: null };
+  };
+
+  // 2. Explicit bypass for ?_rsc=, RSC: 1 header, .rsc, /api/*, /admin*
+  for (const bypassUrl of [
+    `${PRODUCTION_URL}/matches?_rsc=1a2b3c`,
+    `${PRODUCTION_URL}/_next/static/chunk.js?_rsc=xyz`,
+    `${PRODUCTION_URL}/matches.rsc`,
+    `${PRODUCTION_URL}/api/matches`,
+    `${PRODUCTION_URL}/admin`,
+  ]) {
+    const res = await dispatchSwFetch(bypassUrl);
+    assert.equal(res.intercepted, false, `SW must bypass ${bypassUrl}`);
+  }
+  const rscHeaderRes = await dispatchSwFetch(`${PRODUCTION_URL}/_next/static/chunk.js`, {
+    headers: { rsc: "1" },
+  });
+  assert.equal(rscHeaderRes.intercepted, false, "SW must bypass RSC: 1 header");
+
+  // 3. Content-Type validation: hashed static path returning text/html or text/x-component MUST NOT be cached
+  mockFetchHandler = async () =>
+    new Response("<html>404</html>", {
+      status: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  const htmlOnStatic = await dispatchSwFetch(`${PRODUCTION_URL}/_next/static/fake-html.js`);
+  assert.equal(htmlOnStatic.intercepted, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(v2Store.has("/_next/static/fake-html.js"), false, "text/html on static path must never be cached");
+
+  mockFetchHandler = async () =>
+    new Response("console.log('ok');", {
+      status: 200,
+      headers: { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "public, max-age=31536000, immutable" },
+    });
+  const validJs = await dispatchSwFetch(`${PRODUCTION_URL}/_next/static/valid-chunk.js`);
+  assert.equal(validJs.intercepted, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(v2Store.has("/_next/static/valid-chunk.js"), true, "valid immutable JS chunk should be cached");
+
+  // 4. Unhashed static asset (/manifest.webmanifest): network-first + deletes stale cache when upstream switches to no-store
+  mockFetchHandler = async () =>
+    new Response('{"v":1}', {
+      status: 200,
+      headers: { "Content-Type": "application/manifest+json; charset=utf-8", "Cache-Control": "public, max-age=60" },
+    });
+  const m1 = await dispatchSwFetch(`${PRODUCTION_URL}/manifest.webmanifest`);
+  assert.equal(await m1.response.text(), '{"v":1}');
+  assert.equal(v2Store.has("/manifest.webmanifest"), true);
+
+  // Upstream updates manifest -> network-first returns v2 immediately (no permanent stale lock)
+  mockFetchHandler = async () =>
+    new Response('{"v":2}', {
+      status: 200,
+      headers: { "Content-Type": "application/manifest+json; charset=utf-8", "Cache-Control": "public, max-age=60" },
+    });
+  const m2 = await dispatchSwFetch(`${PRODUCTION_URL}/manifest.webmanifest`);
+  assert.equal(await m2.response.text(), '{"v":2}');
+
+  // Upstream revokes cacheability with private, no-store -> stale cache entry MUST be deleted!
+  mockFetchHandler = async () =>
+    new Response('{"v":3}', {
+      status: 200,
+      headers: { "Content-Type": "application/manifest+json; charset=utf-8", "Cache-Control": "private, no-store" },
+    });
+  const m3 = await dispatchSwFetch(`${PRODUCTION_URL}/manifest.webmanifest`);
+  assert.equal(await m3.response.text(), '{"v":3}');
+  assert.equal(v2Store.has("/manifest.webmanifest"), false, "no-store response must purge stale cached unhashed asset");
 });
 
 test("Wave 1: production-entry serves PWA manifest and sw.js cleanly while preserving fail-closed and no-store rules", async (t) => {

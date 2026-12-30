@@ -18,7 +18,6 @@ export const INDEXABLE_ROUTES = [
   "/leagues",
   "/matches",
   ...COMPETITIONS.map((competition) => `/matches/${competition.slug}`),
-  "/transfer-news",
   "/about",
 ] as const;
 

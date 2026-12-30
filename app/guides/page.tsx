@@ -63,7 +63,7 @@ export default async function GuidesIndexPage({
   searchParams: Promise<SearchParams>;
 }) {
   const reads = await deployedReads();
-  if (reads && !reads.guides) {
+  if (reads.isFailClosed || !reads.guides) {
     notFound();
   }
 

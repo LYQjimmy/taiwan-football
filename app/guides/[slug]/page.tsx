@@ -32,7 +32,7 @@ export function generateStaticParams() {
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const reads = await deployedReads();
-  if (reads && !reads.guides) {
+  if (reads.isFailClosed || !reads.guides) {
     return { title: "頁面不存在", robots: getRobotsMetadata(false) };
   }
   const { slug } = await params;
@@ -68,7 +68,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default async function GuideDetailPage({ params }: Props) {
   const reads = await deployedReads();
-  if (reads && !reads.guides) {
+  if (reads.isFailClosed || !reads.guides) {
     notFound();
   }
   const { slug } = await params;
