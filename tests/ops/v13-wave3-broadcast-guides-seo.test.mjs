@@ -134,27 +134,51 @@ test("Wave 3 (F-01..F-05 + R1): Verified 2026/27 Taiwan broadcast rules, metadat
   assert.equal(fixOverride.sourceUrl, null);
   assert.equal(fixOverride.verifiedAt, null);
 
+  // DQ-R3: Confirm verified ELTA and DAZN 2026/27 primary URLs pass strict validation
+  assert.equal(broadcastMod.isValidStrictHttpsUrl(ELTA_URL), true);
+  assert.equal(broadcastMod.isValidStrictHttpsUrl(DAZN_URL), true);
+
   // Override WITH its own valid HTTPS sourceUrl & real YYYY-MM-DD verifiedAt preserves its own evidence
   const evidencedOverrides = broadcastMod.parseBroadcastOverridesJson(
     JSON.stringify({
       byFixtureId: {
-        fix_verified: {
-          platformsZh: ["DAZN Taiwan 1 台"],
-          shortLabelZh: "DAZN 1 台",
+        fix_verified_elta: {
+          platformsZh: ["愛爾達體育台（ELTA.tv）"],
+          shortLabelZh: "愛爾達",
           sourceUrl: ELTA_URL,
           verifiedAt: "2026-12-31",
         },
+        fix_verified_dazn: {
+          platformsZh: ["DAZN Taiwan 1 台"],
+          shortLabelZh: "DAZN 1 台",
+          sourceUrl: DAZN_URL,
+          verifiedAt: "2026-12-31",
+        },
+        // Invalid dates paired with a VALID URL
         fix_bad_feb30: {
           platformsZh: ["DAZN Taiwan 1 台"],
           shortLabelZh: "DAZN 1 台",
-          sourceUrl: "https://example.com",
+          sourceUrl: "https://example.com/announcement",
           verifiedAt: "2026-02-30",
         },
         fix_bad_9999: {
           platformsZh: ["DAZN Taiwan 1 台"],
           shortLabelZh: "DAZN 1 台",
-          sourceUrl: "https://example.com",
+          sourceUrl: "https://example.com/announcement",
           verifiedAt: "2026-99-99",
+        },
+        fix_bad_apr31: {
+          platformsZh: ["DAZN Taiwan 1 台"],
+          shortLabelZh: "DAZN 1 台",
+          sourceUrl: "https://example.com/announcement",
+          verifiedAt: "2026-04-31",
+        },
+        // Invalid URLs paired with a VALID date "2026-12-31"
+        fix_bad_triple_slash: {
+          platformsZh: ["DAZN Taiwan 1 台"],
+          shortLabelZh: "DAZN 1 台",
+          sourceUrl: "https:///path",
+          verifiedAt: "2026-12-31",
         },
         fix_bad_empty_host: {
           platformsZh: ["DAZN Taiwan 1 台"],
@@ -162,23 +186,45 @@ test("Wave 3 (F-01..F-05 + R1): Verified 2026/27 Taiwan broadcast rules, metadat
           sourceUrl: "https://",
           verifiedAt: "2026-12-31",
         },
+        fix_bad_single_label: {
+          platformsZh: ["DAZN Taiwan 1 台"],
+          shortLabelZh: "DAZN 1 台",
+          sourceUrl: "https://path-only",
+          verifiedAt: "2026-12-31",
+        },
+        fix_bad_http_scheme: {
+          platformsZh: ["DAZN Taiwan 1 台"],
+          shortLabelZh: "DAZN 1 台",
+          sourceUrl: "http://example.com",
+          verifiedAt: "2026-12-31",
+        },
       },
     }),
   );
-  const verifiedOverride = broadcastMod.resolveTaiwanBroadcast(
-    { competitionSlug: "laliga", fixtureId: "fix_verified" },
-    evidencedOverrides,
-  );
-  assert.equal(verifiedOverride.isOverride, true);
-  assert.equal(verifiedOverride.verifiedLevel, "primary_rights");
-  assert.equal(verifiedOverride.sourceUrl, ELTA_URL);
-  assert.equal(verifiedOverride.verifiedAt, "2026-12-31");
 
-  // DQ-R2: Invalid calendar dates & malformed HTTPS URLs MUST downgrade to unverified_override with BOTH sourceUrl & verifiedAt = null
+  for (const [label, fixtureId, expectedUrl] of [
+    ["ELTA announcement URL", "fix_verified_elta", ELTA_URL],
+    ["DAZN 2026/27 LaLiga URL", "fix_verified_dazn", DAZN_URL],
+  ]) {
+    const verifiedOverride = broadcastMod.resolveTaiwanBroadcast(
+      { competitionSlug: "laliga", fixtureId },
+      evidencedOverrides,
+    );
+    assert.equal(verifiedOverride.isOverride, true, label);
+    assert.equal(verifiedOverride.verifiedLevel, "primary_rights", label);
+    assert.equal(verifiedOverride.sourceUrl, expectedUrl, label);
+    assert.equal(verifiedOverride.verifiedAt, "2026-12-31", label);
+  }
+
+  // DQ-R2 & DQ-R3: Decoupled invalid-date and invalid-URL cases via JSON parser MUST downgrade to unverified_override with BOTH sourceUrl & verifiedAt = null
   for (const [label, fixtureId] of [
-    ["non-existent date 2026-02-30", "fix_bad_feb30"],
-    ["out-of-range date 2026-99-99", "fix_bad_9999"],
-    ["empty-host URL https://", "fix_bad_empty_host"],
+    ["invalid date 2026-02-30 with valid URL", "fix_bad_feb30"],
+    ["invalid date 2026-99-99 with valid URL", "fix_bad_9999"],
+    ["invalid date 2026-04-31 with valid URL", "fix_bad_apr31"],
+    ["triple-slash URL https:///path with valid date", "fix_bad_triple_slash"],
+    ["empty-host URL https:// with valid date", "fix_bad_empty_host"],
+    ["single-label URL https://path-only with valid date", "fix_bad_single_label"],
+    ["non-HTTPS URL http://example.com with valid date", "fix_bad_http_scheme"],
   ]) {
     const resolved = broadcastMod.resolveTaiwanBroadcast(
       { competitionSlug: "laliga", fixtureId },
@@ -190,23 +236,60 @@ test("Wave 3 (F-01..F-05 + R1): Verified 2026/27 Taiwan broadcast rules, metadat
     assert.equal(resolved.verifiedAt, null, `${label}: verifiedAt must be null`);
   }
 
-  // Direct programmatic override (bypassing JSON parser) with invalid date/URL also fails closed
-  const directBad = broadcastMod.resolveTaiwanBroadcast(
-    { competitionSlug: "laliga", fixtureId: "fix_direct_bad" },
-    {
-      byFixtureId: {
-        fix_direct_bad: {
-          platformsZh: ["DAZN Taiwan"],
-          shortLabelZh: "DAZN",
-          sourceUrl: "https:///path-only",
-          verifiedAt: "2026-04-31",
+  // DQ-R3: Direct programmatic overrides (bypassing JSON parser) - decoupled invalid URLs paired with valid date "2026-12-31"
+  for (const badUrl of [
+    "https:///path",
+    "https:////path",
+    "https://",
+    "https://path-only",
+    "https://localhost",
+    "https://\\example.com",
+    "https://user:pass@example.com/news",
+    "http://example.com",
+    "https://.example.com/a",
+    "https://example.com./a",
+    "https://example..com/a",
+    " https://example.com/a",
+  ]) {
+    assert.equal(broadcastMod.isValidStrictHttpsUrl(badUrl), false, `must reject URL: ${badUrl}`);
+    const directBadUrl = broadcastMod.resolveTaiwanBroadcast(
+      { competitionSlug: "laliga", fixtureId: "fix_direct_bad_url" },
+      {
+        byFixtureId: {
+          fix_direct_bad_url: {
+            platformsZh: ["DAZN Taiwan"],
+            shortLabelZh: "DAZN",
+            sourceUrl: badUrl,
+            verifiedAt: "2026-12-31",
+          },
         },
       },
-    },
-  );
-  assert.equal(directBad.verifiedLevel, "unverified_override");
-  assert.equal(directBad.sourceUrl, null);
-  assert.equal(directBad.verifiedAt, null);
+    );
+    assert.equal(directBadUrl.verifiedLevel, "unverified_override", `direct bad URL: ${badUrl}`);
+    assert.equal(directBadUrl.sourceUrl, null, `direct bad URL sourceUrl: ${badUrl}`);
+    assert.equal(directBadUrl.verifiedAt, null, `direct bad URL verifiedAt: ${badUrl}`);
+  }
+
+  // DQ-R3: Direct programmatic overrides (bypassing JSON parser) - decoupled invalid dates paired with valid URL
+  for (const badDate of ["2026-02-30", "2026-99-99", "2026-04-31"]) {
+    assert.equal(broadcastMod.isValidStrictIsoDate(badDate), false, `must reject date: ${badDate}`);
+    const directBadDate = broadcastMod.resolveTaiwanBroadcast(
+      { competitionSlug: "laliga", fixtureId: "fix_direct_bad_date" },
+      {
+        byFixtureId: {
+          fix_direct_bad_date: {
+            platformsZh: ["DAZN Taiwan"],
+            shortLabelZh: "DAZN",
+            sourceUrl: "https://example.com/announcement",
+            verifiedAt: badDate,
+          },
+        },
+      },
+    );
+    assert.equal(directBadDate.verifiedLevel, "unverified_override", `direct bad date: ${badDate}`);
+    assert.equal(directBadDate.sourceUrl, null, `direct bad date sourceUrl: ${badDate}`);
+    assert.equal(directBadDate.verifiedAt, null, `direct bad date verifiedAt: ${badDate}`);
+  }
 
   // Malformed JSON fails closed cleanly
   assert.deepEqual(broadcastMod.parseBroadcastOverridesJson("{broken"), {});

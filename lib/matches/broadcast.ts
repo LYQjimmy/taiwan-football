@@ -273,22 +273,35 @@ const FALLBACK_BROADCAST: TaiwanBroadcastRule = {
   verifiedAt: null,
 };
 
-function isValidStrictHttpsUrl(raw: unknown): raw is string {
+const STRICT_HTTPS_RAW_RE = /^https:\/\/[^/?#@\\]+(?:[/?#]|$)/;
+
+export function isValidStrictHttpsUrl(raw: unknown): raw is string {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 512) {
     return false;
   }
   if (raw !== raw.trim() || /\s/.test(raw)) {
     return false;
   }
+  if (!STRICT_HTTPS_RAW_RE.test(raw)) {
+    return false;
+  }
   try {
     const parsed = new URL(raw);
-    return parsed.protocol === "https:" && parsed.hostname.length > 0;
+    return (
+      parsed.protocol === "https:" &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      parsed.hostname.includes(".") &&
+      !parsed.hostname.startsWith(".") &&
+      !parsed.hostname.endsWith(".") &&
+      !parsed.hostname.includes("..")
+    );
   } catch {
     return false;
   }
 }
 
-function isValidStrictIsoDate(raw: unknown): raw is string {
+export function isValidStrictIsoDate(raw: unknown): raw is string {
   if (typeof raw !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
     return false;
   }
