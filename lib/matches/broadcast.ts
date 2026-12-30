@@ -273,6 +273,38 @@ const FALLBACK_BROADCAST: TaiwanBroadcastRule = {
   verifiedAt: null,
 };
 
+function isValidStrictHttpsUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 512) {
+    return false;
+  }
+  if (raw !== raw.trim() || /\s/.test(raw)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isValidStrictIsoDate(raw: unknown): raw is string {
+  if (typeof raw !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return false;
+  }
+  const year = Number(raw.slice(0, 4));
+  const month = Number(raw.slice(5, 7));
+  const day = Number(raw.slice(8, 10));
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    !Number.isNaN(date.getTime()) &&
+    date.toISOString().slice(0, 10) === raw
+  );
+}
+
 function sanitizeOverrideEntry(raw: unknown): BroadcastOverrideEntry | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -301,14 +333,12 @@ function sanitizeOverrideEntry(raw: unknown): BroadcastOverrideEntry | null {
     typeof obj.coverageScopeZh === "string" && obj.coverageScopeZh.trim()
       ? obj.coverageScopeZh.trim().slice(0, 80)
       : undefined;
-  const sourceUrl =
-    typeof obj.sourceUrl === "string" && obj.sourceUrl.startsWith("https://")
-      ? obj.sourceUrl.trim().slice(0, 512)
-      : undefined;
-  const verifiedAt =
-    typeof obj.verifiedAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(obj.verifiedAt.trim())
-      ? obj.verifiedAt.trim()
-      : undefined;
+  const sourceUrl = isValidStrictHttpsUrl(obj.sourceUrl)
+    ? obj.sourceUrl
+    : undefined;
+  const verifiedAt = isValidStrictIsoDate(obj.verifiedAt)
+    ? obj.verifiedAt
+    : undefined;
   return {
     platformsZh,
     shortLabelZh,
@@ -360,12 +390,9 @@ function applyBroadcastOverride(
   override: BroadcastOverrideEntry,
   baseRule: TaiwanBroadcastRule,
 ): ResolvedTaiwanBroadcast {
-  const hasOwnEvidence = Boolean(
-    override.sourceUrl &&
-      override.sourceUrl.startsWith("https://") &&
-      override.verifiedAt &&
-      /^\d{4}-\d{2}-\d{2}$/.test(override.verifiedAt),
-  );
+  const hasOwnEvidence =
+    isValidStrictHttpsUrl(override.sourceUrl) &&
+    isValidStrictIsoDate(override.verifiedAt);
   return {
     season: override.season ?? baseRule.season,
     rightsHolderZh:

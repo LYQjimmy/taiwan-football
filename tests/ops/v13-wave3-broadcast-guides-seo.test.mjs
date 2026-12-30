@@ -134,15 +134,33 @@ test("Wave 3 (F-01..F-05 + R1): Verified 2026/27 Taiwan broadcast rules, metadat
   assert.equal(fixOverride.sourceUrl, null);
   assert.equal(fixOverride.verifiedAt, null);
 
-  // Override WITH its own valid HTTPS sourceUrl & YYYY-MM-DD verifiedAt preserves its own evidence
+  // Override WITH its own valid HTTPS sourceUrl & real YYYY-MM-DD verifiedAt preserves its own evidence
   const evidencedOverrides = broadcastMod.parseBroadcastOverridesJson(
     JSON.stringify({
       byFixtureId: {
         fix_verified: {
           platformsZh: ["DAZN Taiwan 1 台"],
           shortLabelZh: "DAZN 1 台",
-          sourceUrl: "https://www.dazn.com/zh-TW/news/verified-fixture",
-          verifiedAt: "2026-12-30",
+          sourceUrl: ELTA_URL,
+          verifiedAt: "2026-12-31",
+        },
+        fix_bad_feb30: {
+          platformsZh: ["DAZN Taiwan 1 台"],
+          shortLabelZh: "DAZN 1 台",
+          sourceUrl: "https://example.com",
+          verifiedAt: "2026-02-30",
+        },
+        fix_bad_9999: {
+          platformsZh: ["DAZN Taiwan 1 台"],
+          shortLabelZh: "DAZN 1 台",
+          sourceUrl: "https://example.com",
+          verifiedAt: "2026-99-99",
+        },
+        fix_bad_empty_host: {
+          platformsZh: ["DAZN Taiwan 1 台"],
+          shortLabelZh: "DAZN 1 台",
+          sourceUrl: "https://",
+          verifiedAt: "2026-12-31",
         },
       },
     }),
@@ -153,8 +171,42 @@ test("Wave 3 (F-01..F-05 + R1): Verified 2026/27 Taiwan broadcast rules, metadat
   );
   assert.equal(verifiedOverride.isOverride, true);
   assert.equal(verifiedOverride.verifiedLevel, "primary_rights");
-  assert.equal(verifiedOverride.sourceUrl, "https://www.dazn.com/zh-TW/news/verified-fixture");
-  assert.equal(verifiedOverride.verifiedAt, "2026-12-30");
+  assert.equal(verifiedOverride.sourceUrl, ELTA_URL);
+  assert.equal(verifiedOverride.verifiedAt, "2026-12-31");
+
+  // DQ-R2: Invalid calendar dates & malformed HTTPS URLs MUST downgrade to unverified_override with BOTH sourceUrl & verifiedAt = null
+  for (const [label, fixtureId] of [
+    ["non-existent date 2026-02-30", "fix_bad_feb30"],
+    ["out-of-range date 2026-99-99", "fix_bad_9999"],
+    ["empty-host URL https://", "fix_bad_empty_host"],
+  ]) {
+    const resolved = broadcastMod.resolveTaiwanBroadcast(
+      { competitionSlug: "laliga", fixtureId },
+      evidencedOverrides,
+    );
+    assert.equal(resolved.isOverride, true, label);
+    assert.equal(resolved.verifiedLevel, "unverified_override", label);
+    assert.equal(resolved.sourceUrl, null, `${label}: sourceUrl must be null`);
+    assert.equal(resolved.verifiedAt, null, `${label}: verifiedAt must be null`);
+  }
+
+  // Direct programmatic override (bypassing JSON parser) with invalid date/URL also fails closed
+  const directBad = broadcastMod.resolveTaiwanBroadcast(
+    { competitionSlug: "laliga", fixtureId: "fix_direct_bad" },
+    {
+      byFixtureId: {
+        fix_direct_bad: {
+          platformsZh: ["DAZN Taiwan"],
+          shortLabelZh: "DAZN",
+          sourceUrl: "https:///path-only",
+          verifiedAt: "2026-04-31",
+        },
+      },
+    },
+  );
+  assert.equal(directBad.verifiedLevel, "unverified_override");
+  assert.equal(directBad.sourceUrl, null);
+  assert.equal(directBad.verifiedAt, null);
 
   // Malformed JSON fails closed cleanly
   assert.deepEqual(broadcastMod.parseBroadcastOverridesJson("{broken"), {});
@@ -493,9 +545,12 @@ test("Wave 3: v1.3-full feature flag smoothly enables /guides + sitemap + Sports
   const v11Urls = await urlsFor(
     dbMod.resolveDeployedReadsFromEnv({
       MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
       MVP_RELEASE_MODE: "v1.1-matches",
       MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
       MVP_NEWS_READ: "off",
+      MVP_NEWS_INTEL_INGEST: "off",
     }),
   );
   assert.equal(v11Urls.includes("/transfer-news"), false);
@@ -504,9 +559,12 @@ test("Wave 3: v1.3-full feature flag smoothly enables /guides + sitemap + Sports
   const v12NewsOffUrls = await urlsFor(
     dbMod.resolveDeployedReadsFromEnv({
       MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
       MVP_RELEASE_MODE: "v1.2-news",
       MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
       MVP_NEWS_READ: "off",
+      MVP_NEWS_INTEL_INGEST: "off",
     }),
   );
   assert.equal(v12NewsOffUrls.includes("/transfer-news"), false);
@@ -515,9 +573,12 @@ test("Wave 3: v1.3-full feature flag smoothly enables /guides + sitemap + Sports
   const v13Urls = await urlsFor(
     dbMod.resolveDeployedReadsFromEnv({
       MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
       MVP_RELEASE_MODE: "v1.3-full",
       MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
       MVP_NEWS_READ: "multi-source",
+      MVP_NEWS_INTEL_INGEST: "off",
       MVP_GUIDES_ENABLED: "enabled",
     }),
   );

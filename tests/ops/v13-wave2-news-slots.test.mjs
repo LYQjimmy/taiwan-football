@@ -436,13 +436,17 @@ test("Wave 2 (P1-01): Flag evaluation & news readers fail closed on production/r
   assert.equal(detailClosed, null);
   assert.equal(d1Calls, 0);
 
-  // 6. Explicit MVP_NEWS_READ=off also skips D1 completely
+  // 6. Explicit MVP_NEWS_READ=off (complete valid v1.1-matches production flags) also skips D1 completely
   const newsOff = dbMod.resolveDeployedReadsFromEnv({
     MVP_STAGE: "production",
+    P0_PUBLIC: "enabled",
     MVP_RELEASE_MODE: "v1.1-matches",
     MVP_MATCHES_READ: "enabled",
+    MVP_MATCHES_SYNC: "off",
     MVP_NEWS_READ: "off",
+    MVP_NEWS_INTEL_INGEST: "off",
   });
+  assert.equal(newsOff.isFailClosed, false);
   const listedOff = await newsPubMod.listPublishedNewsWithIntelligence(
     { readsOverride: newsOff },
     spyDb,
@@ -450,7 +454,18 @@ test("Wave 2 (P1-01): Flag evaluation & news readers fail closed on production/r
   assert.deepEqual(listedOff.articles, []);
   assert.equal(d1Calls, 0);
 
-  // 7. P1-01-R1: Empty env, missing/invalid MVP_STAGE, and cross-mode production flag violations MUST strictly fail closed
+  // 7. P1-01-R1 + P1-01-R2: Empty env, whitespace-padded flags, missing P0_PUBLIC, missing core flags,
+  //    single-env shortcuts, invalid staging flags, and cross-mode violations MUST strictly fail closed
+  const validV13Prod = {
+    MVP_STAGE: "production",
+    P0_PUBLIC: "enabled",
+    MVP_RELEASE_MODE: "v1.3-full",
+    MVP_MATCHES_READ: "enabled",
+    MVP_MATCHES_SYNC: "off",
+    MVP_NEWS_READ: "multi-source",
+    MVP_NEWS_INTEL_INGEST: "off",
+    MVP_GUIDES_ENABLED: "enabled",
+  };
   const failClosedCases = [
     ["empty env {}", {}],
     [
@@ -471,29 +486,122 @@ test("Wave 2 (P1-01): Flag evaluation & news readers fail closed on production/r
       },
     ],
     [
+      "P1-01-R2: whitespace-padded MVP_STAGE",
+      {
+        ...validV13Prod,
+        MVP_STAGE: " production ",
+      },
+    ],
+    [
+      "P1-01-R2: whitespace-padded MVP_RELEASE_MODE",
+      {
+        ...validV13Prod,
+        MVP_RELEASE_MODE: " v1.3-full ",
+      },
+    ],
+    [
+      "P1-01-R2: valid v1.3-full missing MVP_MATCHES_SYNC",
+      {
+        MVP_STAGE: "production",
+        P0_PUBLIC: "enabled",
+        MVP_RELEASE_MODE: "v1.3-full",
+        MVP_MATCHES_READ: "enabled",
+        MVP_NEWS_READ: "multi-source",
+        MVP_NEWS_INTEL_INGEST: "off",
+        MVP_GUIDES_ENABLED: "enabled",
+      },
+    ],
+    [
+      "P1-01-R2: bare { MVP_STAGE: 'production' } without P0_PUBLIC/core flags",
+      {
+        MVP_STAGE: "production",
+      },
+    ],
+    [
+      "P1-01-R2: production + P0_PUBLIC=disabled with otherwise valid v1.3 flags",
+      {
+        ...validV13Prod,
+        P0_PUBLIC: "disabled",
+      },
+    ],
+    [
+      "P1-01-R2: REL_ADMIN_ORIGIN alone cannot bypass P0_PUBLIC/core flags",
+      {
+        MVP_STAGE: "production",
+        REL_ADMIN_ORIGIN: "https://ops.invalid",
+        MVP_NEWS_READ: "multi-source",
+        MVP_MATCHES_READ: "enabled",
+      },
+    ],
+    [
+      "P1-01-R2: REL_NEWS_SYNC alone cannot bypass P0_PUBLIC/core flags",
+      {
+        MVP_STAGE: "production",
+        REL_NEWS_SYNC: "433",
+        MVP_NEWS_READ: "433",
+      },
+    ],
+    [
+      "P1-01-R2: MVP_MATCHES_GRANT_REF alone cannot bypass P0_PUBLIC/core flags",
+      {
+        MVP_STAGE: "production",
+        MVP_MATCHES_GRANT_REF: "grant_123456",
+        MVP_MATCHES_READ: "enabled",
+        MVP_MATCHES_SYNC: "football-data",
+      },
+    ],
+    [
+      "P1-01-R2: staging with unknown MVP_RELEASE_MODE=bogus",
+      {
+        MVP_STAGE: "staging",
+        MVP_RELEASE_MODE: "bogus",
+        MVP_MATCHES_READ: "enabled",
+        MVP_NEWS_READ: "433",
+      },
+    ],
+    [
+      "P1-01-R2: staging with unknown MVP_MATCHES_SYNC=bogus",
+      {
+        MVP_STAGE: "staging",
+        MVP_MATCHES_SYNC: "bogus",
+        MVP_MATCHES_READ: "enabled",
+        MVP_NEWS_READ: "433",
+      },
+    ],
+    [
       "production + p0 + MVP_NEWS_READ=multi-source",
       {
         MVP_STAGE: "production",
+        P0_PUBLIC: "enabled",
         MVP_RELEASE_MODE: "p0",
+        MVP_MATCHES_READ: "off",
+        MVP_MATCHES_SYNC: "off",
         MVP_NEWS_READ: "multi-source",
+        MVP_NEWS_INTEL_INGEST: "off",
       },
     ],
     [
       "production + v1.2-news + MVP_NEWS_READ=433",
       {
         MVP_STAGE: "production",
+        P0_PUBLIC: "enabled",
         MVP_RELEASE_MODE: "v1.2-news",
         MVP_MATCHES_READ: "enabled",
+        MVP_MATCHES_SYNC: "off",
         MVP_NEWS_READ: "433",
+        MVP_NEWS_INTEL_INGEST: "off",
       },
     ],
     [
       "production + v1.3-full + MVP_NEWS_READ=433",
       {
         MVP_STAGE: "production",
+        P0_PUBLIC: "enabled",
         MVP_RELEASE_MODE: "v1.3-full",
         MVP_MATCHES_READ: "enabled",
+        MVP_MATCHES_SYNC: "off",
         MVP_NEWS_READ: "433",
+        MVP_NEWS_INTEL_INGEST: "off",
         MVP_GUIDES_ENABLED: "enabled",
       },
     ],
@@ -501,8 +609,12 @@ test("Wave 2 (P1-01): Flag evaluation & news readers fail closed on production/r
       "production + v1.1-matches + MVP_GUIDES_ENABLED=enabled",
       {
         MVP_STAGE: "production",
+        P0_PUBLIC: "enabled",
         MVP_RELEASE_MODE: "v1.1-matches",
         MVP_MATCHES_READ: "enabled",
+        MVP_MATCHES_SYNC: "off",
+        MVP_NEWS_READ: "off",
+        MVP_NEWS_INTEL_INGEST: "off",
         MVP_GUIDES_ENABLED: "enabled",
       },
     ],
@@ -510,8 +622,12 @@ test("Wave 2 (P1-01): Flag evaluation & news readers fail closed on production/r
       "production + unknown MVP_RELEASE_MODE",
       {
         MVP_STAGE: "production",
+        P0_PUBLIC: "enabled",
         MVP_RELEASE_MODE: "v9.9-unknown",
         MVP_MATCHES_READ: "enabled",
+        MVP_MATCHES_SYNC: "off",
+        MVP_NEWS_READ: "off",
+        MVP_NEWS_INTEL_INGEST: "off",
       },
     ],
   ];

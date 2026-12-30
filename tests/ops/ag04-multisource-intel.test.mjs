@@ -578,7 +578,15 @@ test("Aggregation prevents miscounting reposts as independent sources, grades 5 
 });
 
 test("Multi-Source credibility badges, timeline, single-source warnings, and source registry integrate across Home, News Centre, Detail, Search, and Admin", async (t) => {
-  const app = await site({ ...admin, MVP_NEWS_READ: "433", MVP_MATCHES_READ: "enabled" });
+  const app = await site({
+    ...admin,
+    P0_PUBLIC: "enabled",
+    MVP_RELEASE_MODE: "v1.2-news",
+    MVP_NEWS_READ: "multi-source",
+    MVP_NEWS_INTEL_INGEST: "off",
+    MVP_MATCHES_READ: "enabled",
+    MVP_MATCHES_SYNC: "off",
+  });
   t.after(() => app.close());
   await seed(app.db);
   await grantOperator(app.db);

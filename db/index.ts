@@ -89,29 +89,44 @@ function hasExplicitNodeTestSignal(
   );
 }
 
-function isOffOrUnset(value: unknown): boolean {
-  return value === undefined || value === "" || value === "off";
+function isExactOptionalOff(value: unknown): boolean {
+  return value === undefined || value === "off";
 }
 
-function isEnabledOrOffOrUnset(value: unknown): boolean {
-  return value === "enabled" || isOffOrUnset(value);
+function isExactEnabledOrOff(value: unknown): boolean {
+  return value === "enabled" || value === "off";
 }
 
-function isValidMatchSyncFlag(value: unknown): boolean {
+function isExactMatchSync(value: unknown): boolean {
   return (
-    isOffOrUnset(value) ||
-    value === "football-data" ||
-    value === "api-football"
+    value === "football-data" || value === "api-football" || value === "off"
+  );
+}
+
+function isExactNewsReadProd(value: unknown): boolean {
+  return value === "multi-source" || value === "off";
+}
+
+function isKnownReleaseMode(value: unknown): boolean {
+  return (
+    value === "p0" ||
+    value === "v1.1-matches" ||
+    value === "v1.2-news" ||
+    value === "v1.3-full"
   );
 }
 
 /**
- * Validates runtime flags strictly fail-closed:
- * - Missing, empty, or unrecognized `MVP_STAGE` (must be `"production"` or `"staging"`)
+ * Validates runtime flags strictly fail-closed using exact string equality (`===`, no `.trim()`):
+ * - Missing or unrecognized `MVP_STAGE` (must be exact `"production"` or `"staging"`)
  *   immediately returns `CLOSED_DEPLOYED_READS`.
- * - In `"production"`, enforces the exact release-mode flag matrix aligned 100% with
- *   `config/mvp/production-entry.js` (`p0`, `v1.1-matches`, `v1.2-news`, `v1.3-full`);
- *   any invalid release mode or cross-mode flag violation returns `CLOSED_DEPLOYED_READS`.
+ * - In `"production"`, enforces 100% equivalence with `config/mvp/production-entry.js`:
+ *   requires `P0_PUBLIC === "enabled"` and explicit valid values for all 4 core flags
+ *   (`MVP_MATCHES_READ`, `MVP_NEWS_READ`, `MVP_MATCHES_SYNC`, `MVP_NEWS_INTEL_INGEST`),
+ *   plus explicit `MVP_GUIDES_ENABLED` (`"enabled" | "off"`) in `v1.3-full`.
+ *   No single-variable direct-worker shortcut or missing-flag fallback is permitted.
+ * - In `"staging"`, preserves dual-provider staging reads while strictly rejecting
+ *   whitespace-padded or unknown release mode / feature flag values.
  */
 export function resolveDeployedReadsFromEnv(
   env: DeployedReadsEnv | null | undefined,
@@ -120,30 +135,46 @@ export function resolveDeployedReadsFromEnv(
     return CLOSED_DEPLOYED_READS;
   }
 
-  const stage = typeof env.MVP_STAGE === "string" ? env.MVP_STAGE.trim() : "";
-  if (stage !== "production" && stage !== "staging") {
-    return CLOSED_DEPLOYED_READS;
-  }
-
-  const rawReleaseMode =
-    typeof env.MVP_RELEASE_MODE === "string" ? env.MVP_RELEASE_MODE.trim() : "";
-
-  if (stage === "staging") {
+  if (env.MVP_STAGE === "staging") {
+    if (
+      env.MVP_RELEASE_MODE !== undefined &&
+      !isKnownReleaseMode(env.MVP_RELEASE_MODE)
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
     if (
       env.MVP_NEWS_READ !== undefined &&
-      env.MVP_NEWS_READ !== "" &&
       env.MVP_NEWS_READ !== "off" &&
       env.MVP_NEWS_READ !== "433" &&
       env.MVP_NEWS_READ !== "multi-source"
     ) {
       return CLOSED_DEPLOYED_READS;
     }
-    if (!isEnabledOrOffOrUnset(env.MVP_MATCHES_READ)) {
+    if (
+      env.MVP_MATCHES_READ !== undefined &&
+      !isExactEnabledOrOff(env.MVP_MATCHES_READ)
+    ) {
       return CLOSED_DEPLOYED_READS;
     }
-    if (!isEnabledOrOffOrUnset(env.MVP_GUIDES_ENABLED)) {
+    if (
+      env.MVP_MATCHES_SYNC !== undefined &&
+      !isExactMatchSync(env.MVP_MATCHES_SYNC)
+    ) {
       return CLOSED_DEPLOYED_READS;
     }
+    if (
+      env.MVP_NEWS_INTEL_INGEST !== undefined &&
+      !isExactEnabledOrOff(env.MVP_NEWS_INTEL_INGEST)
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    if (
+      env.MVP_GUIDES_ENABLED !== undefined &&
+      !isExactEnabledOrOff(env.MVP_GUIDES_ENABLED)
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
+
     const newsMode =
       env.MVP_NEWS_READ === "multi-source"
         ? ("multi-source" as const)
@@ -154,7 +185,7 @@ export function resolveDeployedReadsFromEnv(
     const guidesEnabled = env.MVP_GUIDES_ENABLED === "enabled";
     return {
       stage: "staging",
-      releaseMode: rawReleaseMode || null,
+      releaseMode: env.MVP_RELEASE_MODE ?? null,
       news: newsMode !== "off",
       newsMode,
       matches: matchesEnabled,
@@ -168,68 +199,20 @@ export function resolveDeployedReadsFromEnv(
     };
   }
 
-  // stage === "production"
-  // Internal pre-v1.1 direct-worker control-plane contexts (private admin / 433 / matches-release)
-  // have no MVP_RELEASE_MODE and no P0_PUBLIC, and carry explicit operator/schedule/grant bindings.
-  const isInternalDirectWorkerContext =
-    rawReleaseMode === "" &&
-    env.P0_PUBLIC === undefined &&
-    Boolean(env.REL_ADMIN_ORIGIN || env.REL_NEWS_SYNC || env.MVP_MATCHES_GRANT_REF);
-
-  if (isInternalDirectWorkerContext) {
-    if (
-      env.MVP_NEWS_READ !== undefined &&
-      env.MVP_NEWS_READ !== "" &&
-      env.MVP_NEWS_READ !== "off" &&
-      env.MVP_NEWS_READ !== "433" &&
-      env.MVP_NEWS_READ !== "multi-source"
-    ) {
-      return CLOSED_DEPLOYED_READS;
-    }
-    if (!isEnabledOrOffOrUnset(env.MVP_MATCHES_READ) || !isOffOrUnset(env.MVP_GUIDES_ENABLED)) {
-      return CLOSED_DEPLOYED_READS;
-    }
-    const newsMode =
-      env.MVP_NEWS_READ === "multi-source"
-        ? ("multi-source" as const)
-        : env.MVP_NEWS_READ === "433"
-          ? ("433" as const)
-          : ("off" as const);
-    const matchesEnabled = env.MVP_MATCHES_READ === "enabled";
-    const grantedProvider = matchGrantProvider(env);
-    const allowedMatchProviders: readonly ("api_football" | "football_data")[] =
-      !matchesEnabled
-        ? []
-        : grantedProvider
-          ? [grantedProvider === "football-data" ? "football_data" : "api_football"]
-          : [];
-    return {
-      stage: "production",
-      releaseMode: null,
-      news: newsMode !== "off",
-      newsMode,
-      matches: matchesEnabled,
-      guides: false,
-      allowedMatchProviders,
-      footballDataCrestAllowed: footballDataCrestAllowed(env),
-      isFailClosed: false,
-      isLocalNodeTestContext: false,
-    };
+  if (env.MVP_STAGE !== "production" || env.P0_PUBLIC !== "enabled") {
+    return CLOSED_DEPLOYED_READS;
   }
 
-  // Strict production release-mode matrix aligned 100% with config/mvp/production-entry.js
-  const effectiveMode = rawReleaseMode || "p0";
+  // Exact 100% match with config/mvp/production-entry.js
+  const isP0 =
+    (env.MVP_RELEASE_MODE === undefined || env.MVP_RELEASE_MODE === "p0") &&
+    env.MVP_MATCHES_READ === "off" &&
+    env.MVP_MATCHES_SYNC === "off" &&
+    env.MVP_NEWS_READ === "off" &&
+    env.MVP_NEWS_INTEL_INGEST === "off" &&
+    isExactOptionalOff(env.MVP_GUIDES_ENABLED);
 
-  if (effectiveMode === "p0") {
-    if (
-      !isOffOrUnset(env.MVP_MATCHES_READ) ||
-      !isOffOrUnset(env.MVP_NEWS_READ) ||
-      !isOffOrUnset(env.MVP_MATCHES_SYNC) ||
-      !isOffOrUnset(env.MVP_NEWS_INTEL_INGEST) ||
-      !isOffOrUnset(env.MVP_GUIDES_ENABLED)
-    ) {
-      return CLOSED_DEPLOYED_READS;
-    }
+  if (isP0) {
     return {
       stage: "production",
       releaseMode: "p0",
@@ -244,16 +227,15 @@ export function resolveDeployedReadsFromEnv(
     };
   }
 
-  if (effectiveMode === "v1.1-matches") {
-    if (
-      !isOffOrUnset(env.MVP_NEWS_READ) ||
-      !isOffOrUnset(env.MVP_NEWS_INTEL_INGEST) ||
-      !isOffOrUnset(env.MVP_GUIDES_ENABLED) ||
-      !isEnabledOrOffOrUnset(env.MVP_MATCHES_READ) ||
-      !isValidMatchSyncFlag(env.MVP_MATCHES_SYNC)
-    ) {
-      return CLOSED_DEPLOYED_READS;
-    }
+  const isV11Matches =
+    env.MVP_RELEASE_MODE === "v1.1-matches" &&
+    isExactEnabledOrOff(env.MVP_MATCHES_READ) &&
+    isExactMatchSync(env.MVP_MATCHES_SYNC) &&
+    env.MVP_NEWS_READ === "off" &&
+    env.MVP_NEWS_INTEL_INGEST === "off" &&
+    isExactOptionalOff(env.MVP_GUIDES_ENABLED);
+
+  if (isV11Matches) {
     const matchesEnabled = env.MVP_MATCHES_READ === "enabled";
     const grantedProvider = matchGrantProvider(env);
     return {
@@ -273,18 +255,15 @@ export function resolveDeployedReadsFromEnv(
     };
   }
 
-  if (effectiveMode === "v1.2-news") {
-    const validNewsRead =
-      env.MVP_NEWS_READ === "multi-source" || isOffOrUnset(env.MVP_NEWS_READ);
-    if (
-      !validNewsRead ||
-      !isOffOrUnset(env.MVP_GUIDES_ENABLED) ||
-      !isEnabledOrOffOrUnset(env.MVP_MATCHES_READ) ||
-      !isValidMatchSyncFlag(env.MVP_MATCHES_SYNC) ||
-      !isEnabledOrOffOrUnset(env.MVP_NEWS_INTEL_INGEST)
-    ) {
-      return CLOSED_DEPLOYED_READS;
-    }
+  const isV12News =
+    env.MVP_RELEASE_MODE === "v1.2-news" &&
+    isExactEnabledOrOff(env.MVP_MATCHES_READ) &&
+    isExactMatchSync(env.MVP_MATCHES_SYNC) &&
+    isExactNewsReadProd(env.MVP_NEWS_READ) &&
+    isExactEnabledOrOff(env.MVP_NEWS_INTEL_INGEST) &&
+    isExactOptionalOff(env.MVP_GUIDES_ENABLED);
+
+  if (isV12News) {
     const newsMode =
       env.MVP_NEWS_READ === "multi-source"
         ? ("multi-source" as const)
@@ -308,18 +287,15 @@ export function resolveDeployedReadsFromEnv(
     };
   }
 
-  if (effectiveMode === "v1.3-full") {
-    const validNewsRead =
-      env.MVP_NEWS_READ === "multi-source" || isOffOrUnset(env.MVP_NEWS_READ);
-    if (
-      !validNewsRead ||
-      !isEnabledOrOffOrUnset(env.MVP_GUIDES_ENABLED) ||
-      !isEnabledOrOffOrUnset(env.MVP_MATCHES_READ) ||
-      !isValidMatchSyncFlag(env.MVP_MATCHES_SYNC) ||
-      !isEnabledOrOffOrUnset(env.MVP_NEWS_INTEL_INGEST)
-    ) {
-      return CLOSED_DEPLOYED_READS;
-    }
+  const isV13Full =
+    env.MVP_RELEASE_MODE === "v1.3-full" &&
+    isExactEnabledOrOff(env.MVP_MATCHES_READ) &&
+    isExactMatchSync(env.MVP_MATCHES_SYNC) &&
+    isExactNewsReadProd(env.MVP_NEWS_READ) &&
+    isExactEnabledOrOff(env.MVP_NEWS_INTEL_INGEST) &&
+    isExactEnabledOrOff(env.MVP_GUIDES_ENABLED);
+
+  if (isV13Full) {
     const newsMode =
       env.MVP_NEWS_READ === "multi-source"
         ? ("multi-source" as const)
@@ -344,7 +320,7 @@ export function resolveDeployedReadsFromEnv(
     };
   }
 
-  // Unknown MVP_RELEASE_MODE fails closed
+  // Any unrecognized mode or incomplete/invalid flag combination fails closed
   return CLOSED_DEPLOYED_READS;
 }
 
