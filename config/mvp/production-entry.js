@@ -22,22 +22,29 @@ export default {
     if (env.MVP_STAGE !== "production" || env.P0_PUBLIC !== "enabled") return deny();
     const isP0 = (!env.MVP_RELEASE_MODE || env.MVP_RELEASE_MODE === "p0") &&
       env.MVP_MATCHES_READ === "off" && env.MVP_MATCHES_SYNC === "off" &&
-      env.MVP_NEWS_READ === "off" && env.MVP_NEWS_INTEL_INGEST === "off";
+      env.MVP_NEWS_READ === "off" && env.MVP_NEWS_INTEL_INGEST === "off" &&
+      (env.MVP_GUIDES_ENABLED === undefined || env.MVP_GUIDES_ENABLED === "off") &&
+      (env.MVP_EDITORIAL_ADMIN_INGEST === undefined || env.MVP_EDITORIAL_ADMIN_INGEST === "off");
     const isV11Matches = env.MVP_RELEASE_MODE === "v1.1-matches" &&
       (env.MVP_MATCHES_READ === "enabled" || env.MVP_MATCHES_READ === "off") &&
       (env.MVP_MATCHES_SYNC === "football-data" || env.MVP_MATCHES_SYNC === "api-football" || env.MVP_MATCHES_SYNC === "off") &&
-      env.MVP_NEWS_READ === "off" && env.MVP_NEWS_INTEL_INGEST === "off";
+      env.MVP_NEWS_READ === "off" && env.MVP_NEWS_INTEL_INGEST === "off" &&
+      (env.MVP_GUIDES_ENABLED === undefined || env.MVP_GUIDES_ENABLED === "off") &&
+      (env.MVP_EDITORIAL_ADMIN_INGEST === undefined || env.MVP_EDITORIAL_ADMIN_INGEST === "off");
     const isV12News = env.MVP_RELEASE_MODE === "v1.2-news" &&
       (env.MVP_MATCHES_READ === "enabled" || env.MVP_MATCHES_READ === "off") &&
       (env.MVP_MATCHES_SYNC === "football-data" || env.MVP_MATCHES_SYNC === "api-football" || env.MVP_MATCHES_SYNC === "off") &&
       (env.MVP_NEWS_READ === "multi-source" || env.MVP_NEWS_READ === "off") &&
-      (env.MVP_NEWS_INTEL_INGEST === "enabled" || env.MVP_NEWS_INTEL_INGEST === "off");
+      (env.MVP_NEWS_INTEL_INGEST === "enabled" || env.MVP_NEWS_INTEL_INGEST === "off") &&
+      (env.MVP_GUIDES_ENABLED === undefined || env.MVP_GUIDES_ENABLED === "off") &&
+      (env.MVP_EDITORIAL_ADMIN_INGEST === undefined || env.MVP_EDITORIAL_ADMIN_INGEST === "off");
     const isV13Full = env.MVP_RELEASE_MODE === "v1.3-full" &&
       (env.MVP_MATCHES_READ === "enabled" || env.MVP_MATCHES_READ === "off") &&
       (env.MVP_MATCHES_SYNC === "football-data" || env.MVP_MATCHES_SYNC === "api-football" || env.MVP_MATCHES_SYNC === "off") &&
       (env.MVP_NEWS_READ === "multi-source" || env.MVP_NEWS_READ === "off") &&
       (env.MVP_NEWS_INTEL_INGEST === "enabled" || env.MVP_NEWS_INTEL_INGEST === "off") &&
-      (env.MVP_GUIDES_ENABLED === "enabled" || env.MVP_GUIDES_ENABLED === "off");
+      (env.MVP_GUIDES_ENABLED === "enabled" || env.MVP_GUIDES_ENABLED === "off") &&
+      (env.MVP_EDITORIAL_ADMIN_INGEST === undefined || env.MVP_EDITORIAL_ADMIN_INGEST === "off" || env.MVP_EDITORIAL_ADMIN_INGEST === "enabled");
     if (!isP0 && !isV11Matches && !isV12News && !isV13Full) return deny();
 
     const {pathname:p} = new URL(request.url);
@@ -58,7 +65,12 @@ export default {
         (isV12News || isV13Full) &&
         env.MVP_NEWS_INTEL_INGEST === "enabled" &&
         p === "/api/internal/news-intel/ingest";
-      if (!allowedMatchInternal && !allowedIntelInternal) return deny();
+      const allowedEditorialInternal =
+        isV13Full &&
+        env.MVP_EDITORIAL_ADMIN_INGEST === "enabled" &&
+        (p === "/api/internal/editorial/upsert" ||
+          p === "/api/internal/broadcast-overrides/upsert");
+      if (!allowedMatchInternal && !allowedIntelInternal && !allowedEditorialInternal) return deny();
       const response = await site.fetch(request,env,ctx);
       const headers = new Headers(response.headers);
       headers.set("X-Content-Type-Options","nosniff");

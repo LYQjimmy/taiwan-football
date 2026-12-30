@@ -8,7 +8,16 @@ import type { AdminEnv } from "../lib/admin/identity.server";
 import { news433, type ScheduleEnv } from "../lib/news/schedule.server";
 import { runScheduledNewsIntelCycle } from "../lib/news/intelligence/pipeline.server";
 import type { ProviderFetchRequest } from "../lib/news/intelligence/types";
-import { getPublishedGuideBySlug } from "../lib/editorial/guides";
+import { resolveDeployedReadsFromEnv, type DeployedReadsEnv } from "../db";
+import {
+  getPublishedGuideBySlugServer,
+  upsertEditorialGuideInD1,
+  validateEditorialUpsertPayload,
+} from "../lib/editorial/guides.server";
+import {
+  upsertBroadcastOverrideInD1,
+  validateBroadcastOverrideUpsertPayload,
+} from "../lib/matches/broadcast.server";
 import { serveServiceWorkerResponse } from "../lib/pwa/service-worker";
 
 interface Env extends AdminEnv, ScheduleEnv {
@@ -20,7 +29,15 @@ interface Env extends AdminEnv, ScheduleEnv {
   META_GRAPH_API_VERSION?: string;
   NEWS_SIDECAR_TOKEN?: string;
   MATCHES_SIDECAR_TOKEN?: string;
+  EDITORIAL_ADMIN_TOKEN?: string;
   MVP_NEWS_INTEL_INGEST?: string;
+  MVP_EDITORIAL_ADMIN_INGEST?: string;
+  MVP_RELEASE_MODE?: string;
+  MVP_GUIDES_ENABLED?: string;
+  P0_PUBLIC?: string;
+  MVP_MATCHES_READ?: string;
+  MVP_MATCHES_SYNC?: string;
+  MVP_NEWS_READ?: string;
   GEMINI_SEARCH_GROUNDING_ENABLED?: string;
   GEMINI_SEARCH_PRICING_CONFIRMED?: string;
   GEMINI_SEARCH_QUOTA_CONFIRMED?: string;
@@ -202,6 +219,102 @@ const worker = {
       }
     }
 
+    if (
+      url.pathname === "/api/internal/editorial/upsert" ||
+      url.pathname === "/api/internal/broadcast-overrides/upsert"
+    ) {
+      const privHeaders = {
+        "Cache-Control": "private, no-store",
+        "X-Robots-Tag": "noindex, nofollow, noarchive",
+      };
+      const expectedToken = env.EDITORIAL_ADMIN_TOKEN ?? "";
+      const providedAuth = request.headers.get("authorization") ?? "";
+      const providedToken = providedAuth.startsWith("Bearer ")
+        ? providedAuth.slice(7)
+        : "";
+      const modePermitted =
+        env.MVP_STAGE === "staging" ||
+        (env.MVP_STAGE === "production" && env.MVP_RELEASE_MODE === "v1.3-full");
+      if (
+        request.method !== "POST" ||
+        !modePermitted ||
+        env.MVP_EDITORIAL_ADMIN_INGEST !== "enabled" ||
+        expectedToken.length < 16 ||
+        !timingSafeEqualString(providedToken, expectedToken)
+      ) {
+        return new Response(null, { status: 404, headers: privHeaders });
+      }
+      let payload: unknown;
+      try {
+        payload = await request.json();
+      } catch {
+        return Response.json(
+          { ok: false, error: "invalid_json" },
+          { status: 400, headers: privHeaders },
+        );
+      }
+      if (containsForbiddenTestField(payload)) {
+        return Response.json(
+          { ok: false, error: "test_overrides_forbidden_in_production" },
+          { status: 400, headers: privHeaders },
+        );
+      }
+
+      if (url.pathname === "/api/internal/editorial/upsert") {
+        const validated = validateEditorialUpsertPayload(payload);
+        if (!validated.ok) {
+          return Response.json(
+            { ok: false, error: validated.error },
+            { status: 400, headers: privHeaders },
+          );
+        }
+        if (!env.DB) {
+          return Response.json(
+            { ok: false, error: "db_binding_missing" },
+            { status: 500, headers: privHeaders },
+          );
+        }
+        try {
+          const saved = await upsertEditorialGuideInD1(env.DB, validated.data);
+          return Response.json(
+            { ok: true, ...saved },
+            { status: 200, headers: privHeaders },
+          );
+        } catch {
+          return Response.json(
+            { ok: false, error: "editorial_upsert_failed" },
+            { status: 500, headers: privHeaders },
+          );
+        }
+      }
+
+      const validated = validateBroadcastOverrideUpsertPayload(payload);
+      if (!validated.ok) {
+        return Response.json(
+          { ok: false, error: validated.error },
+          { status: 400, headers: privHeaders },
+        );
+      }
+      if (!env.DB) {
+        return Response.json(
+          { ok: false, error: "db_binding_missing" },
+          { status: 500, headers: privHeaders },
+        );
+      }
+      try {
+        const saved = await upsertBroadcastOverrideInD1(env.DB, validated.data);
+        return Response.json(
+          { ok: true, ...saved },
+          { status: 200, headers: privHeaders },
+        );
+      } catch {
+        return Response.json(
+          { ok: false, error: "broadcast_override_upsert_failed" },
+          { status: 500, headers: privHeaders },
+        );
+      }
+    }
+
     if (url.pathname === "/_vinext/image") {
       const allowedWidths = [...DEFAULT_DEVICE_SIZES, ...DEFAULT_IMAGE_SIZES];
       return handleImageOptimization(request, {
@@ -218,14 +331,21 @@ const worker = {
     }
 
     const guideSlugMatch = url.pathname.match(/^\/guides\/([^/]+?)(?:\.rsc)?\/?$/);
-    if (guideSlugMatch && !getPublishedGuideBySlug(guideSlugMatch[1])) {
-      return new Response(null, {
-        status: 404,
-        headers: {
-          "Cache-Control": "private, no-store",
-          "X-Robots-Tag": "noindex, nofollow, noarchive",
-        },
+    if (guideSlugMatch) {
+      const reads = resolveDeployedReadsFromEnv(env as DeployedReadsEnv);
+      const guide = await getPublishedGuideBySlugServer(guideSlugMatch[1], {
+        readsOverride: reads,
+        db: env.DB,
       });
+      if (!guide) {
+        return new Response(null, {
+          status: 404,
+          headers: {
+            "Cache-Control": "private, no-store",
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
+          },
+        });
+      }
     }
 
     const response = await handler.fetch(request, env, ctx);

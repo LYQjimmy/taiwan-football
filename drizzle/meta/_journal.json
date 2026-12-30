@@ -64,6 +64,13 @@
       "when": 1798300000000,
       "tag": "0008_news_intelligence",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1798700000000,
+      "tag": "0009_editorial_and_broadcast_overrides",
+      "breakpoints": true
     }
   ]
 }

@@ -4,6 +4,7 @@ import Link from "next/link";
 import {
   classifyTaipeiViewingSlot,
   resolveTaiwanBroadcast,
+  type BroadcastOverrideTable,
 } from "../../lib/matches/broadcast";
 import {
   FIXTURE_STATUS_LABELS,
@@ -19,21 +20,26 @@ type OverviewMatchCardProps = {
   fixture: PublicOverviewFixture;
   showCompetition?: boolean;
   highlightBadge?: string | null;
+  broadcastOverrides?: BroadcastOverrideTable;
 };
 
 export function OverviewMatchCard({
   fixture,
   showCompetition = true,
   highlightBadge = null,
+  broadcastOverrides,
 }: OverviewMatchCardProps) {
   const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
   const status = FIXTURE_STATUS_LABELS[fixture.status];
   const homeDisplay = displayTeamName(fixture.homeTeam);
   const awayDisplay = displayTeamName(fixture.awayTeam);
-  const broadcast = resolveTaiwanBroadcast({
-    competitionSlug: fixture.competition.slug,
-    fixtureId: fixture.id,
-  });
+  const broadcast = resolveTaiwanBroadcast(
+    {
+      competitionSlug: fixture.competition.slug,
+      fixtureId: fixture.id,
+    },
+    broadcastOverrides,
+  );
   const viewingSlot = classifyTaipeiViewingSlot(fixture.kickoffAt);
 
   return (

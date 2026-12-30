@@ -18,6 +18,7 @@ export type DeployedReadsEnv = MatchRelease & {
   MVP_MATCHES_READ?: string;
   MVP_NEWS_INTEL_INGEST?: string;
   MVP_GUIDES_ENABLED?: string;
+  MVP_EDITORIAL_ADMIN_INGEST?: string;
   MVP_RELEASE_MODE?: string;
   REL_ADMIN_ORIGIN?: string;
   REL_NEWS_SYNC?: string;
@@ -174,6 +175,12 @@ export function resolveDeployedReadsFromEnv(
     ) {
       return CLOSED_DEPLOYED_READS;
     }
+    if (
+      env.MVP_EDITORIAL_ADMIN_INGEST !== undefined &&
+      !isExactEnabledOrOff(env.MVP_EDITORIAL_ADMIN_INGEST)
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
 
     const newsMode =
       env.MVP_NEWS_READ === "multi-source"
@@ -210,7 +217,8 @@ export function resolveDeployedReadsFromEnv(
     env.MVP_MATCHES_SYNC === "off" &&
     env.MVP_NEWS_READ === "off" &&
     env.MVP_NEWS_INTEL_INGEST === "off" &&
-    isExactOptionalOff(env.MVP_GUIDES_ENABLED);
+    isExactOptionalOff(env.MVP_GUIDES_ENABLED) &&
+    isExactOptionalOff(env.MVP_EDITORIAL_ADMIN_INGEST);
 
   if (isP0) {
     return {
@@ -233,7 +241,8 @@ export function resolveDeployedReadsFromEnv(
     isExactMatchSync(env.MVP_MATCHES_SYNC) &&
     env.MVP_NEWS_READ === "off" &&
     env.MVP_NEWS_INTEL_INGEST === "off" &&
-    isExactOptionalOff(env.MVP_GUIDES_ENABLED);
+    isExactOptionalOff(env.MVP_GUIDES_ENABLED) &&
+    isExactOptionalOff(env.MVP_EDITORIAL_ADMIN_INGEST);
 
   if (isV11Matches) {
     const matchesEnabled = env.MVP_MATCHES_READ === "enabled";
@@ -261,7 +270,8 @@ export function resolveDeployedReadsFromEnv(
     isExactMatchSync(env.MVP_MATCHES_SYNC) &&
     isExactNewsReadProd(env.MVP_NEWS_READ) &&
     isExactEnabledOrOff(env.MVP_NEWS_INTEL_INGEST) &&
-    isExactOptionalOff(env.MVP_GUIDES_ENABLED);
+    isExactOptionalOff(env.MVP_GUIDES_ENABLED) &&
+    isExactOptionalOff(env.MVP_EDITORIAL_ADMIN_INGEST);
 
   if (isV12News) {
     const newsMode =
@@ -293,7 +303,9 @@ export function resolveDeployedReadsFromEnv(
     isExactMatchSync(env.MVP_MATCHES_SYNC) &&
     isExactNewsReadProd(env.MVP_NEWS_READ) &&
     isExactEnabledOrOff(env.MVP_NEWS_INTEL_INGEST) &&
-    isExactEnabledOrOff(env.MVP_GUIDES_ENABLED);
+    isExactEnabledOrOff(env.MVP_GUIDES_ENABLED) &&
+    (env.MVP_EDITORIAL_ADMIN_INGEST === undefined ||
+      isExactEnabledOrOff(env.MVP_EDITORIAL_ADMIN_INGEST));
 
   if (isV13Full) {
     const newsMode =

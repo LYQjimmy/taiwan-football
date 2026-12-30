@@ -21,6 +21,7 @@ import type {
   PublicOverviewFixture,
 } from "../../lib/matches/types";
 import type { MatchFreshnessAssessment } from "../../lib/matches/freshness";
+import type { BroadcastOverrideTable } from "../../lib/matches/broadcast";
 import type { IcsFixtureInput } from "../../lib/matches/ics";
 import type { PublicNewsArticle } from "../../lib/news/public.server";
 import type { ArticleIntelligenceSummary } from "../../lib/news/intelligence/presentation";
@@ -48,6 +49,7 @@ type MatchCentreBoardProps = {
   relatedNews?: PublicNewsArticle[];
   relatedNewsIntel?: Record<string, ArticleIntelligenceSummary>;
   newsNavEnabled?: boolean;
+  broadcastOverrides?: BroadcastOverrideTable;
 };
 
 export function MatchCentreBoard({
@@ -66,6 +68,7 @@ export function MatchCentreBoard({
   relatedNews = [],
   relatedNewsIntel = {},
   newsNavEnabled = false,
+  broadcastOverrides,
 }: MatchCentreBoardProps) {
   const effectiveReadState: MatchReadState =
     readState ?? (unavailable ? "error" : "ready");
@@ -549,7 +552,11 @@ export function MatchCentreBoard({
                 </div>
                 <div className="match-grid">
                   {group.fixtures.map((fixture) => (
-                    <OverviewMatchCard key={fixture.id} fixture={fixture} />
+                    <OverviewMatchCard
+                      key={fixture.id}
+                      fixture={fixture}
+                      broadcastOverrides={broadcastOverrides}
+                    />
                   ))}
                 </div>
               </div>

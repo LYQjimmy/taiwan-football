@@ -4,11 +4,12 @@ import { notFound } from "next/navigation";
 import { deployedReads } from "../../db";
 import {
   EDITORIAL_CATEGORY_LABELS_ZH,
-  listPublishedGuides,
   type EditorialCategory,
 } from "../../lib/editorial/guides";
+import { listPublishedGuidesServer } from "../../lib/editorial/guides.server";
 import { COMPETITIONS } from "../../lib/matches/catalog";
 import { resolveTaiwanBroadcast } from "../../lib/matches/broadcast";
+import { loadBroadcastOverridesFromD1 } from "../../lib/matches/broadcast.server";
 import { formatTaipeiDateTime } from "../../lib/matches/normalize";
 import {
   absoluteUrl,
@@ -76,7 +77,10 @@ export default async function GuidesIndexPage({
       ? rawCat
       : undefined;
 
-  const guides = listPublishedGuides({ category: activeCategory });
+  const [guides, broadcastOverrides] = await Promise.all([
+    listPublishedGuidesServer({ category: activeCategory, readsOverride: reads }),
+    loadBroadcastOverridesFromD1({ readsOverride: reads }),
+  ]);
   const featuredComps = FEATURED_BROADCAST_SLUGS.map((slug) =>
     COMPETITIONS.find((c) => c.slug === slug),
   ).filter((c): c is (typeof COMPETITIONS)[number] => Boolean(c));
@@ -196,9 +200,10 @@ export default async function GuidesIndexPage({
               </thead>
               <tbody>
                 {featuredComps.map((comp) => {
-                  const broadcast = resolveTaiwanBroadcast({
-                    competitionSlug: comp.slug,
-                  });
+                  const broadcast = resolveTaiwanBroadcast(
+                    { competitionSlug: comp.slug },
+                    broadcastOverrides,
+                  );
                   return (
                     <tr key={comp.id}>
                       <td>

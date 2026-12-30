@@ -4,12 +4,14 @@ import {
   isPublicNewsSitemapEnabled,
   type DeployedReads,
 } from "../db";
-import { listPublishedGuides } from "../lib/editorial/guides";
+import { listPublishedGuidesServer } from "../lib/editorial/guides.server";
 import {
   absoluteUrl,
   INDEXABLE_ROUTES,
   isIndexableEnvironment,
 } from "../lib/seo";
+
+export const dynamic = "force-dynamic";
 
 export async function buildSitemapEntries(
   readsOverride?: DeployedReads,
@@ -36,7 +38,10 @@ export async function buildSitemapEntries(
     }
     if (guidesEnabled) {
       routes.push("/guides");
-      for (const guide of listPublishedGuides()) {
+      const publishedGuides = await listPublishedGuidesServer({
+        readsOverride,
+      });
+      for (const guide of publishedGuides) {
         routes.push(`/guides/${guide.slug}`);
       }
     }

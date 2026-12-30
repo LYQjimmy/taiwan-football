@@ -4,10 +4,10 @@ import { notFound } from "next/navigation";
 import { deployedReads } from "../../../db";
 import {
   EDITORIAL_CATEGORY_LABELS_ZH,
-  getPublishedGuideBySlug,
   listPublishedGuides,
   parseMarkdownBlocks,
 } from "../../../lib/editorial/guides";
+import { getPublishedGuideBySlugServer } from "../../../lib/editorial/guides.server";
 import { getCompetitionBySlug } from "../../../lib/matches/catalog";
 import { formatTaipeiDateTime } from "../../../lib/matches/normalize";
 import {
@@ -36,7 +36,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     return { title: "頁面不存在", robots: getRobotsMetadata(false) };
   }
   const { slug } = await params;
-  const guide = getPublishedGuideBySlug(slug);
+  const guide = await getPublishedGuideBySlugServer(slug, { readsOverride: reads });
   if (!guide) {
     return { title: "指南不存在", robots: getRobotsMetadata(false) };
   }
@@ -72,7 +72,7 @@ export default async function GuideDetailPage({ params }: Props) {
     notFound();
   }
   const { slug } = await params;
-  const guide = getPublishedGuideBySlug(slug);
+  const guide = await getPublishedGuideBySlugServer(slug, { readsOverride: reads });
   if (!guide) {
     notFound();
   }

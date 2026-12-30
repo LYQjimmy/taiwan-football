@@ -5,7 +5,9 @@ import { isPublicNewsNavEnabled } from "../../../db";
 import {
   classifyTaipeiViewingSlot,
   resolveTaiwanBroadcast,
+  type BroadcastOverrideTable,
 } from "../../../lib/matches/broadcast";
+import { loadBroadcastOverridesFromD1 } from "../../../lib/matches/broadcast.server";
 import { COMPETITIONS, getCompetitionBySlug } from "../../../lib/matches/catalog";
 import {
   formatTaipeiDateHeading,
@@ -114,18 +116,23 @@ function Team({ team }: { team: PublicFixture["homeTeam"] }) {
 function MatchCard({
   fixture,
   competition,
+  broadcastOverrides,
 }: {
   fixture: PublicFixture;
   competition: { slug: string; shortName: string; nameZh: string };
+  broadcastOverrides?: BroadcastOverrideTable;
 }) {
   const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
   const status = statusLabels[fixture.status];
   const homeDisplay = displayTeamName(fixture.homeTeam);
   const awayDisplay = displayTeamName(fixture.awayTeam);
-  const broadcast = resolveTaiwanBroadcast({
-    competitionSlug: competition.slug,
-    fixtureId: fixture.id,
-  });
+  const broadcast = resolveTaiwanBroadcast(
+    {
+      competitionSlug: competition.slug,
+      fixtureId: fixture.id,
+    },
+    broadcastOverrides,
+  );
   const viewingSlot = classifyTaipeiViewingSlot(fixture.kickoffAt);
   return (
     <article className="match-card">
@@ -191,9 +198,10 @@ export default async function CompetitionMatchesPage({
   const competition = getCompetitionBySlug(slug);
   if (!competition) notFound();
 
-  const [result, newsNavEnabled] = await Promise.all([
+  const [result, newsNavEnabled, broadcastOverrides] = await Promise.all([
     listUpcomingFixtures(competition.slug),
     isPublicNewsNavEnabled(),
+    loadBroadcastOverridesFromD1(),
   ]);
   let relatedNews: PublicNewsArticle[] = [];
   let relatedNewsIntel: Record<string, ArticleIntelligenceSummary> = {};
@@ -293,7 +301,10 @@ export default async function CompetitionMatchesPage({
               ? "此賽事尚未完成首次完整同步，請先查看主辦單位的公告。"
               : "上次同步未取得未來場次，請以主辦單位公布的賽程為準。";
 
-  const compBroadcast = resolveTaiwanBroadcast({ competitionSlug: competition.slug });
+  const compBroadcast = resolveTaiwanBroadcast(
+    { competitionSlug: competition.slug },
+    broadcastOverrides,
+  );
   const sportsEventsJsonLd =
     !result.unavailable && result.readState === "ready" && filteredFixtures.length > 0
       ? buildSportsEventListJsonLd(
@@ -416,6 +427,7 @@ export default async function CompetitionMatchesPage({
                   shortName: competition.shortName,
                   nameZh: competition.nameZh,
                 }}
+                broadcastOverrides={broadcastOverrides}
                 key={fixture.id}
               />
             ))}
