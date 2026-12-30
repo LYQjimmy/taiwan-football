@@ -348,6 +348,17 @@ export function resolveDeployedReadsFromEnv(
   return CLOSED_DEPLOYED_READS;
 }
 
+function readRuntimeProcessEnv(): Record<string, string | undefined> | undefined {
+  const liveEnv = (
+    globalThis as { process?: { env?: Record<string, string | undefined> } }
+  ).process?.env;
+  const staticEnv = typeof process !== "undefined" ? process.env : undefined;
+  if (liveEnv && staticEnv && liveEnv !== staticEnv) {
+    return { ...liveEnv, ...staticEnv };
+  }
+  return liveEnv ?? staticEnv;
+}
+
 /**
  * Pure, testable flag evaluator enforcing fail-closed behavior in production,
  * in Cloudflare Workers, on invalid/missing stage/flags, or outside an explicit
@@ -361,8 +372,9 @@ export async function evaluateDeployedReads(options?: {
 }): Promise<DeployedReads> {
   const isWorker = options?.isWorkerRuntime ?? isCloudflareWorkerRuntime();
   const procEnv =
-    options?.processEnv ??
-    (typeof process !== "undefined" ? process.env : undefined);
+    options?.processEnv !== undefined
+      ? options.processEnv
+      : readRuntimeProcessEnv();
   const isNode =
     options?.isNodeRuntime ??
     (typeof process !== "undefined" && Boolean(process.versions?.node));
