@@ -9,6 +9,7 @@ import { news433, type ScheduleEnv } from "../lib/news/schedule.server";
 import { runScheduledNewsIntelCycle } from "../lib/news/intelligence/pipeline.server";
 import type { ProviderFetchRequest } from "../lib/news/intelligence/types";
 import { getPublishedGuideBySlug } from "../lib/editorial/guides";
+import { serveServiceWorkerResponse } from "../lib/pwa/service-worker";
 
 interface Env extends AdminEnv, ScheduleEnv {
   ASSETS: Fetcher;
@@ -210,6 +211,10 @@ const worker = {
           return result.response();
         },
       }, allowedWidths);
+    }
+
+    if (url.pathname === "/sw.js" && (request.method === "GET" || request.method === "HEAD")) {
+      return serveServiceWorkerResponse(request.method);
     }
 
     const guideSlugMatch = url.pathname.match(/^\/guides\/([^/]+?)(?:\.rsc)?\/?$/);

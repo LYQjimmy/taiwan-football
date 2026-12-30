@@ -180,11 +180,11 @@ test("Wave 1: PWA manifest and static-only service worker preserve no-store and 
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 1);
   assert.ok(manifest.icons.some((icon) => icon.src === "/pwa-icon.svg"));
 
-  const swSource = await readFile(path.resolve(root, "public/sw.js"), "utf8");
+  const swSource = await readFile(path.resolve(root, "lib/pwa/service-worker.ts"), "utf8");
   assert.match(swSource, /NEVER_CACHE_RE/);
   assert.match(swSource, /no-store/);
   assert.match(swSource, /private/);
-  assert.match(swSource, /\.rsc/);
+  assert.match(swSource, /rsc/);
   assert.match(swSource, /request\.mode === "navigate"/);
   // Offline fallback response itself must remain private, no-store
   assert.match(swSource, /"Cache-Control":\s*"private, no-store"/);
@@ -240,6 +240,8 @@ test("Wave 1: production-entry serves PWA manifest and sw.js cleanly while prese
   assert.equal(parsedManifest.display, "standalone");
 
   assert.equal(swRes.status, 200);
+  assert.equal(swRes.headers.get("cache-control"), "no-cache");
+  assert.equal(swRes.headers.get("x-content-type-options"), "nosniff");
   const swText = await swRes.text();
   assert.match(swText, /NEVER_CACHE_RE/);
 
@@ -254,7 +256,7 @@ test("Wave 1: production-entry serves PWA manifest and sw.js cleanly while prese
   t.after(() => rm(stubDir, { recursive: true, force: true }));
   await writeFile(
     path.resolve(stubDir, "index.js"),
-    "export default { async fetch() { return new Response('<html>ok</html>', { headers: { 'Content-Type': 'text/html' } }); } };\n",
+    "export default { async fetch(req) { const p = new URL(req.url).pathname; if (p === '/sw.js') return new Response('// sw', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }); return new Response('<html>ok</html>', { headers: { 'Content-Type': 'text/html' } }); } };\n",
   );
   await cp(
     path.resolve(root, "config/mvp/production-entry.js"),

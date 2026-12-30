@@ -1,4 +1,8 @@
-/* Lightweight static-shell Service Worker for 台灣足球人 (FOOTBALL 101).
+/**
+ * Static-only PWA Service Worker served from the audited Worker bundle at `/sw.js`.
+ *
+ * Serving from TypeScript keeps every byte covered by `build/rsc-audit.ts`
+ * without introducing untracked JS files into `dist/client/`.
  *
  * Strict compliance invariants:
  * - NEVER caches dynamic HTML pages, RSC (.rsc) payloads, /api/*, /admin*,
@@ -8,7 +12,7 @@
  * - For navigation requests, always uses network-first and falls back to an
  *   inline offline notice ONLY when the network is completely unreachable.
  */
-const STATIC_CACHE = "tf-static-v1";
+export const SERVICE_WORKER_SOURCE = `const STATIC_CACHE = "tf-static-v1";
 const PRECACHE_URLS = [
   "/favicon.svg",
   "/pwa-icon.svg",
@@ -16,11 +20,11 @@ const PRECACHE_URLS = [
 ];
 
 const STATIC_ASSET_RE =
-  /^\/(?:_next\/static\/|assets\/)[a-zA-Z0-9_./-]+$|^\/(?:favicon|pwa-icon)\.svg$|^\/manifest\.webmanifest$/;
+  /^\\/(?:_next\\/static\\/|assets\\/)[a-zA-Z0-9_./-]+$|^\\/(?:favicon|pwa-icon)\\.svg$|^\\/manifest\\.webmanifest$/;
 const NEVER_CACHE_RE =
-  /^\/(?:api|admin|_vinext\/image)(?:\/|$)|\.rsc$/i;
+  /^\\/(?:api|admin|_vinext\\/image)(?:\\/|$)|\\.rsc$/i;
 
-const OFFLINE_HTML = `<!doctype html>
+const OFFLINE_HTML = \`<!doctype html>
 <html lang="zh-Hant-TW">
 <head>
 <meta charset="utf-8" />
@@ -41,7 +45,7 @@ const OFFLINE_HTML = `<!doctype html>
   <button type="button" onclick="location.reload()">重新連線載入</button>
 </main>
 </body>
-</html>`;
+</html>\`;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -117,3 +121,17 @@ self.addEventListener("fetch", (event) => {
     }),
   );
 });
+`;
+
+export function serveServiceWorkerResponse(method: string): Response {
+  const headers = {
+    "Content-Type": "text/javascript; charset=utf-8",
+    "Cache-Control": "no-cache",
+    "Service-Worker-Allowed": "/",
+    "X-Content-Type-Options": "nosniff",
+  };
+  return new Response(method === "HEAD" ? null : SERVICE_WORKER_SOURCE, {
+    status: 200,
+    headers,
+  });
+}

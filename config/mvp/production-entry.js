@@ -6,7 +6,7 @@ const p0Api = /^\/api\/(?:matches|news(?:\/[a-zA-Z0-9_-]+)?|search)\/?$/;
 const v11Pages = /^\/(?:leagues|matches(?:\/[a-z0-9-]+)?|search|my-football|about)(?:\/|\.rsc)?$/;
 const v11Api = /^\/api\/(?:matches|search)\/?$/;
 const guidePages = /^\/guides(?:\/[a-z0-9-]+)?(?:\/|\.rsc)?$/;
-const asset = /^\/(?:_next\/static\/|assets\/)[a-zA-Z0-9_./-]+$|^\/[a-zA-Z0-9_-]+\.(?:svg|png|ico|webp|jpg|jpeg|avif|woff2?)$|^\/(?:manifest\.webmanifest|sw\.js)$/;
+const asset = /^\/(?:_next\/static\/|assets\/)[a-zA-Z0-9_./-]+$|^\/[a-zA-Z0-9_-]+\.(?:svg|png|ico|webp|jpg|jpeg|avif|woff2?)$|^\/manifest\.webmanifest$/;
 
 function grantedMatchProvider(env, now = Date.now()) {
   if (env.MVP_STAGE !== "production" ||
@@ -74,7 +74,7 @@ export default {
     const guidesPublicAllowed = isV13Full && env.MVP_GUIDES_ENABLED === "enabled";
     const pages = newsPublicAllowed ? p0Pages : v11Pages;
     const api = newsPublicAllowed ? p0Api : v11Api;
-    if (!isAsset && !["/","/.rsc","/index.rsc","/robots.txt","/sitemap.xml"].includes(p) &&
+    if (!isAsset && !["/","/.rsc","/index.rsc","/robots.txt","/sitemap.xml","/sw.js"].includes(p) &&
         !pages.test(p) && !api.test(p) && !(guidesPublicAllowed && guidePages.test(p))) return deny();
     const response = isAsset ? await env.ASSETS.fetch(request) : await site.fetch(request,env,ctx);
     const headers = new Headers(response.headers);
