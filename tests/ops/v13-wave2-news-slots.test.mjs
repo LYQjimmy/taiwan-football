@@ -449,4 +449,115 @@ test("Wave 2 (P1-01): Flag evaluation & news readers fail closed on production/r
   );
   assert.deepEqual(listedOff.articles, []);
   assert.equal(d1Calls, 0);
+
+  // 7. P1-01-R1: Empty env, missing/invalid MVP_STAGE, and cross-mode production flag violations MUST strictly fail closed
+  const failClosedCases = [
+    ["empty env {}", {}],
+    [
+      "missing MVP_STAGE with all features enabled",
+      {
+        MVP_MATCHES_READ: "enabled",
+        MVP_NEWS_READ: "multi-source",
+        MVP_GUIDES_ENABLED: "enabled",
+      },
+    ],
+    [
+      "invalid MVP_STAGE",
+      {
+        MVP_STAGE: "dev",
+        MVP_MATCHES_READ: "enabled",
+        MVP_NEWS_READ: "multi-source",
+        MVP_GUIDES_ENABLED: "enabled",
+      },
+    ],
+    [
+      "production + p0 + MVP_NEWS_READ=multi-source",
+      {
+        MVP_STAGE: "production",
+        MVP_RELEASE_MODE: "p0",
+        MVP_NEWS_READ: "multi-source",
+      },
+    ],
+    [
+      "production + v1.2-news + MVP_NEWS_READ=433",
+      {
+        MVP_STAGE: "production",
+        MVP_RELEASE_MODE: "v1.2-news",
+        MVP_MATCHES_READ: "enabled",
+        MVP_NEWS_READ: "433",
+      },
+    ],
+    [
+      "production + v1.3-full + MVP_NEWS_READ=433",
+      {
+        MVP_STAGE: "production",
+        MVP_RELEASE_MODE: "v1.3-full",
+        MVP_MATCHES_READ: "enabled",
+        MVP_NEWS_READ: "433",
+        MVP_GUIDES_ENABLED: "enabled",
+      },
+    ],
+    [
+      "production + v1.1-matches + MVP_GUIDES_ENABLED=enabled",
+      {
+        MVP_STAGE: "production",
+        MVP_RELEASE_MODE: "v1.1-matches",
+        MVP_MATCHES_READ: "enabled",
+        MVP_GUIDES_ENABLED: "enabled",
+      },
+    ],
+    [
+      "production + unknown MVP_RELEASE_MODE",
+      {
+        MVP_STAGE: "production",
+        MVP_RELEASE_MODE: "v9.9-unknown",
+        MVP_MATCHES_READ: "enabled",
+      },
+    ],
+  ];
+
+  for (const [label, envCase] of failClosedCases) {
+    const resolved = dbMod.resolveDeployedReadsFromEnv(envCase);
+    assert.equal(resolved.isFailClosed, true, `${label}: isFailClosed`);
+    assert.equal(resolved.news, false, `${label}: news`);
+    assert.equal(resolved.newsMode, "off", `${label}: newsMode`);
+    assert.equal(resolved.matches, false, `${label}: matches`);
+    assert.equal(resolved.guides, false, `${label}: guides`);
+    assert.deepEqual(resolved.allowedMatchProviders, [], `${label}: allowedMatchProviders`);
+    assert.equal(await dbMod.isPublicNewsNavEnabled(resolved), false, `${label}: news nav`);
+    assert.equal(await dbMod.isPublicNewsSitemapEnabled(resolved), false, `${label}: news sitemap`);
+    assert.equal(await dbMod.isPublicGuidesNavEnabled(resolved), false, `${label}: guides nav`);
+  }
+
+  // 8. P1-01-R1: Non-test Node runtime (without NODE_TEST_CONTEXT / NODE_ENV=test / MVP_LOCAL_NODE_TEST=1) MUST fail closed
+  const nonTestNodeFallback = await dbMod.evaluateDeployedReads({
+    isWorkerRuntime: false,
+    isNodeRuntime: true,
+    processEnv: {},
+    loadEnv: async () => {
+      const err = new Error("Only URLs with a scheme in: file, data, and node are supported");
+      err.code = "ERR_UNSUPPORTED_ESM_URL_SCHEME";
+      throw err;
+    },
+  });
+  assert.equal(nonTestNodeFallback.isFailClosed, true);
+  assert.equal(nonTestNodeFallback.news, false);
+  assert.equal(nonTestNodeFallback.matches, false);
+  assert.equal(nonTestNodeFallback.guides, false);
+  assert.deepEqual(nonTestNodeFallback.allowedMatchProviders, []);
+  assert.equal(await dbMod.isPublicNewsSitemapEnabled(nonTestNodeFallback), false);
+
+  // Explicit non-production Node test context still works for unit tests
+  const explicitNodeTestFallback = await dbMod.evaluateDeployedReads({
+    isWorkerRuntime: false,
+    isNodeRuntime: true,
+    processEnv: { NODE_TEST_CONTEXT: "child-v8" },
+    loadEnv: async () => {
+      const err = new Error("Only URLs with a scheme in: file, data, and node are supported");
+      err.code = "ERR_UNSUPPORTED_ESM_URL_SCHEME";
+      throw err;
+    },
+  });
+  assert.equal(explicitNodeTestFallback.isFailClosed, false);
+  assert.equal(explicitNodeTestFallback.isLocalNodeTestContext, true);
 });

@@ -13,10 +13,14 @@ type D1TestGlobal = typeof globalThis & {
 };
 
 export type DeployedReadsEnv = MatchRelease & {
+  P0_PUBLIC?: string;
   MVP_NEWS_READ?: string;
   MVP_MATCHES_READ?: string;
+  MVP_NEWS_INTEL_INGEST?: string;
   MVP_GUIDES_ENABLED?: string;
   MVP_RELEASE_MODE?: string;
+  REL_ADMIN_ORIGIN?: string;
+  REL_NEWS_SYNC?: string;
 };
 
 export type DeployedReads = {
@@ -28,7 +32,7 @@ export type DeployedReads = {
   guides: boolean;
   allowedMatchProviders: readonly ("api_football" | "football_data")[];
   footballDataCrestAllowed: boolean;
-  /** True when flag resolution failed closed due to missing/errored runtime env. */
+  /** True when flag resolution failed closed due to missing/invalid/errored runtime env. */
   isFailClosed: boolean;
   /**
    * True ONLY inside an explicit non-production Node.js unit test process
@@ -74,55 +78,280 @@ function isMissingCloudflareSchemeInNode(error: unknown): boolean {
   );
 }
 
+function hasExplicitNodeTestSignal(
+  procEnv: Record<string, string | undefined> | undefined,
+): boolean {
+  if (!procEnv) return false;
+  return (
+    Boolean(procEnv.NODE_TEST_CONTEXT) ||
+    procEnv.NODE_ENV === "test" ||
+    procEnv.MVP_LOCAL_NODE_TEST === "1"
+  );
+}
+
+function isOffOrUnset(value: unknown): boolean {
+  return value === undefined || value === "" || value === "off";
+}
+
+function isEnabledOrOffOrUnset(value: unknown): boolean {
+  return value === "enabled" || isOffOrUnset(value);
+}
+
+function isValidMatchSyncFlag(value: unknown): boolean {
+  return (
+    isOffOrUnset(value) ||
+    value === "football-data" ||
+    value === "api-football"
+  );
+}
+
+/**
+ * Validates runtime flags strictly fail-closed:
+ * - Missing, empty, or unrecognized `MVP_STAGE` (must be `"production"` or `"staging"`)
+ *   immediately returns `CLOSED_DEPLOYED_READS`.
+ * - In `"production"`, enforces the exact release-mode flag matrix aligned 100% with
+ *   `config/mvp/production-entry.js` (`p0`, `v1.1-matches`, `v1.2-news`, `v1.3-full`);
+ *   any invalid release mode or cross-mode flag violation returns `CLOSED_DEPLOYED_READS`.
+ */
 export function resolveDeployedReadsFromEnv(
   env: DeployedReadsEnv | null | undefined,
 ): DeployedReads {
   if (!env || typeof env !== "object") {
     return CLOSED_DEPLOYED_READS;
   }
-  const releaseMode =
-    typeof env.MVP_RELEASE_MODE === "string" && env.MVP_RELEASE_MODE.trim()
-      ? env.MVP_RELEASE_MODE.trim()
-      : null;
-  const isProduction = env.MVP_STAGE === "production";
-  const rawNewsMode =
-    env.MVP_NEWS_READ === "multi-source"
-      ? ("multi-source" as const)
-      : env.MVP_NEWS_READ === "433"
-        ? ("433" as const)
-        : ("off" as const);
-  const newsMode = releaseMode === "v1.1-matches" ? ("off" as const) : rawNewsMode;
-  const matchesEnabled = env.MVP_MATCHES_READ === "enabled";
-  const guidesEnabled =
-    env.MVP_GUIDES_ENABLED === "enabled" &&
-    (!isProduction || releaseMode === "v1.3-full");
-  const grantedProvider = isProduction ? matchGrantProvider(env) : null;
-  const allowedMatchProviders: readonly ("api_football" | "football_data")[] =
-    !matchesEnabled
-      ? []
-      : isProduction
-        ? grantedProvider
-          ? [grantedProvider === "football-data" ? "football_data" : "api_football"]
-          : []
-        : ["api_football", "football_data"];
 
-  return {
-    stage: typeof env.MVP_STAGE === "string" ? env.MVP_STAGE : null,
-    releaseMode,
-    news: newsMode !== "off",
-    newsMode,
-    matches: matchesEnabled,
-    guides: guidesEnabled,
-    allowedMatchProviders,
-    footballDataCrestAllowed: footballDataCrestAllowed(env),
-    isFailClosed: false,
-    isLocalNodeTestContext: false,
-  };
+  const stage = typeof env.MVP_STAGE === "string" ? env.MVP_STAGE.trim() : "";
+  if (stage !== "production" && stage !== "staging") {
+    return CLOSED_DEPLOYED_READS;
+  }
+
+  const rawReleaseMode =
+    typeof env.MVP_RELEASE_MODE === "string" ? env.MVP_RELEASE_MODE.trim() : "";
+
+  if (stage === "staging") {
+    if (
+      env.MVP_NEWS_READ !== undefined &&
+      env.MVP_NEWS_READ !== "" &&
+      env.MVP_NEWS_READ !== "off" &&
+      env.MVP_NEWS_READ !== "433" &&
+      env.MVP_NEWS_READ !== "multi-source"
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    if (!isEnabledOrOffOrUnset(env.MVP_MATCHES_READ)) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    if (!isEnabledOrOffOrUnset(env.MVP_GUIDES_ENABLED)) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    const newsMode =
+      env.MVP_NEWS_READ === "multi-source"
+        ? ("multi-source" as const)
+        : env.MVP_NEWS_READ === "433"
+          ? ("433" as const)
+          : ("off" as const);
+    const matchesEnabled = env.MVP_MATCHES_READ === "enabled";
+    const guidesEnabled = env.MVP_GUIDES_ENABLED === "enabled";
+    return {
+      stage: "staging",
+      releaseMode: rawReleaseMode || null,
+      news: newsMode !== "off",
+      newsMode,
+      matches: matchesEnabled,
+      guides: guidesEnabled,
+      allowedMatchProviders: matchesEnabled
+        ? ["api_football", "football_data"]
+        : [],
+      footballDataCrestAllowed: footballDataCrestAllowed(env),
+      isFailClosed: false,
+      isLocalNodeTestContext: false,
+    };
+  }
+
+  // stage === "production"
+  // Internal pre-v1.1 direct-worker control-plane contexts (private admin / 433 / matches-release)
+  // have no MVP_RELEASE_MODE and no P0_PUBLIC, and carry explicit operator/schedule/grant bindings.
+  const isInternalDirectWorkerContext =
+    rawReleaseMode === "" &&
+    env.P0_PUBLIC === undefined &&
+    Boolean(env.REL_ADMIN_ORIGIN || env.REL_NEWS_SYNC || env.MVP_MATCHES_GRANT_REF);
+
+  if (isInternalDirectWorkerContext) {
+    if (
+      env.MVP_NEWS_READ !== undefined &&
+      env.MVP_NEWS_READ !== "" &&
+      env.MVP_NEWS_READ !== "off" &&
+      env.MVP_NEWS_READ !== "433" &&
+      env.MVP_NEWS_READ !== "multi-source"
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    if (!isEnabledOrOffOrUnset(env.MVP_MATCHES_READ) || !isOffOrUnset(env.MVP_GUIDES_ENABLED)) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    const newsMode =
+      env.MVP_NEWS_READ === "multi-source"
+        ? ("multi-source" as const)
+        : env.MVP_NEWS_READ === "433"
+          ? ("433" as const)
+          : ("off" as const);
+    const matchesEnabled = env.MVP_MATCHES_READ === "enabled";
+    const grantedProvider = matchGrantProvider(env);
+    const allowedMatchProviders: readonly ("api_football" | "football_data")[] =
+      !matchesEnabled
+        ? []
+        : grantedProvider
+          ? [grantedProvider === "football-data" ? "football_data" : "api_football"]
+          : [];
+    return {
+      stage: "production",
+      releaseMode: null,
+      news: newsMode !== "off",
+      newsMode,
+      matches: matchesEnabled,
+      guides: false,
+      allowedMatchProviders,
+      footballDataCrestAllowed: footballDataCrestAllowed(env),
+      isFailClosed: false,
+      isLocalNodeTestContext: false,
+    };
+  }
+
+  // Strict production release-mode matrix aligned 100% with config/mvp/production-entry.js
+  const effectiveMode = rawReleaseMode || "p0";
+
+  if (effectiveMode === "p0") {
+    if (
+      !isOffOrUnset(env.MVP_MATCHES_READ) ||
+      !isOffOrUnset(env.MVP_NEWS_READ) ||
+      !isOffOrUnset(env.MVP_MATCHES_SYNC) ||
+      !isOffOrUnset(env.MVP_NEWS_INTEL_INGEST) ||
+      !isOffOrUnset(env.MVP_GUIDES_ENABLED)
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    return {
+      stage: "production",
+      releaseMode: "p0",
+      news: false,
+      newsMode: "off",
+      matches: false,
+      guides: false,
+      allowedMatchProviders: [],
+      footballDataCrestAllowed: false,
+      isFailClosed: false,
+      isLocalNodeTestContext: false,
+    };
+  }
+
+  if (effectiveMode === "v1.1-matches") {
+    if (
+      !isOffOrUnset(env.MVP_NEWS_READ) ||
+      !isOffOrUnset(env.MVP_NEWS_INTEL_INGEST) ||
+      !isOffOrUnset(env.MVP_GUIDES_ENABLED) ||
+      !isEnabledOrOffOrUnset(env.MVP_MATCHES_READ) ||
+      !isValidMatchSyncFlag(env.MVP_MATCHES_SYNC)
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    const matchesEnabled = env.MVP_MATCHES_READ === "enabled";
+    const grantedProvider = matchGrantProvider(env);
+    return {
+      stage: "production",
+      releaseMode: "v1.1-matches",
+      news: false,
+      newsMode: "off",
+      matches: matchesEnabled,
+      guides: false,
+      allowedMatchProviders:
+        matchesEnabled && grantedProvider
+          ? [grantedProvider === "football-data" ? "football_data" : "api_football"]
+          : [],
+      footballDataCrestAllowed: footballDataCrestAllowed(env),
+      isFailClosed: false,
+      isLocalNodeTestContext: false,
+    };
+  }
+
+  if (effectiveMode === "v1.2-news") {
+    const validNewsRead =
+      env.MVP_NEWS_READ === "multi-source" || isOffOrUnset(env.MVP_NEWS_READ);
+    if (
+      !validNewsRead ||
+      !isOffOrUnset(env.MVP_GUIDES_ENABLED) ||
+      !isEnabledOrOffOrUnset(env.MVP_MATCHES_READ) ||
+      !isValidMatchSyncFlag(env.MVP_MATCHES_SYNC) ||
+      !isEnabledOrOffOrUnset(env.MVP_NEWS_INTEL_INGEST)
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    const newsMode =
+      env.MVP_NEWS_READ === "multi-source"
+        ? ("multi-source" as const)
+        : ("off" as const);
+    const matchesEnabled = env.MVP_MATCHES_READ === "enabled";
+    const grantedProvider = matchGrantProvider(env);
+    return {
+      stage: "production",
+      releaseMode: "v1.2-news",
+      news: newsMode === "multi-source",
+      newsMode,
+      matches: matchesEnabled,
+      guides: false,
+      allowedMatchProviders:
+        matchesEnabled && grantedProvider
+          ? [grantedProvider === "football-data" ? "football_data" : "api_football"]
+          : [],
+      footballDataCrestAllowed: footballDataCrestAllowed(env),
+      isFailClosed: false,
+      isLocalNodeTestContext: false,
+    };
+  }
+
+  if (effectiveMode === "v1.3-full") {
+    const validNewsRead =
+      env.MVP_NEWS_READ === "multi-source" || isOffOrUnset(env.MVP_NEWS_READ);
+    if (
+      !validNewsRead ||
+      !isEnabledOrOffOrUnset(env.MVP_GUIDES_ENABLED) ||
+      !isEnabledOrOffOrUnset(env.MVP_MATCHES_READ) ||
+      !isValidMatchSyncFlag(env.MVP_MATCHES_SYNC) ||
+      !isEnabledOrOffOrUnset(env.MVP_NEWS_INTEL_INGEST)
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    const newsMode =
+      env.MVP_NEWS_READ === "multi-source"
+        ? ("multi-source" as const)
+        : ("off" as const);
+    const matchesEnabled = env.MVP_MATCHES_READ === "enabled";
+    const guidesEnabled = env.MVP_GUIDES_ENABLED === "enabled";
+    const grantedProvider = matchGrantProvider(env);
+    return {
+      stage: "production",
+      releaseMode: "v1.3-full",
+      news: newsMode === "multi-source",
+      newsMode,
+      matches: matchesEnabled,
+      guides: guidesEnabled,
+      allowedMatchProviders:
+        matchesEnabled && grantedProvider
+          ? [grantedProvider === "football-data" ? "football_data" : "api_football"]
+          : [],
+      footballDataCrestAllowed: footballDataCrestAllowed(env),
+      isFailClosed: false,
+      isLocalNodeTestContext: false,
+    };
+  }
+
+  // Unknown MVP_RELEASE_MODE fails closed
+  return CLOSED_DEPLOYED_READS;
 }
 
 /**
- * Pure, testable flag evaluator enforcing fail-closed behavior in production
- * or whenever runtime flags cannot be reliably loaded.
+ * Pure, testable flag evaluator enforcing fail-closed behavior in production,
+ * in Cloudflare Workers, on invalid/missing stage/flags, or outside an explicit
+ * non-production Node.js test harness.
  */
 export async function evaluateDeployedReads(options?: {
   loadEnv?: () => Promise<DeployedReadsEnv | null | undefined>;
@@ -151,12 +380,13 @@ export async function evaluateDeployedReads(options?: {
     }
     return resolveDeployedReadsFromEnv(env);
   } catch (error) {
-    // Strictly fail closed in Cloudflare Workers, in production stage, or on any
-    // unexpected runtime/loader failure.
+    // Strictly fail closed in Cloudflare Workers, in production stage, outside
+    // an explicit Node.js test context, or on any unexpected loader failure.
     if (
       isWorker ||
       !isNode ||
       procEnv?.MVP_STAGE === "production" ||
+      !hasExplicitNodeTestSignal(procEnv) ||
       !isMissingCloudflareSchemeInNode(error)
     ) {
       return CLOSED_DEPLOYED_READS;
@@ -191,8 +421,8 @@ export async function deployedReads(): Promise<DeployedReads> {
 
 /**
  * Returns whether public UI navigation should link to `/transfer-news`.
- * Strictly fails closed (`false`) when flags are unavailable, in `v1.1-matches`,
- * or when `MVP_NEWS_READ === "off"`.
+ * Strictly fails closed (`false`) when flags are unavailable, invalid,
+ * in `v1.1-matches`, or when `MVP_NEWS_READ === "off"`.
  */
 export async function isPublicNewsNavEnabled(
   readsOverride?: DeployedReads,
@@ -205,10 +435,9 @@ export async function isPublicNewsNavEnabled(
 
 /**
  * Returns whether `/sitemap.xml` should include `/transfer-news`.
- * Aligns strictly with `config/mvp/production-entry.js`:
- * - fail-closed / `v1.1-matches`: false
- * - `p0` (or explicit non-production Node test context): true
- * - `v1.2-news` / `v1.3-full`: true only when `reads.news` is enabled
+ * Strictly fails closed (`false`) on any fail-closed/invalid/empty env.
+ * Only includes `/transfer-news` for verified `p0`, enabled `v1.2-news`/`v1.3-full`,
+ * or an explicit non-production Node test context.
  */
 export async function isPublicNewsSitemapEnabled(
   readsOverride?: DeployedReads,
@@ -217,7 +446,7 @@ export async function isPublicNewsSitemapEnabled(
   if (reads.isFailClosed) return false;
   if (reads.isLocalNodeTestContext) return reads.news;
   if (reads.releaseMode === "v1.1-matches") return false;
-  if (!reads.releaseMode || reads.releaseMode === "p0") return true;
+  if (reads.stage === "production" && reads.releaseMode === "p0") return true;
   return reads.news;
 }
 

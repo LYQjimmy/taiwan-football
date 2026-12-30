@@ -4,31 +4,31 @@
  * Serving from TypeScript keeps every byte covered by `build/rsc-audit.ts`
  * without introducing untracked JS files into `dist/client/`.
  *
- * Strict compliance invariants (P1-02 hardened):
+ * Strict compliance invariants (P1-02 & P1-02-R1 hardened):
  * 1. Install precache verifies HTTP 200, no `no-store`/`private`, and expected
  *    static `Content-Type` before calling `cache.put` (never blind `cache.addAll`).
- * 2. Explicitly bypasses `_rsc` query parameter, `RSC` header, `.rsc` suffix,
- *    `/api/*`, `/admin*`, non-GET requests, and HTML navigations.
+ * 2. Explicitly bypasses `_rsc` query parameter, `RSC: 1` header, `.rsc` suffix,
+ *    `/api/*`, `/admin*`, `/assets/*`, non-GET requests, and HTML navigations.
  * 3. Validates `Content-Type` on every response before caching; explicitly rejects
- *    `text/html`, `text/x-component`, and non-manifest `application/json`.
- * 4. Only content-hashed immutable assets (`/_next/static/*`, `/assets/*`) use
- *    cache-first; unhashed static files (`/manifest.webmanifest`, `/favicon.svg`,
- *    `/pwa-icon.svg`) use network-first and purge stale cache entries if upstream
- *    revokes cacheability (`no-store`/`private`) or stops returning a valid static MIME.
+ *    `text/html`, `text/x-component`, `application/xhtml+xml`, and non-manifest JSON.
+ * 4. ZERO prefix-based `cache-first` locking: `/assets/*` is never cached at all,
+ *    and all controlled static shell assets (`/manifest.webmanifest`, `/favicon.svg`,
+ *    `/pwa-icon.svg`, `/_next/static/*`) use revalidated `network-first` with
+ *    `fetch(request, { cache: "no-cache" })`. Whenever upstream returns non-200,
+ *    `no-store`/`private`, or disallowed `Content-Type`, stale cache entries are
+ *    immediately purged via `cache.delete(request)` and never re-cached.
  */
-export const SERVICE_WORKER_SOURCE = `const STATIC_CACHE = "tf-static-v2";
+export const SERVICE_WORKER_SOURCE = `const STATIC_CACHE = "tf-static-v3";
 const PRECACHE_URLS = [
   "/favicon.svg",
   "/pwa-icon.svg",
   "/manifest.webmanifest",
 ];
 
-const IMMUTABLE_HASHED_ASSET_RE =
-  /^\\/(?:_next\\/static\\/|assets\\/)[a-zA-Z0-9_./-]+$/;
-const MUTABLE_STATIC_ASSET_RE =
-  /^\\/(?:favicon|pwa-icon)\\.svg$|^\\/manifest\\.webmanifest$/;
+const REVALIDATED_STATIC_ASSET_RE =
+  /^\\/(?:favicon|pwa-icon)\\.svg$|^\\/manifest\\.webmanifest$|^\\/_next\\/static\\/[a-zA-Z0-9_./-]+$/;
 const NEVER_CACHE_RE =
-  /^\\/(?:api|admin|_vinext\\/image)(?:\\/|$)|\\.rsc$/i;
+  /^\\/(?:api|admin|assets|_vinext\\/image)(?:\\/|$)|\\.rsc$/i;
 
 const FORBIDDEN_CONTENT_TYPES = new Set([
   "text/html",
@@ -120,7 +120,7 @@ self.addEventListener("install", (event) => {
       .then(async (cache) => {
         for (const assetPath of PRECACHE_URLS) {
           try {
-            const response = await fetch(assetPath, { cache: "no-store" });
+            const response = await fetch(assetPath, { cache: "no-cache" });
             if (isSafeStaticResponse(response, assetPath)) {
               await cache.put(assetPath, response.clone());
             } else {
@@ -162,8 +162,8 @@ self.addEventListener("fetch", (event) => {
   }
   if (url.origin !== self.location.origin) return;
 
-  // Explicitly bypass RSC requests (both ?_rsc= query and .rsc suffix / RSC header),
-  // API endpoints, admin paths, and image transforms.
+  // Explicitly bypass RSC requests (?_rsc=, RSC: 1 header, .rsc), API, admin,
+  // image transforms, and all /assets/* paths.
   if (
     url.searchParams.has("_rsc") ||
     (request.headers && request.headers.get("rsc") === "1") ||
@@ -189,52 +189,32 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Unhashed static assets (manifest, icons): network-first so revocation/updates
-  // take effect immediately; delete stale cache whenever upstream turns non-cacheable.
-  if (MUTABLE_STATIC_ASSET_RE.test(url.pathname)) {
-    event.respondWith(
-      fetch(request)
-        .then(async (response) => {
-          try {
-            const cache = await caches.open(STATIC_CACHE);
-            if (isSafeStaticResponse(response, url.pathname)) {
-              await cache.put(request, response.clone());
-            } else {
-              await cache.delete(request);
-            }
-          } catch {
-            // Ignore cache storage errors
-          }
-          return response;
-        })
-        .catch(async () => {
-          const cached = await caches.match(request);
-          if (cached) return cached;
-          return new Response(null, {
-            status: 503,
-            headers: { "Cache-Control": "private, no-store" },
-          });
-        }),
-    );
-    return;
-  }
-
-  // Content-hashed immutable build chunks only: cache-first with strict MIME/header check.
-  if (!IMMUTABLE_HASHED_ASSET_RE.test(url.pathname)) return;
+  // Controlled static shell assets only: revalidated network-first (zero cache-first locking).
+  if (!REVALIDATED_STATIC_ASSET_RE.test(url.pathname)) return;
 
   event.respondWith(
-    caches.match(request).then(async (cached) => {
-      if (cached) return cached;
-      const response = await fetch(request);
-      if (isSafeStaticResponse(response, url.pathname)) {
-        const clone = response.clone();
-        caches
-          .open(STATIC_CACHE)
-          .then((cache) => cache.put(request, clone))
-          .catch(() => undefined);
-      }
-      return response;
-    }),
+    fetch(request, { cache: "no-cache" })
+      .then(async (response) => {
+        try {
+          const cache = await caches.open(STATIC_CACHE);
+          if (isSafeStaticResponse(response, url.pathname)) {
+            await cache.put(request, response.clone());
+          } else {
+            await cache.delete(request);
+          }
+        } catch {
+          // Ignore cache storage errors
+        }
+        return response;
+      })
+      .catch(async () => {
+        const cached = await caches.match(request);
+        if (cached) return cached;
+        return new Response(null, {
+          status: 503,
+          headers: { "Cache-Control": "private, no-store" },
+        });
+      }),
   );
 });
 `;

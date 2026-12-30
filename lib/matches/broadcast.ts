@@ -2,6 +2,7 @@ import { formatTaipeiKickoff } from "./normalize";
 
 export type BroadcastVerificationLevel =
   | "primary_rights"
+  | "unverified_override"
   | "unverified"
   | "announcement_pending";
 
@@ -56,7 +57,8 @@ export type TaipeiViewingSlot = {
 
 const ELTA_ANNOUNCEMENT_SOURCE =
   "https://eltaott.tv/customer/announcement_content/51";
-const DAZN_TW_NEWS_SOURCE = "https://www.dazn.com/zh-TW/news";
+const DAZN_TW_NEWS_SOURCE =
+  "https://www.dazn.com/zh-TW/news/%E8%B6%B3%E7%90%83/%E4%B8%96%E7%95%8C%E7%9B%83%E5%86%A0%E8%BB%8D%E5%9B%9E%E5%88%B0%E5%86%A0%E8%BB%8D%E7%9A%84%E7%94%A2%E5%9C%B0-2026-27%E8%A5%BF%E7%94%B2816%E9%96%8B%E8%B8%A2dazn%E5%85%A8%E5%8F%B0%E7%8D%A8%E5%AE%B6%E8%BD%89%E6%92%AD/1wmy9iafv6bnp145trx4foneuz";
 const VERIFIED_SEASON_26_27 = "2026/27";
 const VERIFIED_DATE = "2026-12-31";
 const DEFAULT_DISCLAIMER = "實際轉播場次與頻道以各合法平台官方節目表為準";
@@ -71,11 +73,12 @@ export const LEAGUE_BROADCAST_RULES: Record<string, TaiwanBroadcastRule> = {
     competitionSlug: "premier-league",
     season: VERIFIED_SEASON_26_27,
     rightsHolderZh: "愛爾達電視（ELTA）",
-    coverageScopeZh: "全季 380 場（Hami Video 無授權播出）",
+    coverageScopeZh:
+      "ELTA.tv 提供每輪精選場次，MOD 提供精選轉播，Hami Video 無授權播出",
     platformsZh: ["愛爾達體育台（ELTA.tv）", "中華電信 MOD"],
     shortLabelZh: "愛爾達 / MOD",
     disclaimerZh:
-      "Hami Video 無授權播出英超；實際轉播頻道與時段以愛爾達／MOD 官方節目表為準",
+      "ELTA.tv 提供每輪精選場次，MOD 提供精選轉播，Hami Video 無授權播出；實際轉播頻道與時段以愛爾達／MOD 官方節目表為準",
     verifiedLevel: "primary_rights",
     sourceUrl: ELTA_ANNOUNCEMENT_SOURCE,
     verifiedAt: VERIFIED_DATE,
@@ -300,7 +303,7 @@ function sanitizeOverrideEntry(raw: unknown): BroadcastOverrideEntry | null {
       : undefined;
   const sourceUrl =
     typeof obj.sourceUrl === "string" && obj.sourceUrl.startsWith("https://")
-      ? obj.sourceUrl.trim().slice(0, 256)
+      ? obj.sourceUrl.trim().slice(0, 512)
       : undefined;
   const verifiedAt =
     typeof obj.verifiedAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(obj.verifiedAt.trim())
@@ -353,9 +356,40 @@ export function parseBroadcastOverridesJson(
   }
 }
 
+function applyBroadcastOverride(
+  override: BroadcastOverrideEntry,
+  baseRule: TaiwanBroadcastRule,
+): ResolvedTaiwanBroadcast {
+  const hasOwnEvidence = Boolean(
+    override.sourceUrl &&
+      override.sourceUrl.startsWith("https://") &&
+      override.verifiedAt &&
+      /^\d{4}-\d{2}-\d{2}$/.test(override.verifiedAt),
+  );
+  return {
+    season: override.season ?? baseRule.season,
+    rightsHolderZh:
+      override.rightsHolderZh ??
+      (hasOwnEvidence ? baseRule.rightsHolderZh : "自訂覆寫（待查證）"),
+    coverageScopeZh:
+      override.coverageScopeZh ??
+      (hasOwnEvidence ? baseRule.coverageScopeZh : "依覆寫公告與官方節目表為準"),
+    platformsZh: override.platformsZh,
+    shortLabelZh: override.shortLabelZh,
+    fullLabelZh: override.platformsZh.join("、"),
+    disclaimerZh: override.disclaimerZh ?? DEFAULT_DISCLAIMER,
+    verifiedLevel: hasOwnEvidence ? "primary_rights" : "unverified_override",
+    sourceUrl: hasOwnEvidence ? override.sourceUrl! : null,
+    verifiedAt: hasOwnEvidence ? override.verifiedAt! : null,
+    isOverride: true,
+  };
+}
+
 /**
  * Resolves Taiwan legal broadcast display metadata for a competition or fixture.
  * Priority: fixtureId override -> competitionSlug override -> built-in league rules.
+ * Custom overrides without their own `sourceUrl` + `verifiedAt` never inherit
+ * `primary_rights`, `sourceUrl`, or `verifiedAt` from the base rule.
  */
 export function resolveTaiwanBroadcast(
   input: { competitionSlug: string; fixtureId?: string },
@@ -368,44 +402,12 @@ export function resolveTaiwanBroadcast(
       ? overrides.byFixtureId[input.fixtureId]
       : null;
   if (fixtureOverride) {
-    return {
-      season: fixtureOverride.season ?? baseRule.season,
-      rightsHolderZh: fixtureOverride.rightsHolderZh ?? baseRule.rightsHolderZh,
-      coverageScopeZh: fixtureOverride.coverageScopeZh ?? baseRule.coverageScopeZh,
-      platformsZh: fixtureOverride.platformsZh,
-      shortLabelZh: fixtureOverride.shortLabelZh,
-      fullLabelZh: fixtureOverride.platformsZh.join("、"),
-      disclaimerZh: fixtureOverride.disclaimerZh ?? DEFAULT_DISCLAIMER,
-      verifiedLevel: baseRule.verifiedLevel,
-      sourceUrl:
-        fixtureOverride.sourceUrl !== undefined
-          ? fixtureOverride.sourceUrl
-          : baseRule.sourceUrl,
-      verifiedAt:
-        fixtureOverride.verifiedAt !== undefined
-          ? fixtureOverride.verifiedAt
-          : baseRule.verifiedAt,
-      isOverride: true,
-    };
+    return applyBroadcastOverride(fixtureOverride, baseRule);
   }
 
   const compOverride = overrides?.byCompetitionSlug?.[input.competitionSlug] ?? null;
   if (compOverride) {
-    return {
-      season: compOverride.season ?? baseRule.season,
-      rightsHolderZh: compOverride.rightsHolderZh ?? baseRule.rightsHolderZh,
-      coverageScopeZh: compOverride.coverageScopeZh ?? baseRule.coverageScopeZh,
-      platformsZh: compOverride.platformsZh,
-      shortLabelZh: compOverride.shortLabelZh,
-      fullLabelZh: compOverride.platformsZh.join("、"),
-      disclaimerZh: compOverride.disclaimerZh ?? DEFAULT_DISCLAIMER,
-      verifiedLevel: baseRule.verifiedLevel,
-      sourceUrl:
-        compOverride.sourceUrl !== undefined ? compOverride.sourceUrl : baseRule.sourceUrl,
-      verifiedAt:
-        compOverride.verifiedAt !== undefined ? compOverride.verifiedAt : baseRule.verifiedAt,
-      isOverride: true,
-    };
+    return applyBroadcastOverride(compOverride, baseRule);
   }
 
   return {

@@ -30,11 +30,12 @@ after(async () => {
   await vite?.close();
 });
 
-test("Wave 3 (F-01..F-05): Verified 2026/27 Taiwan broadcast rules, metadata fields, overrides, and Asia/Taipei viewing slots", () => {
+test("Wave 3 (F-01..F-05 + R1): Verified 2026/27 Taiwan broadcast rules, metadata fields, evidence-checked overrides, and Asia/Taipei viewing slots", () => {
   const ELTA_URL = "https://eltaott.tv/customer/announcement_content/51";
-  const DAZN_URL = "https://www.dazn.com/zh-TW/news";
+  const DAZN_URL =
+    "https://www.dazn.com/zh-TW/news/%E8%B6%B3%E7%90%83/%E4%B8%96%E7%95%8C%E7%9B%83%E5%86%A0%E8%BB%8D%E5%9B%9E%E5%88%B0%E5%86%A0%E8%BB%8D%E7%9A%84%E7%94%A2%E5%9C%B0-2026-27%E8%A5%BF%E7%94%B2816%E9%96%8B%E8%B8%A2dazn%E5%85%A8%E5%8F%B0%E7%8D%A8%E5%AE%B6%E8%BD%89%E6%92%AD/1wmy9iafv6bnp145trx4foneuz";
 
-  // F-01: Premier League & Champions League -> ELTA.tv + MOD only (Hami Video excluded)
+  // F-01: Premier League & Champions League -> ELTA.tv + MOD only (Hami Video excluded; PL does NOT promise 380 matches)
   for (const slug of ["premier-league", "champions-league"]) {
     const rule = broadcastMod.resolveTaiwanBroadcast({ competitionSlug: slug });
     assert.equal(rule.season, "2026/27", slug);
@@ -46,6 +47,10 @@ test("Wave 3 (F-01..F-05): Verified 2026/27 Taiwan broadcast rules, metadata fie
     assert.deepEqual(rule.platformsZh, ["愛爾達體育台（ELTA.tv）", "中華電信 MOD"], slug);
     assert.equal(rule.isOverride, false);
   }
+  const plRule = broadcastMod.resolveTaiwanBroadcast({ competitionSlug: "premier-league" });
+  assert.doesNotMatch(plRule.coverageScopeZh, /380/, "Premier League must not promise all 380 matches");
+  assert.doesNotMatch(plRule.disclaimerZh, /380/, "Premier League disclaimer must not promise all 380 matches");
+  assert.match(plRule.coverageScopeZh, /ELTA\.tv 提供每輪精選場次，MOD 提供精選轉播，Hami Video 無授權播出/);
 
   // F-02: LaLiga -> DAZN Taiwan exclusive (NO ELTA!)
   const laliga = broadcastMod.resolveTaiwanBroadcast({ competitionSlug: "laliga" });
@@ -113,6 +118,10 @@ test("Wave 3 (F-01..F-05): Verified 2026/27 Taiwan broadcast rules, metadata fie
   );
   assert.equal(compOverride.isOverride, true);
   assert.equal(compOverride.shortLabelZh, "DAZN 獨家");
+  // R1 data quality: override WITHOUT its own sourceUrl/verifiedAt MUST downgrade and never inherit base primary_rights/sourceUrl/verifiedAt
+  assert.equal(compOverride.verifiedLevel, "unverified_override");
+  assert.equal(compOverride.sourceUrl, null);
+  assert.equal(compOverride.verifiedAt, null);
 
   const fixOverride = broadcastMod.resolveTaiwanBroadcast(
     { competitionSlug: "laliga", fixtureId: "fix_clasico" },
@@ -121,6 +130,31 @@ test("Wave 3 (F-01..F-05): Verified 2026/27 Taiwan broadcast rules, metadata fie
   assert.equal(fixOverride.isOverride, true);
   assert.equal(fixOverride.shortLabelZh, "DAZN 1 台");
   assert.equal(fixOverride.disclaimerZh, "國家德比特約轉播");
+  assert.equal(fixOverride.verifiedLevel, "unverified_override");
+  assert.equal(fixOverride.sourceUrl, null);
+  assert.equal(fixOverride.verifiedAt, null);
+
+  // Override WITH its own valid HTTPS sourceUrl & YYYY-MM-DD verifiedAt preserves its own evidence
+  const evidencedOverrides = broadcastMod.parseBroadcastOverridesJson(
+    JSON.stringify({
+      byFixtureId: {
+        fix_verified: {
+          platformsZh: ["DAZN Taiwan 1 台"],
+          shortLabelZh: "DAZN 1 台",
+          sourceUrl: "https://www.dazn.com/zh-TW/news/verified-fixture",
+          verifiedAt: "2026-12-30",
+        },
+      },
+    }),
+  );
+  const verifiedOverride = broadcastMod.resolveTaiwanBroadcast(
+    { competitionSlug: "laliga", fixtureId: "fix_verified" },
+    evidencedOverrides,
+  );
+  assert.equal(verifiedOverride.isOverride, true);
+  assert.equal(verifiedOverride.verifiedLevel, "primary_rights");
+  assert.equal(verifiedOverride.sourceUrl, "https://www.dazn.com/zh-TW/news/verified-fixture");
+  assert.equal(verifiedOverride.verifiedAt, "2026-12-30");
 
   // Malformed JSON fails closed cleanly
   assert.deepEqual(broadcastMod.parseBroadcastOverridesJson("{broken"), {});
@@ -185,6 +219,9 @@ test("Wave 3 (F-06..F-07): Editorial guides enforce draft/published isolation, s
     broadcastGuide.markdownBody,
   ].join("\n");
   assert.match(broadcastText, /DAZN Taiwan 全台獨家/);
+  assert.match(broadcastText, /全季 38 輪 380 場/);
+  assert.match(broadcastText, /ELTA\.tv 提供每輪精選場次、MOD 提供精選轉播/);
+  assert.doesNotMatch(broadcastText, /英超[^\n。]*380\s*場/);
   assert.match(broadcastText, /Hami Video 無授權播出/);
   assert.match(broadcastText, /德甲、義甲、法甲、歐霸、歐會/);
   assert.doesNotMatch(broadcastText, /UEFA\.tv/i);
@@ -406,6 +443,52 @@ test("Wave 3: v1.3-full feature flag smoothly enables /guides + sitemap + Sports
   assert.equal(closedUrls.includes("/matches"), true, "fail-closed sitemap keeps core static routes");
   assert.equal(closedUrls.includes("/transfer-news"), false, "fail-closed sitemap must omit /transfer-news");
   assert.equal(closedUrls.includes("/guides"), false, "fail-closed sitemap must omit /guides");
+
+  // P1-01-R1 sitemap boundary checks: empty env, missing MVP_STAGE, and cross-mode violations MUST exclude both /transfer-news and /guides
+  for (const [label, invalidEnv] of [
+    ["empty env {}", {}],
+    [
+      "missing MVP_STAGE with all flags enabled",
+      {
+        MVP_MATCHES_READ: "enabled",
+        MVP_NEWS_READ: "multi-source",
+        MVP_GUIDES_ENABLED: "enabled",
+      },
+    ],
+    [
+      "production + p0 + MVP_NEWS_READ=multi-source",
+      {
+        MVP_STAGE: "production",
+        MVP_RELEASE_MODE: "p0",
+        MVP_NEWS_READ: "multi-source",
+      },
+    ],
+    [
+      "production + v1.2-news + MVP_NEWS_READ=433",
+      {
+        MVP_STAGE: "production",
+        MVP_RELEASE_MODE: "v1.2-news",
+        MVP_MATCHES_READ: "enabled",
+        MVP_NEWS_READ: "433",
+      },
+    ],
+    [
+      "production + v1.3-full + MVP_NEWS_READ=433",
+      {
+        MVP_STAGE: "production",
+        MVP_RELEASE_MODE: "v1.3-full",
+        MVP_MATCHES_READ: "enabled",
+        MVP_NEWS_READ: "433",
+        MVP_GUIDES_ENABLED: "enabled",
+      },
+    ],
+  ]) {
+    const resolved = dbMod.resolveDeployedReadsFromEnv(invalidEnv);
+    assert.equal(resolved.isFailClosed, true, `${label} must fail closed`);
+    const urls = await urlsFor(resolved);
+    assert.equal(urls.includes("/transfer-news"), false, `${label}: sitemap must exclude /transfer-news`);
+    assert.equal(urls.includes("/guides"), false, `${label}: sitemap must exclude /guides`);
+  }
 
   const v11Urls = await urlsFor(
     dbMod.resolveDeployedReadsFromEnv({
