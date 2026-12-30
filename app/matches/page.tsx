@@ -12,12 +12,20 @@ import {
 } from "../../lib/matches/normalize";
 import { evaluateMatchFreshness } from "../../lib/matches/freshness";
 import { listAllUpcomingFixtures } from "../../lib/matches/public.server";
+import { displayTeamName } from "../../lib/matches/team-names";
 import {
   listPublishedNewsWithIntelligence,
   type PublicNewsArticle,
 } from "../../lib/news/public.server";
 import type { ArticleIntelligenceSummary } from "../../lib/news/intelligence/presentation";
-import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
+import {
+  absoluteUrl,
+  buildSportsEventListJsonLd,
+  defaultOgImage,
+  getRobotsMetadata,
+  SITE_NAME,
+} from "../../lib/seo";
+import JsonLd from "../JsonLd";
 import { CompetitionBadge } from "../components/CompetitionBadge";
 import { FavoriteCompetitionButton } from "../components/FavoriteButtons";
 import {
@@ -43,11 +51,13 @@ export const metadata: Metadata = {
     siteName: SITE_NAME,
     title: `比賽中心｜${SITE_NAME}`,
     description,
+    images: [defaultOgImage(`比賽中心｜${SITE_NAME}`)],
   },
   twitter: {
-    card: "summary",
+    card: "summary_large_image",
     title: `比賽中心｜${SITE_NAME}`,
     description,
+    images: [absoluteUrl("/og.png")],
   },
 };
 
@@ -106,8 +116,29 @@ export default async function MatchesPage({
     initialView = "upcoming";
   }
 
+  const sportsEventsJsonLd =
+    !result.unavailable && result.readState === "ready" && result.fixtures.length > 0
+      ? buildSportsEventListJsonLd(
+          result.fixtures.map((fixture) => ({
+            id: fixture.id,
+            kickoffAt: fixture.kickoffAt,
+            status: fixture.status,
+            homeTeamName: displayTeamName(fixture.homeTeam),
+            awayTeamName: displayTeamName(fixture.awayTeam),
+            competitionNameZh: fixture.competition.nameZh,
+            competitionShortName: fixture.competition.shortName,
+            competitionSlug: fixture.competition.slug,
+          })),
+          "/matches",
+          "跨聯賽未來足球賽程",
+          20,
+        )
+      : null;
+
   return (
-    <main>
+    <>
+      {sportsEventsJsonLd ? <JsonLd data={sportsEventsJsonLd} /> : null}
+      <main>
       <SiteNav active="matches" />
       <header className="hero hero--matches">
         <div className="hero__inner">
@@ -198,5 +229,6 @@ export default async function MatchesPage({
         </div>
       </div>
     </main>
+    </>
   );
 }

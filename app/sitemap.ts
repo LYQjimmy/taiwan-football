@@ -1,11 +1,13 @@
 import type { MetadataRoute } from "next";
+import { isPublicGuidesNavEnabled } from "../db";
+import { listPublishedGuides } from "../lib/editorial/guides";
 import {
   absoluteUrl,
   INDEXABLE_ROUTES,
   isIndexableEnvironment,
 } from "../lib/seo";
 
-export default function sitemap(): MetadataRoute.Sitemap {
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   if (!isIndexableEnvironment()) {
     return [];
   }
@@ -13,7 +15,16 @@ export default function sitemap(): MetadataRoute.Sitemap {
   const fallback: MetadataRoute.Sitemap = [{ url: absoluteUrl("/") }];
 
   try {
-    const entries = INDEXABLE_ROUTES.flatMap((route) => {
+    const guidesEnabled = await isPublicGuidesNavEnabled();
+    const routes: string[] = [...INDEXABLE_ROUTES];
+    if (guidesEnabled) {
+      routes.push("/guides");
+      for (const guide of listPublishedGuides()) {
+        routes.push(`/guides/${guide.slug}`);
+      }
+    }
+
+    const entries = routes.flatMap((route) => {
       try {
         const url = new URL(absoluteUrl(route));
 

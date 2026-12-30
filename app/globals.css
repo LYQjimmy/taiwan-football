@@ -1881,6 +1881,227 @@ h2 { margin: 0 0 clamp(2.5rem, 5vw, 4.5rem); font-size: clamp(2.15rem, 5vw, 4.25
   color: var(--muted);
 }
 
+/* v1.3 Taiwan Broadcast, Viewing Slots & Editorial Guides */
+.match-card__viewing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem;
+  margin-top: .55rem;
+}
+.match-broadcast-pill,
+.match-slot-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: .14rem .48rem;
+  font-size: .72rem;
+  font-weight: 700;
+  border-radius: 2px;
+  white-space: nowrap;
+}
+.match-broadcast-pill {
+  background: #edf3f0;
+  color: #164433;
+  border: 1px solid #c3d7cc;
+}
+.match-slot-pill--prime {
+  background: #dff0e6;
+  color: #0e4a2f;
+  border: 1px solid #96c7ab;
+}
+.match-slot-pill--late_night {
+  background: #f5edd6;
+  color: #6b4f11;
+  border: 1px solid #d9c382;
+}
+.match-slot-pill--overnight {
+  background: #e6e4f4;
+  color: #352b73;
+  border: 1px solid #bbb6e0;
+}
+.match-slot-pill--daytime {
+  background: #eef2f5;
+  color: #2f4558;
+  border: 1px solid #c8d3dc;
+}
+.matches-broadcast-banner {
+  margin: .6rem 0 0;
+  color: rgba(255,255,255,.88);
+  font-size: .9rem;
+  line-height: 1.6;
+}
+.guides-shell,
+.guide-detail {
+  width: min(1180px, calc(100% - 12vw));
+  margin: 0 auto;
+  padding: clamp(2.5rem, 6vw, 4.5rem) 0;
+}
+.guide-detail {
+  width: min(820px, calc(100% - 12vw));
+}
+.guides-section + .guides-section {
+  margin-top: 3.5rem;
+  padding-top: 2.5rem;
+  border-top: 1px solid var(--line);
+}
+.guides-filter-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .45rem;
+}
+.guides-filter-tabs a {
+  padding: .45rem .85rem;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  text-decoration: none;
+  font-size: .86rem;
+  font-weight: 700;
+}
+.guides-filter-tabs a.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.guides-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr));
+  gap: 1.25rem;
+}
+.guide-card {
+  display: flex;
+  flex-direction: column;
+  gap: .65rem;
+  padding: 1.35rem;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.guide-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem .7rem;
+  font-size: .78rem;
+  color: var(--muted);
+}
+.guide-category-pill {
+  padding: .16rem .5rem;
+  background: var(--accent-soft);
+  color: #144b37;
+  font-weight: 700;
+}
+.guide-card h3 {
+  margin: .2rem 0 0;
+  font-size: 1.2rem;
+  line-height: 1.4;
+}
+.guide-card h3 a {
+  color: inherit;
+  text-decoration: none;
+}
+.guide-card h3 a:hover {
+  color: var(--accent);
+}
+.guide-card__subtitle {
+  margin: 0;
+  color: #2b4439;
+  font-weight: 600;
+  font-size: .92rem;
+}
+.guide-card__footer {
+  margin-top: auto;
+  padding-top: .75rem;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.guide-card__tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  font-size: .78rem;
+  color: var(--muted);
+}
+.broadcast-table-wrap {
+  overflow-x: auto;
+}
+.broadcast-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: .9rem;
+}
+.broadcast-table th,
+.broadcast-table td {
+  padding: .85rem 1rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+.broadcast-table th {
+  background: var(--accent-soft);
+  color: #144b37;
+  font-weight: 700;
+}
+.guide-detail__nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  margin-bottom: 1.5rem;
+  color: var(--muted);
+  font-size: .88rem;
+}
+.guide-takeaways {
+  margin: 0 0 2rem;
+  padding: 1.25rem 1.4rem;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+  background: var(--accent-soft);
+}
+.guide-takeaways h2 {
+  margin: 0 0 .65rem;
+  font-size: 1.05rem;
+}
+.guide-takeaways ul {
+  margin: 0;
+  padding-left: 1.25rem;
+  display: grid;
+  gap: .45rem;
+}
+.guide-body h2 {
+  margin: 2rem 0 .75rem;
+  font-size: 1.4rem;
+}
+.guide-body h3 {
+  margin: 1.5rem 0 .5rem;
+  font-size: 1.15rem;
+}
+.guide-body p,
+.guide-body li {
+  line-height: 1.85;
+  font-size: 1rem;
+}
+.guide-callout {
+  margin: 1.5rem 0;
+  padding: 1rem 1.2rem;
+  border-left: 4px solid #b8860b;
+  background: #faf4e3;
+  color: #523e0d;
+  font-weight: 600;
+  line-height: 1.75;
+}
+.guide-related-links {
+  margin-top: 2.5rem;
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--line);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .skeleton {
     animation: none;

@@ -5,6 +5,7 @@ const p0Pages = /^\/(?:leagues|matches(?:\/[a-z0-9-]+)?|transfer-news(?:\/[a-zA-
 const p0Api = /^\/api\/(?:matches|news(?:\/[a-zA-Z0-9_-]+)?|search)\/?$/;
 const v11Pages = /^\/(?:leagues|matches(?:\/[a-z0-9-]+)?|search|my-football|about)(?:\/|\.rsc)?$/;
 const v11Api = /^\/api\/(?:matches|search)\/?$/;
+const guidePages = /^\/guides(?:\/[a-z0-9-]+)?(?:\/|\.rsc)?$/;
 const asset = /^\/(?:_next\/static\/|assets\/)[a-zA-Z0-9_./-]+$|^\/[a-zA-Z0-9_-]+\.(?:svg|png|ico|webp|jpg|jpeg|avif|woff2?)$|^\/(?:manifest\.webmanifest|sw\.js)$/;
 
 function grantedMatchProvider(env, now = Date.now()) {
@@ -31,7 +32,13 @@ export default {
       (env.MVP_MATCHES_SYNC === "football-data" || env.MVP_MATCHES_SYNC === "api-football" || env.MVP_MATCHES_SYNC === "off") &&
       (env.MVP_NEWS_READ === "multi-source" || env.MVP_NEWS_READ === "off") &&
       (env.MVP_NEWS_INTEL_INGEST === "enabled" || env.MVP_NEWS_INTEL_INGEST === "off");
-    if (!isP0 && !isV11Matches && !isV12News) return deny();
+    const isV13Full = env.MVP_RELEASE_MODE === "v1.3-full" &&
+      (env.MVP_MATCHES_READ === "enabled" || env.MVP_MATCHES_READ === "off") &&
+      (env.MVP_MATCHES_SYNC === "football-data" || env.MVP_MATCHES_SYNC === "api-football" || env.MVP_MATCHES_SYNC === "off") &&
+      (env.MVP_NEWS_READ === "multi-source" || env.MVP_NEWS_READ === "off") &&
+      (env.MVP_NEWS_INTEL_INGEST === "enabled" || env.MVP_NEWS_INTEL_INGEST === "off") &&
+      (env.MVP_GUIDES_ENABLED === "enabled" || env.MVP_GUIDES_ENABLED === "off");
+    if (!isP0 && !isV11Matches && !isV12News && !isV13Full) return deny();
 
     const {pathname:p} = new URL(request.url);
     // Strict raw-path allowlist: no encoded separators, aliases, internal endpoints,
@@ -48,7 +55,7 @@ export default {
         (p === "/api/internal/matches-sidecar/ingest" ||
           (provider === "api-football" && p === "/api/internal/matches-sidecar/quota/claim"));
       const allowedIntelInternal =
-        isV12News &&
+        (isV12News || isV13Full) &&
         env.MVP_NEWS_INTEL_INGEST === "enabled" &&
         p === "/api/internal/news-intel/ingest";
       if (!allowedMatchInternal && !allowedIntelInternal) return deny();
@@ -63,11 +70,12 @@ export default {
 
     if (!["GET","HEAD"].includes(request.method)) return deny();
     const isAsset = asset.test(p);
-    const newsPublicAllowed = isP0 || (isV12News && env.MVP_NEWS_READ === "multi-source");
+    const newsPublicAllowed = isP0 || ((isV12News || isV13Full) && env.MVP_NEWS_READ === "multi-source");
+    const guidesPublicAllowed = isV13Full && env.MVP_GUIDES_ENABLED === "enabled";
     const pages = newsPublicAllowed ? p0Pages : v11Pages;
     const api = newsPublicAllowed ? p0Api : v11Api;
     if (!isAsset && !["/","/.rsc","/index.rsc","/robots.txt","/sitemap.xml"].includes(p) &&
-        !pages.test(p) && !api.test(p)) return deny();
+        !pages.test(p) && !api.test(p) && !(guidesPublicAllowed && guidePages.test(p))) return deny();
     const response = isAsset ? await env.ASSETS.fetch(request) : await site.fetch(request,env,ctx);
     const headers = new Headers(response.headers);
     headers.set("X-Content-Type-Options","nosniff");

@@ -8,6 +8,7 @@ import type { AdminEnv } from "../lib/admin/identity.server";
 import { news433, type ScheduleEnv } from "../lib/news/schedule.server";
 import { runScheduledNewsIntelCycle } from "../lib/news/intelligence/pipeline.server";
 import type { ProviderFetchRequest } from "../lib/news/intelligence/types";
+import { getPublishedGuideBySlug } from "../lib/editorial/guides";
 
 interface Env extends AdminEnv, ScheduleEnv {
   ASSETS: Fetcher;
@@ -211,10 +212,21 @@ const worker = {
       }, allowedWidths);
     }
 
+    const guideSlugMatch = url.pathname.match(/^\/guides\/([^/]+?)(?:\.rsc)?\/?$/);
+    if (guideSlugMatch && !getPublishedGuideBySlug(guideSlugMatch[1])) {
+      return new Response(null, {
+        status: 404,
+        headers: {
+          "Cache-Control": "private, no-store",
+          "X-Robots-Tag": "noindex, nofollow, noarchive",
+        },
+      });
+    }
+
     const response = await handler.fetch(request, env, ctx);
     // Include framework-generated not-found pages and RSC responses.
     if (url.pathname === "/" || url.pathname === "/index.rsc" || url.pathname === "/.rsc" ||
-        /^\/(?:matches|transfer-news|search|my-football|api\/news|api\/search)(?:\/|\.rsc$|$)/.test(url.pathname)) {
+        /^\/(?:matches|transfer-news|search|my-football|guides|api\/news|api\/search)(?:\/|\.rsc$|$)/.test(url.pathname)) {
       const headers = new Headers(response.headers);
       headers.set("Cache-Control", "private, no-store");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });

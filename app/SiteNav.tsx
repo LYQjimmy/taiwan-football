@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useFavorites } from "./components/useFavorites";
-import { useNewsNavEnabled } from "./components/SiteNavConfig";
+import { useGuidesNavEnabled, useNewsNavEnabled } from "./components/SiteNavConfig";
 
 export type SiteNavActive =
   | "rules"
@@ -12,6 +12,7 @@ export type SiteNavActive =
   | "transfer-news"
   | "my-football"
   | "search"
+  | "guides"
   | "about";
 
 type SiteNavProps = {
@@ -23,6 +24,7 @@ export default function SiteNav({ active }: SiteNavProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const { totalCount } = useFavorites();
   const newsNavEnabled = useNewsNavEnabled();
+  const guidesNavEnabled = useGuidesNavEnabled();
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -116,6 +118,16 @@ export default function SiteNav({ active }: SiteNavProps) {
           >
             全站搜尋
           </Link>
+          {guidesNavEnabled ? (
+            <Link
+              className={active === "guides" ? "is-active" : undefined}
+              href="/guides"
+              aria-current={active === "guides" ? "page" : undefined}
+              onClick={closeMenu}
+            >
+              看球指南
+            </Link>
+          ) : null}
           <details className="site-nav__group">
             <summary className={guideIsActive ? "is-active" : undefined}>
               新球迷入坑指南

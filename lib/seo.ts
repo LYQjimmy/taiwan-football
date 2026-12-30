@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { COMPETITIONS } from "./matches/catalog";
+import type { FixtureStatus } from "./matches/types";
 
 const FALLBACK_SITE_URL =
   "https://football-competition-guide-tw.jimmy484002.chatgpt.site";
@@ -106,6 +107,172 @@ export function getRobotsMetadata(
       "max-image-preview": "large",
       "max-snippet": -1,
       "max-video-preview": -1,
+    },
+  };
+}
+
+export function defaultOgImage(alt: string) {
+  return {
+    url: absoluteUrl("/og.png"),
+    width: 1733,
+    height: 910,
+    alt,
+  };
+}
+
+export type SportsEventJsonLdInput = {
+  id: string;
+  kickoffAt: string;
+  status: FixtureStatus;
+  homeTeamName: string;
+  awayTeamName: string;
+  competitionNameZh: string;
+  competitionShortName: string;
+  competitionSlug: string;
+};
+
+const SCHEMA_EVENT_STATUS: Record<FixtureStatus, string> = {
+  scheduled: "https://schema.org/EventScheduled",
+  in_progress: "https://schema.org/EventScheduled",
+  finished: "https://schema.org/EventScheduled",
+  postponed: "https://schema.org/EventPostponed",
+  cancelled: "https://schema.org/EventCancelled",
+  suspended: "https://schema.org/EventRescheduled",
+};
+
+/**
+ * Builds a valid Schema.org `SportsEvent` JSON-LD node for a match fixture.
+ */
+export function buildSportsEventJsonLd(
+  fixture: SportsEventJsonLdInput,
+): Record<string, unknown> {
+  const startMs = Date.parse(fixture.kickoffAt);
+  const endIso = Number.isFinite(startMs)
+    ? new Date(startMs + 2 * 60 * 60 * 1_000).toISOString()
+    : fixture.kickoffAt;
+  const pageUrl = absoluteUrl(`/matches/${fixture.competitionSlug}`);
+
+  return {
+    "@type": "SportsEvent",
+    name: `${fixture.homeTeamName} vs ${fixture.awayTeamName}（${fixture.competitionShortName}）`,
+    sport: "Football",
+    startDate: fixture.kickoffAt,
+    endDate: endIso,
+    eventStatus: SCHEMA_EVENT_STATUS[fixture.status] ?? "https://schema.org/EventScheduled",
+    eventAttendanceMode: "https://schema.org/OfflineEventAttendanceMode",
+    url: pageUrl,
+    homeTeam: {
+      "@type": "SportsTeam",
+      name: fixture.homeTeamName,
+    },
+    awayTeam: {
+      "@type": "SportsTeam",
+      name: fixture.awayTeamName,
+    },
+    competitor: [
+      { "@type": "SportsTeam", name: fixture.homeTeamName },
+      { "@type": "SportsTeam", name: fixture.awayTeamName },
+    ],
+    organizer: {
+      "@type": "SportsOrganization",
+      name: fixture.competitionNameZh,
+    },
+  };
+}
+
+/**
+ * Wraps up to `maxItems` fixtures in a Schema.org `ItemList` of `SportsEvent`
+ * entries so search engines can index upcoming schedules cleanly.
+ */
+export function buildSportsEventListJsonLd(
+  fixtures: readonly SportsEventJsonLdInput[],
+  pagePath: string,
+  listName: string,
+  maxItems = 20,
+): Record<string, unknown> | null {
+  const sliced = fixtures.slice(0, maxItems);
+  if (sliced.length === 0) return null;
+  return {
+    "@context": "https://schema.org",
+    "@type": "ItemList",
+    name: listName,
+    url: absoluteUrl(pagePath),
+    numberOfItems: sliced.length,
+    itemListElement: sliced.map((fixture, index) => ({
+      "@type": "ListItem",
+      position: index + 1,
+      item: buildSportsEventJsonLd(fixture),
+    })),
+  };
+}
+
+export function buildNewsArticleJsonLd(input: {
+  id: string;
+  title: string;
+  summary: string;
+  publishedAt: string;
+  updatedAt: string;
+  sourceNames: readonly string[];
+}): Record<string, unknown> {
+  const url = absoluteUrl(`/transfer-news/${input.id}`);
+  return {
+    "@context": "https://schema.org",
+    "@type": "NewsArticle",
+    headline: input.title,
+    description: input.summary,
+    datePublished: input.publishedAt,
+    dateModified: input.updatedAt,
+    inLanguage: "zh-Hant-TW",
+    mainEntityOfPage: {
+      "@type": "WebPage",
+      "@id": url,
+    },
+    url,
+    image: [absoluteUrl("/og.png")],
+    publisher: {
+      "@type": "Organization",
+      name: SITE_NAME,
+      url: absoluteUrl("/"),
+    },
+    ...(input.sourceNames.length > 0
+      ? {
+          author: input.sourceNames.map((name) => ({
+            "@type": "Organization",
+            name,
+          })),
+        }
+      : {}),
+  };
+}
+
+export function buildGuideArticleJsonLd(input: {
+  slug: string;
+  title: string;
+  summary: string;
+  publishedAt: string;
+  updatedAt: string;
+  tags: readonly string[];
+}): Record<string, unknown> {
+  const url = absoluteUrl(`/guides/${input.slug}`);
+  return {
+    "@context": "https://schema.org",
+    "@type": "Article",
+    headline: input.title,
+    description: input.summary,
+    datePublished: input.publishedAt,
+    dateModified: input.updatedAt,
+    inLanguage: "zh-Hant-TW",
+    keywords: input.tags.join(", "),
+    mainEntityOfPage: {
+      "@type": "WebPage",
+      "@id": url,
+    },
+    url,
+    image: [absoluteUrl("/og.png")],
+    publisher: {
+      "@type": "Organization",
+      name: SITE_NAME,
+      url: absoluteUrl("/"),
     },
   };
 }

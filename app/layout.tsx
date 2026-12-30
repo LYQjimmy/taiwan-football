@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { isPublicNewsNavEnabled } from "../db";
+import { isPublicGuidesNavEnabled, isPublicNewsNavEnabled } from "../db";
 import {
   getRobotsMetadata,
   SITE_DESCRIPTION,
@@ -50,11 +50,17 @@ export default async function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const newsNavEnabled = await isPublicNewsNavEnabled();
+  const [newsNavEnabled, guidesNavEnabled] = await Promise.all([
+    isPublicNewsNavEnabled(),
+    isPublicGuidesNavEnabled(),
+  ]);
   return (
     <html lang="zh-Hant-TW">
       <body>
-        <SiteNavConfigProvider newsNavEnabled={newsNavEnabled}>
+        <SiteNavConfigProvider
+          newsNavEnabled={newsNavEnabled}
+          guidesNavEnabled={guidesNavEnabled}
+        >
           <PwaRegister />
           {children}
         </SiteNavConfigProvider>

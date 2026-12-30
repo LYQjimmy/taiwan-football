@@ -20,6 +20,7 @@ export async function deployedReads() {
     const flags = env as MatchRelease & {
       MVP_NEWS_READ?: string;
       MVP_MATCHES_READ?: string;
+      MVP_GUIDES_ENABLED?: string;
     };
     const newsMode =
       flags.MVP_NEWS_READ === "multi-source"
@@ -29,6 +30,10 @@ export async function deployedReads() {
           : ("off" as const);
     const matchesEnabled = flags.MVP_MATCHES_READ === "enabled";
     const isProduction = flags.MVP_STAGE === "production";
+    const releaseMode = (env as { MVP_RELEASE_MODE?: string }).MVP_RELEASE_MODE ?? null;
+    const guidesEnabled =
+      flags.MVP_GUIDES_ENABLED === "enabled" &&
+      (!isProduction || releaseMode === "v1.3-full");
     const grantedProvider = isProduction ? matchGrantProvider(flags) : null;
     const allowedMatchProviders: readonly ("api_football" | "football_data")[] =
       !matchesEnabled
@@ -40,10 +45,11 @@ export async function deployedReads() {
           : ["api_football", "football_data"];
     return {
       stage: flags.MVP_STAGE ?? null,
-      releaseMode: (env as { MVP_RELEASE_MODE?: string }).MVP_RELEASE_MODE ?? null,
+      releaseMode,
       news: newsMode !== "off",
       newsMode,
       matches: matchesEnabled,
+      guides: guidesEnabled,
       allowedMatchProviders,
       footballDataCrestAllowed: footballDataCrestAllowed(flags),
     };
@@ -64,6 +70,19 @@ export async function isPublicNewsNavEnabled(): Promise<boolean> {
   if (reads.releaseMode === "v1.1-matches") return false;
   if (reads.newsMode === "off") return false;
   return true;
+}
+
+/**
+ * Returns whether public UI navigation and sitemap should expose `/guides`
+ * (v1.3 editorial guides & focus match viewing column).
+ * Fails closed (`false`) in P0, v1.1-matches, and v1.2-news so no 404 dead links appear.
+ */
+export async function isPublicGuidesNavEnabled(): Promise<boolean> {
+  const reads = await deployedReads();
+  if (!reads) {
+    return typeof process !== "undefined" && process.env?.MVP_GUIDES_ENABLED === "enabled";
+  }
+  return reads.guides;
 }
 
 export async function getD1(): Promise<D1Database> {

@@ -2,6 +2,10 @@
 
 import Link from "next/link";
 import {
+  classifyTaipeiViewingSlot,
+  resolveTaiwanBroadcast,
+} from "../../lib/matches/broadcast";
+import {
   FIXTURE_STATUS_LABELS,
   formatTaipeiKickoff,
 } from "../../lib/matches/normalize";
@@ -26,6 +30,11 @@ export function OverviewMatchCard({
   const status = FIXTURE_STATUS_LABELS[fixture.status];
   const homeDisplay = displayTeamName(fixture.homeTeam);
   const awayDisplay = displayTeamName(fixture.awayTeam);
+  const broadcast = resolveTaiwanBroadcast({
+    competitionSlug: fixture.competition.slug,
+    fixtureId: fixture.id,
+  });
+  const viewingSlot = classifyTaipeiViewingSlot(fixture.kickoffAt);
 
   return (
     <article className="match-card match-card--enhanced">
@@ -79,6 +88,20 @@ export function OverviewMatchCard({
             />
           </div>
         </div>
+        <div className="match-card__viewing" aria-label="台灣轉播與觀賽時段參考">
+          <span
+            className="match-broadcast-pill"
+            title={`${broadcast.fullLabelZh}（${broadcast.disclaimerZh}）`}
+          >
+            轉播：{broadcast.shortLabelZh}
+          </span>
+          <span
+            className={`match-slot-pill match-slot-pill--${viewingSlot.kind}`}
+            title={viewingSlot.hintZh}
+          >
+            {viewingSlot.labelZh}
+          </span>
+        </div>
       </div>
       <div className="match-card__schedule">
         <time dateTime={fixture.kickoffAt}>{kickoff.date}</time>
@@ -99,6 +122,7 @@ export function OverviewMatchCard({
             competitionSlug: fixture.competition.slug,
             homeTeamName: homeDisplay,
             awayTeamName: awayDisplay,
+            broadcastNote: `${broadcast.fullLabelZh}（${broadcast.disclaimerZh}）`,
           }}
         />
       </div>
