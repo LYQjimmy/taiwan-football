@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { isPublicNewsNavEnabled } from "../../db";
+import { EDITORIAL_CATEGORY_LABELS_ZH } from "../../lib/editorial/guides";
 import { getCompetitionBySlug } from "../../lib/matches/catalog";
 import { formatTaipeiDateTime } from "../../lib/matches/normalize";
 import { displayTeamName } from "../../lib/matches/team-names";
@@ -10,7 +11,11 @@ import {
   sanitizeSearchQuery,
   sanitizeSearchType,
 } from "../../lib/search.server";
-import type { SearchResultType } from "../../lib/search-utils";
+import {
+  BROADCAST_FILTER_OPTIONS,
+  sanitizeBroadcastFilter,
+  type SearchResultType,
+} from "../../lib/search-utils";
 import { absoluteUrl, SITE_NAME } from "../../lib/seo";
 import { CompetitionBadge } from "../components/CompetitionBadge";
 import {
@@ -54,7 +59,7 @@ const QUICK_SUGGESTIONS = [
   "世界盃資格賽",
 ] as const;
 
-const TYPE_TABS: ReadonlyArray<{ id: SearchResultType; label: string }> = [
+const BASE_TYPE_TABS: ReadonlyArray<{ id: SearchResultType; label: string }> = [
   { id: "all", label: "全部" },
   { id: "competitions", label: "聯賽" },
   { id: "teams", label: "球隊" },
@@ -69,6 +74,21 @@ function readParam(params: SearchParams, key: string): string {
   return typeof value === "string" ? value : "";
 }
 
+function buildSearchHref(options: {
+  q?: string;
+  type?: SearchResultType;
+  broadcast?: string;
+}): string {
+  const sp = new URLSearchParams();
+  if (options.q) sp.set("q", options.q);
+  if (options.type && options.type !== "all") sp.set("type", options.type);
+  if (options.broadcast && options.broadcast !== "all") {
+    sp.set("broadcast", options.broadcast);
+  }
+  const qs = sp.toString();
+  return qs ? `/search?${qs}` : "/search";
+}
+
 export default async function SearchPage({
   searchParams,
 }: {
@@ -77,10 +97,16 @@ export default async function SearchPage({
   const params = await searchParams;
   const q = sanitizeSearchQuery(readParam(params, "q"));
   const type = sanitizeSearchType(readParam(params, "type"));
+  const broadcast = sanitizeBroadcastFilter(readParam(params, "broadcast"));
   const [result, newsNavEnabled] = await Promise.all([
-    runSiteSearch(q, type),
+    runSiteSearch(q, type, broadcast),
     isPublicNewsNavEnabled(),
   ]);
+
+  const typeTabs: ReadonlyArray<{ id: SearchResultType; label: string }> =
+    result.scope.guidesEnabled
+      ? [...BASE_TYPE_TABS, { id: "guides", label: "看球指南" }]
+      : BASE_TYPE_TABS;
 
   const scopeNotes: string[] = [
     `內建 ${result.scope.competitionsTotal} 項聯賽與賽事目錄`,
@@ -92,11 +118,17 @@ export default async function SearchPage({
     result.scope.newsUnavailable
       ? "已發布新聞資料暫時無法連線"
       : `最新 ${result.scope.newsScanned} 則已發布新聞`,
+    ...(result.scope.guidesEnabled
+      ? [`${result.scope.guidesScanned} 篇已發布看球指南`]
+      : []),
   ];
 
+  const hasActiveSearch = Boolean(q) || broadcast !== "all";
   const hasVisibleResults = result.visibleCount > 0;
   const activeTabLabel =
-    TYPE_TABS.find((tab) => tab.id === type)?.label ?? "全部";
+    typeTabs.find((tab) => tab.id === type)?.label ?? "全部";
+  const activeBroadcastLabel =
+    BROADCAST_FILTER_OPTIONS.find((opt) => opt.id === broadcast)?.label ?? "全部平台";
 
   return (
     <main>
@@ -128,15 +160,32 @@ export default async function SearchPage({
             />
           </label>
           {type !== "all" ? <input type="hidden" name="type" value={type} /> : null}
+          {broadcast !== "all" ? (
+            <input type="hidden" name="broadcast" value={broadcast} />
+          ) : null}
           <button type="submit" className="btn-primary">
             搜尋
           </button>
-          {q ? (
+          {hasActiveSearch ? (
             <Link className="btn-secondary" href="/search">
               清除
             </Link>
           ) : null}
         </form>
+
+        <nav className="search-broadcast-bar" aria-label="依台灣合法轉播平台篩選賽程">
+          <span className="search-broadcast-bar__label">台灣轉播篩選：</span>
+          {BROADCAST_FILTER_OPTIONS.map((opt) => (
+            <Link
+              key={opt.id}
+              href={buildSearchHref({ q, type, broadcast: opt.id })}
+              className={`broadcast-filter-chip${broadcast === opt.id ? " is-active" : ""}`}
+              aria-current={broadcast === opt.id ? "page" : undefined}
+            >
+              {opt.label}
+            </Link>
+          ))}
+        </nav>
 
         <div className="search-scope-box" role="note" aria-label="實際搜尋範圍說明">
           <strong>實際搜尋範圍</strong>
@@ -145,7 +194,7 @@ export default async function SearchPage({
           </p>
         </div>
 
-        {!q ? (
+        {!hasActiveSearch ? (
           <div className="search-empty-guide">
             <h2>試試看熱門關鍵字</h2>
             <p>支援中文全名、常見暱稱（如巴薩、皇馬、槍手、紅魔）與英文名稱查詢。</p>
@@ -165,33 +214,45 @@ export default async function SearchPage({
           <>
             <div className="search-summary-bar">
               <p role="status">
+                {q ? (
+                  <>
+                    關鍵字「<strong>{q}</strong>」
+                  </>
+                ) : null}
+                {broadcast !== "all" ? (
+                  <>
+                    {q ? " · " : null}轉播平台「<strong>{activeBroadcastLabel}</strong>」
+                  </>
+                ) : null}
                 {type === "all" ? (
                   <>
-                    關鍵字「<strong>{q}</strong>」共找到{" "}
-                    <strong>{result.counts.total}</strong> 筆結果（聯賽{" "}
+                    共找到 <strong>{result.counts.total}</strong> 筆結果（聯賽{" "}
                     {result.counts.competitions}、球隊 {result.counts.teams}
-                    、賽事 {result.counts.fixtures}、新聞 {result.counts.news}）
+                    、賽事 {result.counts.fixtures}、新聞 {result.counts.news}
+                    {result.scope.guidesEnabled
+                      ? `、看球指南 ${result.counts.guides}`
+                      : ""}
+                    ）
                   </>
                 ) : (
                   <>
-                    關鍵字「<strong>{q}</strong>」在「{activeTabLabel}」分類顯示{" "}
+                    在「{activeTabLabel}」分類顯示{" "}
                     <strong>{result.visibleCount}</strong> 筆結果（全部分類共{" "}
-                    {result.counts.total} 筆：聯賽 {result.counts.competitions}
-                    、球隊 {result.counts.teams}、賽事 {result.counts.fixtures}
-                    、新聞 {result.counts.news}）
+                    {result.counts.total} 筆）
                   </>
                 )}
               </p>
               <nav className="search-type-tabs" aria-label="依結果類型篩選">
-                {TYPE_TABS.map((tab) => {
+                {typeTabs.map((tab) => {
                   const count =
                     tab.id === "all"
                       ? result.counts.total
                       : result.counts[tab.id];
-                  const href =
-                    tab.id === "all"
-                      ? `/search?q=${encodeURIComponent(q)}`
-                      : `/search?q=${encodeURIComponent(q)}&type=${tab.id}`;
+                  const href = buildSearchHref({
+                    q,
+                    type: tab.id,
+                    broadcast,
+                  });
                   return (
                     <Link
                       key={tab.id}
@@ -366,7 +427,11 @@ export default async function SearchPage({
                     ) : null}
                     <div className="match-grid">
                       {result.fixtures.map((fixture) => (
-                        <OverviewMatchCard key={fixture.id} fixture={fixture} />
+                        <OverviewMatchCard
+                          key={fixture.id}
+                          fixture={fixture}
+                          broadcastOverrides={result.broadcastOverrides}
+                        />
                       ))}
                     </div>
                   </section>
@@ -431,6 +496,43 @@ export default async function SearchPage({
                           </article>
                         );
                       })}
+                    </div>
+                  </section>
+                ) : null}
+
+                {result.scope.guidesEnabled && result.guides.length > 0 ? (
+                  <section className="search-group" aria-labelledby="search-guides">
+                    <div className="search-group__head">
+                      <h2 id="search-guides">
+                        看球指南與專欄（{result.guides.length}）
+                      </h2>
+                      <Link className="digest-link" href="/guides">
+                        瀏覽全部看球指南 →
+                      </Link>
+                    </div>
+                    <div className="guides-grid">
+                      {result.guides.map((guide) => (
+                        <article className="guide-card" key={guide.slug}>
+                          <div className="guide-card__meta">
+                            <span className="guide-category-pill">
+                              {EDITORIAL_CATEGORY_LABELS_ZH[guide.category]}
+                            </span>
+                            <small>約 {guide.readingMinutes} 分鐘閱讀</small>
+                          </div>
+                          <h3>
+                            <Link href={`/guides/${guide.slug}`}>
+                              {guide.title}
+                            </Link>
+                          </h3>
+                          <p>{guide.summary}</p>
+                          <Link
+                            className="digest-link"
+                            href={`/guides/${guide.slug}`}
+                          >
+                            閱讀全文 →
+                          </Link>
+                        </article>
+                      ))}
                     </div>
                   </section>
                 ) : null}

@@ -131,6 +131,12 @@ export function OverviewMatchCard({
             broadcastNote: `${broadcast.fullLabelZh}（${broadcast.disclaimerZh}）`,
           }}
         />
+        <Link
+          className="match-detail-link"
+          href={`/matches/${fixture.competition.slug}/${fixture.id}`}
+        >
+          詳情 →
+        </Link>
       </div>
     </article>
   );

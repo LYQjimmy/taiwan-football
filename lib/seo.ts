@@ -128,6 +128,7 @@ export type SportsEventJsonLdInput = {
   competitionNameZh: string;
   competitionShortName: string;
   competitionSlug: string;
+  pagePath?: string;
 };
 
 const SCHEMA_EVENT_STATUS: Record<FixtureStatus, string> = {
@@ -149,7 +150,9 @@ export function buildSportsEventJsonLd(
   const endIso = Number.isFinite(startMs)
     ? new Date(startMs + 2 * 60 * 60 * 1_000).toISOString()
     : fixture.kickoffAt;
-  const pageUrl = absoluteUrl(`/matches/${fixture.competitionSlug}`);
+  const pageUrl = absoluteUrl(
+    fixture.pagePath ?? `/matches/${fixture.competitionSlug}`,
+  );
 
   return {
     "@type": "SportsEvent",
@@ -176,6 +179,23 @@ export function buildSportsEventJsonLd(
       "@type": "SportsOrganization",
       name: fixture.competitionNameZh,
     },
+  };
+}
+
+/**
+ * Builds a standalone Schema.org `SportsEvent` JSON-LD document for a single
+ * fixture detail page (`/matches/[competition]/[fixtureId]`).
+ */
+export function buildSingleSportsEventJsonLd(
+  fixture: SportsEventJsonLdInput,
+): Record<string, unknown> {
+  const detailPath =
+    fixture.pagePath ?? `/matches/${fixture.competitionSlug}/${fixture.id}`;
+  return {
+    "@context": "https://schema.org",
+    ...buildSportsEventJsonLd({ ...fixture, pagePath: detailPath }),
+    inLanguage: "zh-Hant-TW",
+    image: [absoluteUrl("/og.png")],
   };
 }
 

@@ -174,6 +174,12 @@ function MatchCard({
             broadcastNote: `${broadcast.fullLabelZh}（${broadcast.disclaimerZh}）`,
           }}
         />
+        <Link
+          className="match-detail-link"
+          href={`/matches/${competition.slug}/${fixture.id}`}
+        >
+          詳情 →
+        </Link>
       </div>
     </article>
   );

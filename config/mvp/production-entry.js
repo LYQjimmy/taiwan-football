@@ -1,9 +1,9 @@
 import site from "./index.js";
 
 const deny = () => new Response(null,{status:404,headers:{"Cache-Control":"private, no-store","X-Robots-Tag":"noindex, nofollow, noarchive"}});
-const p0Pages = /^\/(?:leagues|matches(?:\/[a-z0-9-]+)?|transfer-news(?:\/[a-zA-Z0-9_-]+)?|search|my-football|about)(?:\/|\.rsc)?$/;
+const p0Pages = /^\/(?:leagues|matches(?:\/[a-z0-9-]+(?:\/[a-zA-Z0-9_-]+)?)?|transfer-news(?:\/[a-zA-Z0-9_-]+)?|search|my-football|about)(?:\/|\.rsc)?$/;
 const p0Api = /^\/api\/(?:matches|news(?:\/[a-zA-Z0-9_-]+)?|search)\/?$/;
-const v11Pages = /^\/(?:leagues|matches(?:\/[a-z0-9-]+)?|search|my-football|about)(?:\/|\.rsc)?$/;
+const v11Pages = /^\/(?:leagues|matches(?:\/[a-z0-9-]+(?:\/[a-zA-Z0-9_-]+)?)?|search|my-football|about)(?:\/|\.rsc)?$/;
 const v11Api = /^\/api\/(?:matches|search)\/?$/;
 const guidePages = /^\/guides(?:\/[a-z0-9-]+)?(?:\/|\.rsc)?$/;
 const asset = /^\/(?:_next\/static\/|assets\/)[a-zA-Z0-9_./-]+$|^\/[a-zA-Z0-9_-]+\.(?:svg|png|ico|webp|jpg|jpeg|avif|woff2?)$|^\/manifest\.webmanifest$/;

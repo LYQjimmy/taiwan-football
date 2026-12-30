@@ -362,3 +362,60 @@ export function buildTeamScheduleIcs(
 
   return `${lines.map(foldIcsLine).join("\r\n")}\r\n`;
 }
+
+export type MergedFavoritesIcsInput = {
+  fixtures: readonly IcsFixtureInput[];
+  label?: string;
+  fromDateKey?: string | null;
+  toDateKey?: string | null;
+  siteUrl?: string;
+};
+
+export function buildMergedFavoritesIcsFilename(options?: {
+  todayKey?: string;
+  rangeSlug?: string | null;
+}): string {
+  const datePart = options?.todayKey?.replace(/-/g, "") || "all";
+  const suffix = options?.rangeSlug ? `-${options.rangeSlug.replace(/[^a-z0-9-]+/gi, "")}` : "";
+  return `my-football-favorites-${datePart}${suffix}.ics`;
+}
+
+/**
+ * Merges and deduplicates all user-favorited team & league upcoming fixtures
+ * into one RFC 5545 `.ics` calendar pinned to Asia/Taipei with Taiwan broadcast notes.
+ */
+export function buildMergedFavoritesIcs(
+  input: MergedFavoritesIcsInput,
+  now: Date = new Date(),
+): string {
+  const selected = filterFixturesByTaipeiRange(
+    input.fixtures,
+    input.fromDateKey,
+    input.toDateKey,
+  );
+  if (selected.length === 0) {
+    throw new Error("empty_favorites_schedule");
+  }
+  const dtStamp = formatIcsUtc(now);
+  const label = input.label?.trim() || "我的收藏賽程";
+  const calName = `${label}｜FOOTBALL 101`;
+  const calDesc = `台灣足球人 FOOTBALL 101 匯出：${label}（合併去重共 ${selected.length} 場，台灣時間 Asia/Taipei，含轉播平台參考）。若後續賽程異動，重新匯入無法保證自動更新既有行事曆行程。`;
+
+  const lines: string[] = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Taiwan Football//FOOTBALL 101 Match Centre//ZH-TW",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    `X-WR-CALNAME:${escapeIcsText(calName)}`,
+    `X-WR-CALDESC:${escapeIcsText(calDesc)}`,
+    "X-WR-TIMEZONE:Asia/Taipei",
+    ...VTIMEZONE_TAIPEI_LINES,
+    ...selected.flatMap((fixture) =>
+      buildVeventLines(fixture, dtStamp, input.siteUrl, true),
+    ),
+    "END:VCALENDAR",
+  ];
+
+  return `${lines.map(foldIcsLine).join("\r\n")}\r\n`;
+}

@@ -18,6 +18,8 @@ import {
   upsertBroadcastOverrideInD1,
   validateBroadcastOverrideUpsertPayload,
 } from "../lib/matches/broadcast.server";
+import { getCompetitionBySlug } from "../lib/matches/catalog";
+import { getPublicFixtureDetail } from "../lib/matches/public.server";
 import { serveServiceWorkerResponse } from "../lib/pwa/service-worker";
 
 interface Env extends AdminEnv, ScheduleEnv {
@@ -338,6 +340,30 @@ const worker = {
         db: env.DB,
       });
       if (!guide) {
+        return new Response(null, {
+          status: 404,
+          headers: {
+            "Cache-Control": "private, no-store",
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
+          },
+        });
+      }
+    }
+
+    const matchDetailMatch = url.pathname.match(
+      /^\/matches\/([a-z0-9-]+)\/([^/]+?)(?:\.rsc)?\/?$/,
+    );
+    if (matchDetailMatch) {
+      const [, compSlug, fixtureId] = matchDetailMatch;
+      const competition = getCompetitionBySlug(compSlug);
+      const reads = resolveDeployedReadsFromEnv(env as DeployedReadsEnv);
+      const detail = competition
+        ? await getPublicFixtureDetail(competition.slug, fixtureId, {
+            readsOverride: reads,
+            db: env.DB,
+          })
+        : null;
+      if (!detail) {
         return new Response(null, {
           status: 404,
           headers: {

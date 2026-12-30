@@ -1,10 +1,94 @@
+import type { EditorialGuide } from "./editorial/guides";
+import {
+  resolveTaiwanBroadcast,
+  type BroadcastOverrideTable,
+} from "./matches/broadcast";
 import { COMPETITIONS, type Competition } from "./matches/catalog";
 import { KNOWN_TEAMS } from "./matches/team-names";
 import { canonicalTeamKey } from "./matches/normalize";
 import type { PublicOverviewFixture, PublicTeamSummary } from "./matches/types";
 import type { PublicNewsArticle } from "./news/public.server";
 
-export type SearchResultType = "all" | "competitions" | "teams" | "fixtures" | "news";
+export type SearchResultType =
+  | "all"
+  | "competitions"
+  | "teams"
+  | "fixtures"
+  | "news"
+  | "guides";
+
+export type BroadcastPlatformFilter = "all" | "elta" | "mod" | "hami" | "dazn";
+
+export const BROADCAST_FILTER_OPTIONS: ReadonlyArray<{
+  id: BroadcastPlatformFilter;
+  label: string;
+}> = [
+  { id: "all", label: "全部平台" },
+  { id: "elta", label: "ELTA.tv" },
+  { id: "mod", label: "MOD" },
+  { id: "hami", label: "Hami Video" },
+  { id: "dazn", label: "DAZN" },
+];
+
+export function sanitizeBroadcastFilter(
+  raw: string | null | undefined,
+): BroadcastPlatformFilter {
+  if (typeof raw !== "string") return "all";
+  const norm = raw.trim().toLowerCase();
+  if (!norm || norm === "all") return "all";
+  if (norm === "elta" || norm === "elta.tv" || norm === "愛爾達") return "elta";
+  if (norm === "mod" || norm === "中華電信 mod") return "mod";
+  if (norm === "hami" || norm === "hami video" || norm === "hamivideo") return "hami";
+  if (norm === "dazn" || norm === "dazn taiwan") return "dazn";
+  return "all";
+}
+
+export function isValidBroadcastFilterParam(raw: string): boolean {
+  if (!raw) return true;
+  const norm = raw.trim().toLowerCase();
+  return [
+    "all",
+    "elta",
+    "elta.tv",
+    "愛爾達",
+    "mod",
+    "中華電信 mod",
+    "hami",
+    "hami video",
+    "hamivideo",
+    "dazn",
+    "dazn taiwan",
+  ].includes(norm);
+}
+
+export function fixtureMatchesBroadcastPlatform(
+  fixture: PublicOverviewFixture,
+  platform: BroadcastPlatformFilter,
+  overrides?: BroadcastOverrideTable,
+): boolean {
+  if (platform === "all") return true;
+  const resolved = resolveTaiwanBroadcast(
+    { competitionSlug: fixture.competition.slug, fixtureId: fixture.id },
+    overrides,
+  );
+  const joined = resolved.platformsZh.join(" ").toLowerCase();
+  if (platform === "elta") return joined.includes("elta") || joined.includes("愛爾達");
+  if (platform === "mod") return joined.includes("mod");
+  if (platform === "hami") return joined.includes("hami");
+  if (platform === "dazn") return joined.includes("dazn");
+  return true;
+}
+
+export function filterFixturesByBroadcastPlatform(
+  fixtures: readonly PublicOverviewFixture[],
+  platform: BroadcastPlatformFilter,
+  overrides?: BroadcastOverrideTable,
+): PublicOverviewFixture[] {
+  if (platform === "all") return [...fixtures];
+  return fixtures.filter((fixture) =>
+    fixtureMatchesBroadcastPlatform(fixture, platform, overrides),
+  );
+}
 
 const COMPETITION_ALIASES: Readonly<Record<string, readonly string[]>> = {
   "premier-league": ["epl", "pl", "england", "英格蘭", "五大聯賽"],
@@ -253,4 +337,30 @@ export function searchNewsArticles(
       tokens,
     ),
   );
+}
+
+export function searchEditorialGuides(
+  query: string,
+  guides: readonly EditorialGuide[],
+): EditorialGuide[] {
+  const tokens = tokenizeSearchQuery(query);
+  if (tokens.length === 0) return [];
+
+  return guides.filter((guide) => {
+    if (guide.status !== "published") return false;
+    return matchesTokens(
+      [
+        guide.title,
+        guide.subtitle,
+        guide.summary,
+        guide.slug,
+        ...guide.tags,
+        ...guide.keyTakeaways,
+        ...guide.competitionSlugs,
+        ...guide.teamKeys,
+        guide.markdownBody,
+      ],
+      tokens,
+    );
+  });
 }

@@ -175,3 +175,139 @@ export function writeFavoritesToStorage(state: FavoritesState): boolean {
     return false;
   }
 }
+
+export const FAVORITES_IMPORT_MAX_BYTES = 16_384;
+
+function containsDangerousObjectKey(value: unknown, depth = 0): boolean {
+  if (depth > 6 || !value || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => containsDangerousObjectKey(item, depth + 1));
+  }
+  const obj = value as Record<string, unknown>;
+  if (
+    Object.prototype.hasOwnProperty.call(obj, "__proto__") ||
+    Object.prototype.hasOwnProperty.call(obj, "constructor") ||
+    Object.prototype.hasOwnProperty.call(obj, "prototype")
+  ) {
+    return true;
+  }
+  return Object.values(obj).some((child) =>
+    containsDangerousObjectKey(child, depth + 1),
+  );
+}
+
+/**
+ * Exports the user's local favorites state as a structured JSON backup string.
+ */
+export function exportFavoritesBackupJson(
+  state: FavoritesState,
+  now: Date = new Date(),
+): string {
+  const clean = sanitizeFavoritesState(state);
+  return (
+    JSON.stringify(
+      {
+        format: "taiwan-football-favorites-v1",
+        version: 1,
+        exportedAt: now.toISOString(),
+        competitions: clean.competitions,
+        teams: clean.teams,
+      },
+      null,
+      2,
+    ) + "\n"
+  );
+}
+
+/**
+ * Strictly validates an imported favorites JSON backup string with byte-size
+ * limit, prototype-pollution guard, and explicit schema checking.
+ */
+export function parseAndValidateFavoritesImport(
+  rawText: string,
+  now: Date = new Date(),
+): { ok: true; state: FavoritesState } | { ok: false; error: string } {
+  if (typeof rawText !== "string" || !rawText.trim()) {
+    return { ok: false, error: "匯入內容為空，請選擇有效的 JSON 備份檔。" };
+  }
+  const byteLength = new TextEncoder().encode(rawText).length;
+  if (byteLength > FAVORITES_IMPORT_MAX_BYTES) {
+    return {
+      ok: false,
+      error: `備份檔大小超過上限（最多 ${FAVORITES_IMPORT_MAX_BYTES} bytes）。`,
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, error: "JSON 格式錯誤，無法解析備份檔。" };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, error: "備份檔格式無效，最外層必須為 JSON 物件。" };
+  }
+  if (containsDangerousObjectKey(parsed)) {
+    return { ok: false, error: "備份檔包含不安全欄位，已拒絕匯入。" };
+  }
+
+  const record = parsed as Record<string, unknown>;
+  if (record.version !== 1) {
+    return { ok: false, error: "不支援的備份檔版本（僅支援 version: 1）。" };
+  }
+  if (
+    record.format !== undefined &&
+    record.format !== "taiwan-football-favorites-v1"
+  ) {
+    return { ok: false, error: "備份檔格式識別碼不相符。" };
+  }
+  if (!Array.isArray(record.competitions) || record.competitions.length > 20) {
+    return { ok: false, error: "competitions 欄位格式無效或超過上限。" };
+  }
+  for (const slug of record.competitions) {
+    if (typeof slug !== "string" || !VALID_COMPETITION_SLUGS.has(slug)) {
+      return {
+        ok: false,
+        error: `備份檔包含未知的聯賽代碼：${String(slug).slice(0, 40)}`,
+      };
+    }
+  }
+  if (!Array.isArray(record.teams) || record.teams.length > 60) {
+    return { ok: false, error: "teams 欄位格式無效或超過上限（最多 60 隊）。" };
+  }
+  for (const entry of record.teams) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return { ok: false, error: "teams 陣列包含無效項目。" };
+    }
+    const item = entry as Record<string, unknown>;
+    if (
+      typeof item.name !== "string" ||
+      !item.name.trim() ||
+      item.name.trim().length > 120
+    ) {
+      return { ok: false, error: "teams 項目缺少合法球隊名稱。" };
+    }
+    if (
+      item.key !== undefined &&
+      (typeof item.key !== "string" || item.key.trim().length > 120)
+    ) {
+      return { ok: false, error: "teams 項目包含無效的球隊鍵值。" };
+    }
+    if (
+      item.nameZh !== undefined &&
+      item.nameZh !== null &&
+      (typeof item.nameZh !== "string" || item.nameZh.trim().length > 80)
+    ) {
+      return { ok: false, error: "teams 項目包含無效的中文隊名。" };
+    }
+  }
+
+  const sanitized = sanitizeFavoritesState({
+    version: 1,
+    competitions: record.competitions,
+    teams: record.teams,
+    updatedAt: now.toISOString(),
+  });
+  return { ok: true, state: sanitized };
+}

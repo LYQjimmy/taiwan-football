@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { loadBroadcastOverridesFromD1 } from "../../lib/matches/broadcast.server";
 import { taipeiDateKey } from "../../lib/matches/normalize";
 import {
   listAllUpcomingFixtures,
@@ -37,7 +38,7 @@ export const metadata: Metadata = {
 };
 
 export default async function MyFootballPage() {
-  const [fixturesResult, newsResult] = await Promise.all([
+  const [fixturesResult, newsResult, broadcastOverrides] = await Promise.all([
     listAllUpcomingFixtures(500),
     listPublishedNewsWithIntelligence({ limit: 18 })
       .then((data) => ({
@@ -50,6 +51,7 @@ export default async function MyFootballPage() {
         intelligenceByArticleId: {} as Record<string, ArticleIntelligenceSummary>,
         unavailable: true,
       })),
+    loadBroadcastOverridesFromD1(),
   ]);
 
   const syncedTeamsResult =
@@ -88,6 +90,7 @@ export default async function MyFootballPage() {
           fixturesResult.lastDataReceivedAt ?? fixturesResult.lastSyncedAt
         }
         newsUnavailable={newsResult.unavailable}
+        broadcastOverrides={broadcastOverrides}
       />
     </main>
   );
