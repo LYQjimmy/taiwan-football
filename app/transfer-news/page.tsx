@@ -11,6 +11,11 @@ import {
   getNewsCategoryLabelZh,
   type ArticleIntelligenceSummary,
 } from "../../lib/news/intelligence/presentation";
+import {
+  formatShortPhotoCreditZh,
+  resolveArticlePhoto,
+  type NewsPhotoEntry,
+} from "../../lib/news/photo-catalog";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
 import SiteNav from "../SiteNav";
 
@@ -44,9 +49,13 @@ function date(value: string) {
 function NewsCard({
   article,
   intelligence,
+  photo,
+  featured = false,
 }: {
   article: PublicNewsArticle;
   intelligence?: ArticleIntelligenceSummary;
+  photo: NewsPhotoEntry;
+  featured?: boolean;
 }) {
   const outcome = article.transfer?.outcome;
   const status =
@@ -60,47 +69,75 @@ function NewsCard({
     (status ? (statusLabels[status] ?? status) : null);
   const intel = intelligence ?? assessPublishedArticleIntelligence(article);
   const verifiedSources = filterVerifiedPublicSources(article.sources);
+  const entityTags = [...article.clubs.slice(0, 3), ...article.players.slice(0, 2)].slice(0, 4);
   return (
-    <article className="news-card">
-      <div className="news-card__meta">
-        <span>{getNewsCategoryLabelZh(article.category)}</span>
-        <span
-          className={`credibility-badge credibility-badge--${intel.grade}`}
-          title={`詳細評級：${intel.gradeLabelZh}（${intel.sourceCountBadgeZh}）`}
+    <article className={featured ? "news-card news-hero-card" : "news-card"}>
+      <figure className="news-card__figure">
+        <Link
+          href={`/transfer-news/${article.id}`}
+          className="news-card__media"
+          aria-label={article.title}
         >
-          {intel.conservativeTierLabelZh}
-        </span>
-        <time dateTime={article.published_at}>{date(article.published_at)}</time>
-      </div>
-      <h2><Link href={`/transfer-news/${article.id}`}>{article.title}</Link></h2>
-      <p>{article.summary}</p>
-      <div className="news-card__footer">
-        <div className="news-card__sources">
-          <span className="news-card__sources-label">原文出處：</span>
-          {verifiedSources.length > 0 ? (
-            verifiedSources.map((src) => (
-              <a
-                key={`${src.name}-${src.permalink}`}
-                href={src.permalink}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="source-attribution-link"
-              >
-                {formatCardSourceLabel(src)}
-              </a>
-            ))
-          ) : (
-            <span className="source-attribution-fallback">
-              {article.source}
-            </span>
-          )}
-          <span className="news-card__source-count">（{intel.sourceCountBadgeZh}）</span>
+          <img
+            src={photo.path}
+            alt={photo.altZh}
+            width={photo.width}
+            height={photo.height}
+            loading={featured ? "eager" : "lazy"}
+          />
+        </Link>
+        <figcaption className="news-card__credit">
+          {formatShortPhotoCreditZh(photo)}
+        </figcaption>
+      </figure>
+      <div className="news-card__body">
+        <div className="news-card__meta">
+          <span>{getNewsCategoryLabelZh(article.category)}</span>
+          <span
+            className={`credibility-badge credibility-badge--${intel.grade}`}
+            title={`詳細評級：${intel.gradeLabelZh}（${intel.sourceCountBadgeZh}）`}
+          >
+            {intel.conservativeTierLabelZh}
+          </span>
+          <time dateTime={article.published_at}>{date(article.published_at)}</time>
         </div>
-        {stageBadge ? (
-          <strong className={`status${status ? ` status--${status}` : ""}`}>
-            {stageBadge}
-          </strong>
+        <h2><Link href={`/transfer-news/${article.id}`}>{article.title}</Link></h2>
+        <p className="news-card__summary">{article.summary}</p>
+        {entityTags.length > 0 ? (
+          <div className="news-card__tags" aria-label="相關球隊與焦點人物">
+            {entityTags.map((tag) => (
+              <span key={tag} className="news-card__tag">{tag}</span>
+            ))}
+          </div>
         ) : null}
+        <div className="news-card__footer">
+          <div className="news-card__sources">
+            <span className="news-card__sources-label">原文出處：</span>
+            {verifiedSources.length > 0 ? (
+              verifiedSources.map((src) => (
+                <a
+                  key={`${src.name}-${src.permalink}`}
+                  href={src.permalink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="source-attribution-link"
+                >
+                  {formatCardSourceLabel(src)}
+                </a>
+              ))
+            ) : (
+              <span className="source-attribution-fallback">
+                {article.source}
+              </span>
+            )}
+            <span className="news-card__source-count">（{intel.sourceCountBadgeZh}）</span>
+          </div>
+          {stageBadge ? (
+            <strong className={`status${status ? ` status--${status}` : ""}`}>
+              {stageBadge}
+            </strong>
+          ) : null}
+        </div>
       </div>
     </article>
   );
@@ -140,6 +177,8 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
       (!term || [a.title, a.summary, ...a.clubs, ...a.players, ...a.competitions].some(text => normalize(text).includes(term)))
     );
   });
+  const heroArticle = matches[0] ?? null;
+  const gridArticles = matches.slice(1);
   return (
     <main>
       <SiteNav active="transfer-news" />
@@ -188,7 +227,31 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
           <div className="news-state"><strong>新聞正在整理中</strong><p>目前尚無已發布內容</p></div>
         ) : matches.length === 0 ? (
           <div className="news-state"><strong>沒有符合條件的新聞</strong><p>請改用其他關鍵字，或清除篩選。</p></div>
-        ) : <div className="news-grid">{matches.map((article) => <NewsCard key={article.id} article={article} intelligence={intelligenceByArticleId[article.id]} />)}</div>}
+        ) : (
+          <div className="news-editorial-layout">
+            {heroArticle ? (
+              <NewsCard
+                key={heroArticle.id}
+                article={heroArticle}
+                intelligence={intelligenceByArticleId[heroArticle.id]}
+                photo={resolveArticlePhoto(heroArticle)}
+                featured
+              />
+            ) : null}
+            {gridArticles.length > 0 ? (
+              <div className="news-grid">
+                {gridArticles.map((article) => (
+                  <NewsCard
+                    key={article.id}
+                    article={article}
+                    intelligence={intelligenceByArticleId[article.id]}
+                    photo={resolveArticlePhoto(article)}
+                  />
+                ))}
+              </div>
+            ) : null}
+          </div>
+        )}
       </section>
     </main>
   );

@@ -216,6 +216,7 @@ export type AiNewsSummary = {
   titleZh: string;
   summaryZh: string;
   bulletPointsZh: string[];
+  bodyParagraphsZh?: string[];
   bodyZh: string;
   category: "transfer" | "personnel" | "major_news";
   stageLabelZh: string;
@@ -319,6 +320,7 @@ export type AggregatedNewsEvent = {
   titleZh: string;
   summaryZh: string;
   bulletPointsZh?: string[];
+  bodyParagraphsZh?: string[];
   bodyZh?: string | null;
   stageLabelZh?: string | null;
   aiSummarized?: boolean;

@@ -10,6 +10,10 @@ import {
   formatSourceLinkLabel,
   getNewsCategoryLabelZh,
 } from "../../../lib/news/intelligence/presentation";
+import {
+  formatPhotoAttributionZh,
+  resolveArticlePhoto,
+} from "../../../lib/news/photo-catalog";
 import { formatTaipeiDateTime } from "../../../lib/matches/normalize";
 import {
   absoluteUrl,
@@ -61,10 +65,14 @@ export default async function NewsDetailPage({ params }: Props) {
   if (!loaded) notFound();
   const { article, intelligence: intel } = loaded;
   const verifiedSources = filterVerifiedPublicSources(article.sources);
-  const bodyParagraphs = (article.body ?? "")
-    .split(/\n+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
+  const articlePhoto = resolveArticlePhoto(article);
+  const bodyParagraphs =
+    article.body_paragraphs && article.body_paragraphs.length > 0
+      ? article.body_paragraphs
+      : (article.body ?? "")
+          .split(/\n+/)
+          .map((p) => p.trim())
+          .filter(Boolean);
   const hasEntities =
     article.clubs.length > 0 ||
     article.players.length > 0 ||
@@ -107,6 +115,26 @@ export default async function NewsDetailPage({ params }: Props) {
           <p>{intel.explanationZh}</p>
           {intel.cautionZh ? <p className="news-caution" role="note">{intel.cautionZh}</p> : null}
         </section>
+        <figure className="news-detail__figure">
+          <div className="news-detail__media">
+            <img
+              src={articlePhoto.path}
+              alt={articlePhoto.altZh}
+              width={articlePhoto.width}
+              height={articlePhoto.height}
+            />
+          </div>
+          <figcaption className="news-detail__caption">
+            <span>{formatPhotoAttributionZh(articlePhoto)}</span>
+            <a
+              href={articlePhoto.commonsUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              檢視原始授權頁 ↗
+            </a>
+          </figcaption>
+        </figure>
         <p className="news-detail__lead">{article.summary}</p>
         {article.bullet_points && article.bullet_points.length > 0 ? (
           <section className="news-bullets" aria-label="重點整理">
