@@ -33,6 +33,9 @@ interface Env extends AdminEnv, ScheduleEnv {
   MATCHES_SIDECAR_TOKEN?: string;
   EDITORIAL_ADMIN_TOKEN?: string;
   MVP_NEWS_INTEL_INGEST?: string;
+  MVP_NEWS_AI_SUMMARIZER?: string;
+  MVP_NEWS_AI_MODEL?: string;
+  MVP_NEWS_AI_MAX_PER_INGEST?: string;
   MVP_EDITORIAL_ADMIN_INGEST?: string;
   MVP_RELEASE_MODE?: string;
   MVP_GUIDES_ENABLED?: string;
@@ -273,6 +276,9 @@ const worker = {
             rejectedCount: result.ingested.rejected.length,
             rejectedReasons: result.ingested.rejected.map((r) => r.reason),
             recalculated: result.ingested.recalculated,
+            summarizedCount: result.ingested.summarizedCount,
+            skippedAlreadySummarized: result.ingested.skippedAlreadySummarized,
+            pendingSummaryCount: result.ingested.pendingSummaryCount,
             quotaHalted: result.quotaHalted,
           },
           { status: 200, headers: privHeaders },

@@ -9,7 +9,10 @@ import {
   type SharedGeminiQuotaStatus,
 } from "../gemini-quota.server";
 import type { Lease } from "../write-fence.server";
-import { aggregateNewsIntelligence } from "./engine";
+import {
+  aggregateNewsIntelligence,
+  evaluatePublicContentQuality,
+} from "./engine";
 import { NewsProviderRouter } from "./providers";
 import {
   DEFAULT_SOURCE_REGISTRY,
@@ -19,8 +22,18 @@ import {
   normalizeSourceId,
   validateSourceAuthorization,
 } from "./registry";
+import { normalizeTaiwanEntities } from "./taiwan-terms";
+import {
+  computeObservationsSummaryFingerprint,
+  extractValidAiSummaryFromSnapshot,
+  isNewsAiSummarizerEnabled,
+  resolveMaxSummariesPerIngest,
+  summarizeNewsEventWithGemini,
+  type SummarizerObservationInput,
+} from "../summarizer.server";
 import type {
   AggregatedNewsEvent,
+  AiNewsSummary,
   NewsProviderKind,
   ProviderExecutionContext,
   ProviderFetchRequest,
@@ -388,9 +401,26 @@ async function computeEventEvidenceHash(
   return sha256Hex(canonical);
 }
 
+export type TopicSummaryOutcome =
+  | "summarized"
+  | "skipped_already_summarized"
+  | "pending_summary"
+  | "none";
+
+export type RecomputeTopicOptions = {
+  env?: Record<string, string | undefined>;
+  fetchFn?: typeof fetch;
+  summarizerBudget?: {
+    remaining: number;
+    quotaHalted: boolean;
+  };
+};
+
 /**
  * Recalculates an event's multi-source intelligence strictly from live D1
- * observations & live D1 source grants, and synchronizes the SINGLE unified
+ * observations & live D1 source grants, optionally summarizes eligible events
+ * into Taiwan zh-TW via controlled Gemini API, enforces the fail-closed
+ * anti-gibberish quality gate, and synchronizes the SINGLE unified
  * `news_events` + `news_event_intelligence` + `news_articles` + `article_revisions`
  * tables (no parallel publishing system!).
  */
@@ -398,12 +428,14 @@ export async function recomputeTopicIntelligence(
   db: D1Database,
   rawTopicKey: string,
   nowMs: number = Date.now(),
+  options: RecomputeTopicOptions = {},
 ): Promise<{
   eventId: string | null;
   articleId: string | null;
   event: AggregatedNewsEvent | null;
   articleStatus: "published" | "draft" | "withdrawn" | "none";
   evidenceHash: string | null;
+  summaryOutcome: TopicSummaryOutcome;
 }> {
   const topicKey = normalizeTopicKey(rawTopicKey);
   const nowIso = new Date(nowMs).toISOString();
@@ -424,19 +456,27 @@ export async function recomputeTopicIntelligence(
 
   const existingIntel = await db
     .prepare(
-      `SELECT ei.event_id, e.review_state, a.article_id, a.current_revision_number, a.published_at
+      `SELECT ei.event_id, ei.evidence_hash, e.review_state, a.article_id,
+              a.article_status, a.current_revision_number, a.published_at,
+              r.public_snapshot_json
        FROM news_event_intelligence ei
        JOIN news_events e ON e.event_id = ei.event_id
        LEFT JOIN news_articles a ON a.event_id = ei.event_id
+       LEFT JOIN article_revisions r
+         ON r.article_id = a.article_id
+        AND r.revision_number = a.current_revision_number
        WHERE ei.event_topic_key = ? LIMIT 1`,
     )
     .bind(topicKey)
     .first<{
       event_id: string;
+      evidence_hash: string;
       review_state: string;
       article_id: string | null;
+      article_status: string | null;
       current_revision_number: number | null;
       published_at: string | null;
+      public_snapshot_json: string | null;
     }>();
 
   const { events } = aggregateNewsIntelligence(observations, registry, nowMs);
@@ -451,6 +491,7 @@ export async function recomputeTopicIntelligence(
         event: null,
         articleStatus: "none",
         evidenceHash: null,
+        summaryOutcome: "none",
       };
     }
     const emptyHash = await sha256Hex(`empty:${topicKey}:${nowIso}`);
@@ -527,6 +568,7 @@ export async function recomputeTopicIntelligence(
       event: null,
       articleStatus: "withdrawn",
       evidenceHash: emptyHash,
+      summaryOutcome: "none",
     };
   }
 
@@ -543,11 +585,146 @@ export async function recomputeTopicIntelligence(
     !aggregated.publicationGate.blocked;
   const operatorDeniedExact = existingIntel?.review_state === expectedDeniedState;
 
+  // Build publishable-only inputs for AI summarization (strictly isolating metadata_only & ai_search!)
+  const publishableInputs: SummarizerObservationInput[] = [];
+  for (const row of rows) {
+    const entry = registry.get(row.source_id);
+    const auth = validateSourceAuthorization(entry, nowMs);
+    if (!entry || !auth.allowed || !auth.canAutoPublish) continue;
+    if (row.grant_ref && row.grant_ref !== entry.grantRef) continue;
+    if (!isAllowedSourceUrl(entry, row.canonical_url)) continue;
+    publishableInputs.push({
+      observationId: row.observation_id,
+      sourceId: entry.sourceId,
+      sourceDisplayName: entry.displayName,
+      canonicalUrl: row.canonical_url,
+      publishedAt: row.published_at,
+      headline: row.headline,
+      excerpt: row.excerpt,
+      revisionNumber: row.revision_number,
+      contentHash: row.content_hash,
+    });
+  }
+
+  const sourceFingerprint =
+    publishableInputs.length > 0
+      ? await computeObservationsSummaryFingerprint(publishableInputs)
+      : "";
+  const cachedAiSummary = extractValidAiSummaryFromSnapshot(
+    existingIntel?.public_snapshot_json,
+  );
+
+  let aiSummary: AiNewsSummary | null = null;
+  let summaryOutcome: TopicSummaryOutcome = "none";
+
+  if (
+    cachedAiSummary &&
+    sourceFingerprint &&
+    cachedAiSummary.sourceFingerprint === sourceFingerprint
+  ) {
+    aiSummary = cachedAiSummary;
+    summaryOutcome = "skipped_already_summarized";
+  } else if (
+    publishableInputs.length > 0 &&
+    !aggregated.publicationGate.blocked &&
+    !aggregated.credibility.hasContradiction &&
+    !operatorDeniedExact &&
+    (aggregated.publicationGate.canAutoPublish || operatorApprovedExact) &&
+    isNewsAiSummarizerEnabled(options.env)
+  ) {
+    const budget = options.summarizerBudget;
+    const canSpendBudget = !budget || (budget.remaining > 0 && !budget.quotaHalted);
+    if (canSpendBudget) {
+      const slot = await reserveIntelGeminiQuota(db, options.env, nowMs);
+      if (slot.ok) {
+        if (budget) budget.remaining -= 1;
+        const sumRes = await summarizeNewsEventWithGemini(
+          {
+            eventTopicKey: topicKey,
+            observations: publishableInputs,
+            existingClubs: aggregated.clubs,
+            existingPlayers: aggregated.players,
+          },
+          {
+            env: options.env,
+            fetchFn: options.fetchFn,
+            nowMs,
+          },
+        );
+        if (sumRes.ok) {
+          aiSummary = sumRes.summary;
+          summaryOutcome = "summarized";
+        } else {
+          if (sumRes.shouldPauseGemini) {
+            await pauseIntelGemini(db, sumRes.error, nowMs);
+            if (budget) budget.quotaHalted = true;
+          }
+          summaryOutcome = "pending_summary";
+        }
+      } else {
+        if (
+          budget &&
+          (slot.reason.startsWith("paused:") ||
+            slot.reason === "model_quota_exhausted")
+        ) {
+          budget.quotaHalted = true;
+        }
+        summaryOutcome = "pending_summary";
+      }
+    } else {
+      summaryOutcome = "pending_summary";
+    }
+  }
+
+  const finalTitle = aiSummary ? aiSummary.titleZh : aggregated.titleZh;
+  const finalSummary = aiSummary ? aiSummary.summaryZh : aggregated.summaryZh;
+  const finalBody = aiSummary ? aiSummary.bodyZh : null;
+  const finalCategory = aiSummary ? aiSummary.category : aggregated.category;
+  const finalStageLabelZh = aiSummary
+    ? aiSummary.stageLabelZh
+    : aggregated.latestStageLabelZh;
+  const finalPlayers = aiSummary
+    ? normalizeTaiwanEntities(
+        [...aiSummary.involvedPlayersZh, ...aggregated.players],
+        "player",
+      )
+    : aggregated.players;
+  const finalClubs = aiSummary
+    ? normalizeTaiwanEntities(
+        [...aiSummary.involvedClubsZh, ...aggregated.clubs],
+        "club",
+      )
+    : aggregated.clubs;
+
+  const finalQuality = evaluatePublicContentQuality(finalTitle, finalSummary);
+  const enrichedEvent: AggregatedNewsEvent = {
+    ...aggregated,
+    category: finalCategory,
+    titleZh: finalTitle,
+    summaryZh: finalSummary,
+    bulletPointsZh: aiSummary?.bulletPointsZh,
+    bodyZh: finalBody,
+    stageLabelZh: finalStageLabelZh,
+    aiSummarized: Boolean(aiSummary),
+    qualityGatePassed: finalQuality.ok,
+    qualityReasons: finalQuality.reasons,
+    players: finalPlayers,
+    clubs: finalClubs,
+  };
+
   let nextReviewState: string;
   let nextArticleStatus: "published" | "draft" | "withdrawn";
   if (aggregated.publicationGate.blocked || operatorDeniedExact) {
     nextReviewState = operatorDeniedExact ? expectedDeniedState : "needs_review";
     nextArticleStatus = existingIntel?.article_id ? "withdrawn" : "draft";
+  } else if (!finalQuality.ok) {
+    // Fail-closed Anti-Gibberish Gate: never publish raw slugs, BBC random IDs,
+    // or canned template sentences when AI summary is unavailable or rejected.
+    nextReviewState = "pending_ai_summary";
+    nextArticleStatus = "draft";
+    if (summaryOutcome === "none") {
+      summaryOutcome = "pending_summary";
+    }
   } else if (aggregated.publicationGate.canAutoPublish) {
     nextReviewState = "auto_approved";
     nextArticleStatus = "published";
@@ -559,31 +736,51 @@ export async function recomputeTopicIntelligence(
     nextArticleStatus = "draft";
   }
 
+  // Idempotency shortcut: already summarized & unchanged evidence/status -> avoid redundant revision churn
+  if (
+    summaryOutcome === "skipped_already_summarized" &&
+    existingIntel?.article_id &&
+    existingIntel.evidence_hash === evidenceHash &&
+    existingIntel.article_status === nextArticleStatus &&
+    existingIntel.review_state === nextReviewState
+  ) {
+    return {
+      eventId,
+      articleId,
+      event: enrichedEvent,
+      articleStatus: nextArticleStatus,
+      evidenceHash,
+      summaryOutcome,
+    };
+  }
+
   const primarySource =
-    aggregated.independentClusters[0]?.originSourceId ??
-    aggregated.originalSources[0]?.sourceId ??
+    enrichedEvent.independentClusters[0]?.originSourceId ??
+    enrichedEvent.originalSources[0]?.sourceId ??
     rows[0].source_id;
-  const latestStage = aggregated.latestStage;
+  const latestStage = enrichedEvent.latestStage;
   const transferOutcome =
-    latestStage === "completed" ||
-    latestStage === "collapsed" ||
-    latestStage === "cancelled" ||
-    latestStage === "staying"
-      ? latestStage
-      : aggregated.category === "transfer"
-        ? "pending"
-        : null;
+    finalCategory !== "transfer"
+      ? null
+      : latestStage === "completed" ||
+          latestStage === "collapsed" ||
+          latestStage === "cancelled" ||
+          latestStage === "staying"
+        ? latestStage
+        : "pending";
   const transferStatus =
-    latestStage &&
-    ["rumour", "interest", "contact", "negotiations", "bid", "agreement", "official"].includes(
-      latestStage,
-    )
-      ? latestStage
-      : latestStage === "medical"
-        ? "agreement"
-        : null;
+    finalCategory !== "transfer"
+      ? null
+      : latestStage &&
+          ["rumour", "interest", "contact", "negotiations", "bid", "agreement", "official"].includes(
+            latestStage,
+          )
+        ? latestStage
+        : latestStage === "medical"
+          ? "agreement"
+          : null;
   const eventState =
-    aggregated.credibility.hasOfficialConfirmation || transferOutcome === "completed"
+    enrichedEvent.credibility.hasOfficialConfirmation || transferOutcome === "completed"
       ? "confirmed"
       : "developing";
 
@@ -595,18 +792,23 @@ export async function recomputeTopicIntelligence(
       : null;
 
   const publicSnapshot = JSON.stringify({
-    format_version: 1,
+    format_version: 2,
     schema_version: INTEL_ARTICLE_SCHEMA_VERSION,
     event_id: eventId,
     event_topic_key: topicKey,
     evidence_hash: evidenceHash,
-    players: aggregated.players,
-    clubs: aggregated.clubs,
-    competitions: aggregated.competitions,
-    credibility: aggregated.credibility,
-    timeline: aggregated.timeline,
-    originalSources: aggregated.originalSources,
+    players: finalPlayers,
+    clubs: finalClubs,
+    competitions: enrichedEvent.competitions,
+    credibility: enrichedEvent.credibility,
+    timeline: enrichedEvent.timeline,
+    originalSources: enrichedEvent.originalSources,
+    ...(aiSummary ? { aiSummary } : {}),
   });
+
+  const revProvider = aiSummary ? "gemini-news-summarizer" : "multi-source-intel";
+  const revModel = aiSummary ? aiSummary.model : "deterministic-engine";
+  const revPromptVersion = aiSummary ? "intel-ai-v1" : "intel-v1";
 
   const batchStmts = [
     db
@@ -634,18 +836,18 @@ export async function recomputeTopicIntelligence(
       )
       .bind(
         eventId,
-        aggregated.category,
+        finalCategory,
         eventState,
         transferStatus,
         transferOutcome,
         primarySource,
-        aggregated.players[0] ?? null,
-        aggregated.clubs[0] ?? null,
-        aggregated.competitions[0] ?? null,
-        aggregated.titleZh,
+        finalPlayers[0] ?? null,
+        finalClubs[0] ?? null,
+        enrichedEvent.competitions[0] ?? null,
+        finalTitle,
         topicKey,
-        aggregated.publishedAt,
-        aggregated.updatedAt,
+        enrichedEvent.publishedAt,
+        enrichedEvent.updatedAt,
         nextReviewState,
         nowIso,
       ),
@@ -686,20 +888,20 @@ export async function recomputeTopicIntelligence(
       .bind(
         eventId,
         topicKey,
-        aggregated.credibility.grade,
-        aggregated.credibility.independentSourceCount,
-        aggregated.credibility.totalObservationCount,
-        aggregated.credibility.syndicationCollapsedCount,
-        aggregated.credibility.hasOfficialConfirmation ? 1 : 0,
-        aggregated.credibility.hasContradiction ? 1 : 0,
-        aggregated.credibility.isSingleSource ? 1 : 0,
-        aggregated.publicationGate.decision,
-        JSON.stringify(aggregated.independentClusters),
-        JSON.stringify(aggregated.contradictions),
-        JSON.stringify(aggregated.timeline),
-        JSON.stringify(aggregated.originalSources),
-        JSON.stringify(aggregated.credibility),
-        JSON.stringify(aggregated.publicationGate),
+        enrichedEvent.credibility.grade,
+        enrichedEvent.credibility.independentSourceCount,
+        enrichedEvent.credibility.totalObservationCount,
+        enrichedEvent.credibility.syndicationCollapsedCount,
+        enrichedEvent.credibility.hasOfficialConfirmation ? 1 : 0,
+        enrichedEvent.credibility.hasContradiction ? 1 : 0,
+        enrichedEvent.credibility.isSingleSource ? 1 : 0,
+        enrichedEvent.publicationGate.decision,
+        JSON.stringify(enrichedEvent.independentClusters),
+        JSON.stringify(enrichedEvent.contradictions),
+        JSON.stringify(enrichedEvent.timeline),
+        JSON.stringify(enrichedEvent.originalSources),
+        JSON.stringify(enrichedEvent.credibility),
+        JSON.stringify(enrichedEvent.publicationGate),
         evidenceHash,
         nowIso,
       ),
@@ -728,16 +930,20 @@ export async function recomputeTopicIntelligence(
           article_revision_id, article_id, revision_number, title, summary, body,
           article_status, used_assertion_ids_json, provider, model, prompt_version,
           schema_version, generated_at, published_at, public_snapshot_json
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'multi-source-intel', 'deterministic-engine', 'intel-v1', ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         articleRevisionId,
         articleId,
         nextRevisionNumber,
-        aggregated.titleZh,
-        aggregated.summaryZh,
+        finalTitle,
+        finalSummary,
+        finalBody,
         nextArticleStatus,
         JSON.stringify(rows.map((r) => r.observation_id)),
+        revProvider,
+        revModel,
+        revPromptVersion,
         INTEL_ARTICLE_SCHEMA_VERSION,
         nowIso,
         publishedAt,
@@ -749,9 +955,10 @@ export async function recomputeTopicIntelligence(
   return {
     eventId,
     articleId,
-    event: aggregated,
+    event: enrichedEvent,
     articleStatus: nextArticleStatus,
     evidenceHash,
+    summaryOutcome,
   };
 }
 
@@ -762,7 +969,11 @@ export async function recomputeTopicIntelligence(
 export async function ingestMultiSourceObservations(
   db: D1Database,
   observations: readonly RawNewsObservation[],
-  options: { nowMs?: number; env?: Record<string, string | undefined> } = {},
+  options: {
+    nowMs?: number;
+    env?: Record<string, string | undefined>;
+    fetchFn?: typeof fetch;
+  } = {},
 ): Promise<{
   persistedObservationIds: string[];
   rejected: Array<{ observationId: string; sourceId: string; reason: string }>;
@@ -772,7 +983,12 @@ export async function ingestMultiSourceObservations(
     articleId: string | null;
     articleStatus: "published" | "draft" | "withdrawn" | "none";
     grade: string | null;
+    summaryOutcome: TopicSummaryOutcome;
   }>;
+  summarizedCount: number;
+  skippedAlreadySummarized: number;
+  pendingSummaryCount: number;
+  summarizerQuotaHalted: boolean;
 }> {
   const nowMs = options.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -901,19 +1117,46 @@ export async function ingestMultiSourceObservations(
     touchedTopics.add(topicKey);
   }
 
+  const summarizerBudget = {
+    remaining: resolveMaxSummariesPerIngest(options.env),
+    quotaHalted: false,
+  };
+  let summarizedCount = 0;
+  let skippedAlreadySummarized = 0;
+  let pendingSummaryCount = 0;
+
   const recalculated = [];
   for (const topicKey of touchedTopics) {
-    const res = await recomputeTopicIntelligence(db, topicKey, nowMs);
+    const res = await recomputeTopicIntelligence(db, topicKey, nowMs, {
+      env: options.env,
+      fetchFn: options.fetchFn,
+      summarizerBudget,
+    });
+    if (res.summaryOutcome === "summarized") summarizedCount += 1;
+    else if (res.summaryOutcome === "skipped_already_summarized") {
+      skippedAlreadySummarized += 1;
+    } else if (res.summaryOutcome === "pending_summary") {
+      pendingSummaryCount += 1;
+    }
     recalculated.push({
       topicKey,
       eventId: res.eventId,
       articleId: res.articleId,
       articleStatus: res.articleStatus,
       grade: res.event?.credibility.grade ?? null,
+      summaryOutcome: res.summaryOutcome,
     });
   }
 
-  return { persistedObservationIds, rejected, recalculated };
+  return {
+    persistedObservationIds,
+    rejected,
+    recalculated,
+    summarizedCount,
+    skippedAlreadySummarized,
+    pendingSummaryCount,
+    summarizerQuotaHalted: summarizerBudget.quotaHalted,
+  };
 }
 
 export type ProviderDiscoveryJob = {
@@ -1046,8 +1289,13 @@ export async function runMultiSourceProviderCycle(
   const ingested = await ingestMultiSourceObservations(db, collected, {
     nowMs,
     env: options.env,
+    fetchFn: options.fetchFn,
   });
-  return { providerResults, ingested, quotaHalted };
+  return {
+    providerResults,
+    ingested,
+    quotaHalted: quotaHalted || ingested.summarizerQuotaHalted,
+  };
 }
 
 /**

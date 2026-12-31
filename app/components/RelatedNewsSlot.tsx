@@ -4,7 +4,8 @@ import type { PublicNewsArticle } from "../../lib/news/public.server";
 import {
   assessPublishedArticleIntelligence,
   filterVerifiedPublicSources,
-  formatSourceLinkLabel,
+  formatCardSourceLabel,
+  getNewsCategoryLabelZh,
   type ArticleIntelligenceSummary,
 } from "../../lib/news/intelligence/presentation";
 
@@ -56,13 +57,7 @@ export function RelatedNewsSlot({
           return (
             <article className="news-card related-news-card" key={article.id}>
               <div className="news-card__meta">
-                <span>
-                  {article.category === "transfer"
-                    ? "轉會"
-                    : article.category === "personnel"
-                      ? "人事"
-                      : "重大新聞"}
-                </span>
+                <span>{getNewsCategoryLabelZh(article.category)}</span>
                 <span
                   className={`credibility-badge credibility-badge--${intel.grade}`}
                   title={`詳細評級：${intel.gradeLabelZh}（${intel.sourceCountBadgeZh}）`}
@@ -81,17 +76,20 @@ export function RelatedNewsSlot({
               <p>{article.summary}</p>
               <div className="related-news-card__sources">
                 {verifiedSources.length > 0 ? (
-                  verifiedSources.slice(0, 2).map((src) => (
-                    <a
-                      key={`${src.name}-${src.permalink}`}
-                      href={src.permalink}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="source-attribution-link"
-                    >
-                      {formatSourceLinkLabel(src)}
-                    </a>
-                  ))
+                  <>
+                    <span className="news-card__sources-label">原文出處：</span>
+                    {verifiedSources.slice(0, 3).map((src) => (
+                      <a
+                        key={`${src.name}-${src.permalink}`}
+                        href={src.permalink}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="source-attribution-link"
+                      >
+                        {formatCardSourceLabel(src)}
+                      </a>
+                    ))}
+                  </>
                 ) : (
                   <span className="source-attribution-fallback">
                     來源：{article.source}（{intel.sourceCountBadgeZh}）

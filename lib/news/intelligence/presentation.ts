@@ -1,5 +1,10 @@
+import { isValidStrictHttpsUrl } from "../../matches/broadcast";
 import type { PublicNewsArticle, PublicNewsSource } from "../public.server";
-import { CREDIBILITY_GRADE_LABELS_ZH, TIMELINE_STAGE_LABELS_ZH } from "./engine";
+import {
+  CREDIBILITY_GRADE_LABELS_ZH,
+  evaluatePublicContentQuality,
+  TIMELINE_STAGE_LABELS_ZH,
+} from "./engine";
 import {
   DEFAULT_SOURCE_REGISTRY,
   isProhibitedSource,
@@ -8,8 +13,67 @@ import {
 import type {
   AggregatedNewsEvent,
   CredibilityGrade,
+  PublicContentQualityCheck,
   SourceReliabilityTier,
 } from "./types";
+
+export { evaluatePublicContentQuality };
+
+export const NEWS_CATEGORY_LABELS_ZH: Record<
+  PublicNewsArticle["category"],
+  string
+> = {
+  transfer: "轉會動態",
+  personnel: "傷病與人事",
+  major_news: "足壇焦點",
+};
+
+export function getNewsCategoryLabelZh(
+  category: PublicNewsArticle["category"],
+): string {
+  return NEWS_CATEGORY_LABELS_ZH[category] ?? "足壇焦點";
+}
+
+/**
+ * Presentation-layer fail-closed anti-gibberish gate matching engine rules.
+ */
+export function isPublishablePublicArticleContent(
+  title: string,
+  summary: string,
+): PublicContentQualityCheck {
+  return evaluatePublicContentQuality(title, summary);
+}
+
+const AUTHORIZED_PUBLIC_DOMAINS: readonly string[] = [
+  ...new Set(
+    DEFAULT_SOURCE_REGISTRY.filter((entry) => !entry.prohibited).flatMap(
+      (entry) => entry.allowedDomains.map((d) => d.toLowerCase().replace(/^\.+/, "")),
+    ),
+  ),
+];
+
+export function isAuthorizedPublicSourceUrl(rawUrl: string): boolean {
+  if (!isValidStrictHttpsUrl(rawUrl) || isProhibitedSource(rawUrl)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0|\[::1\]|::1|.*\.local$|.*\.internal$)/i.test(
+        host,
+      ) ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(host)
+    ) {
+      return false;
+    }
+    return AUTHORIZED_PUBLIC_DOMAINS.some(
+      (domain) => host === domain || host.endsWith("." + domain),
+    );
+  } catch {
+    return false;
+  }
+}
 
 export type ConservativeCredibilityTier =
   | "official"
@@ -36,8 +100,8 @@ export function mapGradeToConservativeTier(
 }
 
 /**
- * Filters public source links to guarantee mandatory verified HTTPS attribution
- * and zero prohibited-source leakage on UI surfaces.
+ * Filters public source links to guarantee mandatory verified HTTPS attribution,
+ * authorized domain allowlist compliance, and zero prohibited-source leakage on UI surfaces.
  */
 export function filterVerifiedPublicSources(
   sources: readonly PublicNewsSource[],
@@ -45,14 +109,16 @@ export function filterVerifiedPublicSources(
   const seen = new Set<string>();
   const verified: PublicNewsSource[] = [];
   for (const src of sources) {
-    if (!src.permalink || isProhibitedSource(src.name) || isProhibitedSource(src.permalink)) {
+    if (
+      !src.permalink ||
+      isProhibitedSource(src.name) ||
+      isProhibitedSource(src.permalink) ||
+      !isAuthorizedPublicSourceUrl(src.permalink)
+    ) {
       continue;
     }
     try {
       const parsed = new URL(src.permalink);
-      if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
-        continue;
-      }
       const key = `${normalizeSourceId(src.name)}|${parsed.toString()}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -153,15 +219,50 @@ function inferSourceTier(source: PublicNewsSource): SourceReliabilityTier {
   return "aggregator";
 }
 
+export function formatMediaDisplayName(source: PublicNewsSource): string {
+  try {
+    const host = new URL(source.permalink).hostname.toLowerCase();
+    if (host === "theguardian.com" || host.endsWith(".theguardian.com")) {
+      return "The Guardian 衛報";
+    }
+    if (
+      host === "bbc.com" ||
+      host.endsWith(".bbc.com") ||
+      host === "bbc.co.uk" ||
+      host.endsWith(".bbc.co.uk")
+    ) {
+      return "BBC Sport";
+    }
+    if (host === "uefa.com" || host.endsWith(".uefa.com")) {
+      return "UEFA 官方";
+    }
+    if (host === "fifa.com" || host.endsWith(".fifa.com")) {
+      return "FIFA 官方";
+    }
+  } catch {
+    // fall through
+  }
+  if (source.name === "433") return "433";
+  return source.name
+    .replace(/\s+Football\s+RSS$/i, "")
+    .replace(/\s+RSS$/i, "")
+    .trim();
+}
+
+export function formatCardSourceLabel(source: PublicNewsSource): string {
+  return `${formatMediaDisplayName(source)} ↗`;
+}
+
 export function formatSourceLinkLabel(source: PublicNewsSource): string {
+  const displayName = formatMediaDisplayName(source);
   try {
     const host = new URL(source.permalink).hostname.toLowerCase();
     if (host.includes("instagram.com")) {
-      return `${source.name} 原文貼文 ↗`;
+      return `${displayName} 原文貼文 ↗`;
     }
-    return `${source.name} 原始報導（${host.replace(/^www\./, "")}）↗`;
+    return `${displayName} 原始報導（${host.replace(/^www\./, "")}）↗`;
   } catch {
-    return `${source.name} 原始來源 ↗`;
+    return `${displayName} 原始來源 ↗`;
   }
 }
 

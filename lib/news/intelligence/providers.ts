@@ -525,27 +525,61 @@ export async function verifyGroundingCandidates(
 
 function decodeXmlEntities(input: string): string {
   return input
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&rsquo;|&lsquo;/gi, "'")
+    .replace(/&rdquo;|&ldquo;/gi, '"')
+    .replace(/&mdash;/gi, "—")
+    .replace(/&ndash;/gi, "–")
+    .replace(/&hellip;/gi, "…")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) =>
-      String.fromCodePoint(parseInt(hex, 16)),
-    )
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0x20 && cp <= 0x10ffff
+        ? String.fromCodePoint(cp)
+        : " ";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0x20 && cp <= 0x10ffff
+        ? String.fromCodePoint(cp)
+        : " ";
+    });
 }
 
 function stripXmlTags(input: string): string {
-  return decodeXmlEntities(
-    input
-      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
-      .replace(/<[^>]+>/g, " "),
-  )
+  // Unwrap CDATA first, decode entity-encoded HTML (e.g. Guardian `&lt;p&gt;`),
+  // strip scripts/styles/tags, then decode any residual entities cleanly.
+  const unwrapped = input.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+  const decodedFirst = decodeXmlEntities(unwrapped);
+  const stripped = decodedFirst
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ");
+  return decodeXmlEntities(stripped)
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function combineFeedDescription(
+  summaryText: string,
+  contentText: string,
+  maxChars = 1600,
+): string {
+  const s = summaryText.trim();
+  const c = contentText.trim();
+  if (!s && !c) return "";
+  if (!c) return s.slice(0, maxChars);
+  if (!s) return c.slice(0, maxChars);
+  const normS = s.toLowerCase();
+  const normC = c.toLowerCase();
+  if (normC.includes(normS)) return c.slice(0, maxChars);
+  if (normS.includes(normC)) return s.slice(0, maxChars);
+  return `${s} ${c}`.slice(0, maxChars).trim();
 }
 
 export type ParsedFeedItem = {
@@ -579,7 +613,10 @@ export function parseSafeRssItems(xml: string): ParsedFeedItem[] {
     const link = pick("link");
     const guid = pick("guid") || link;
     const pubDate = pick("pubDate") || pick("dc:date");
-    const description = pick("description") || pick("content:encoded");
+    const description = combineFeedDescription(
+      pick("description"),
+      pick("content:encoded"),
+    );
     if (title && link) {
       items.push({ guid, title, link, pubDate, description });
     }
@@ -602,7 +639,10 @@ export function parseSafeRssItems(xml: string): ParsedFeedItem[] {
       const title = pick("title");
       const guid = pick("id") || link;
       const pubDate = pick("published") || pick("updated");
-      const description = pick("summary") || pick("content");
+      const description = combineFeedDescription(
+        pick("summary"),
+        pick("content"),
+      );
       if (title && link) {
         items.push({ guid, title, link, pubDate, description });
       }

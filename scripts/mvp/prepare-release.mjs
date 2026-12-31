@@ -32,6 +32,7 @@ export function parseReleaseArgs(argv) {
     matchesSync: "football-data",
     newsRead: undefined,
     newsIntelIngest: "off",
+    newsAiSummarizer: undefined,
     guides: undefined,
     editorialAdminIngest: undefined,
     buildFolder: "",
@@ -54,6 +55,8 @@ export function parseReleaseArgs(argv) {
       args.newsRead = argv[++i] ?? "";
     } else if (token === "--news-intel-ingest") {
       args.newsIntelIngest = argv[++i] ?? "";
+    } else if (token === "--news-ai-summarizer") {
+      args.newsAiSummarizer = argv[++i] ?? "";
     } else if (token === "--guides") {
       args.guides = argv[++i] ?? "";
     } else if (token === "--editorial-admin-ingest") {
@@ -125,18 +128,27 @@ export function validateAndResolveReleaseVars(options, nowMs = Date.now()) {
   }
 
   let newsRead = options.newsRead;
+  let newsAiSummarizer = options.newsAiSummarizer;
   if (mode === "v1.1-matches") {
     if (newsRead === undefined) newsRead = "off";
+    if (newsAiSummarizer === undefined) newsAiSummarizer = "off";
     if (newsRead !== "off") {
       throw new Error(`forbidden_news_read_in_v11:${JSON.stringify(newsRead)}`);
     }
     if (newsIntelIngest !== "off") {
       throw new Error(`forbidden_news_intel_ingest_in_v11:${JSON.stringify(newsIntelIngest)}`);
     }
+    if (newsAiSummarizer !== "off") {
+      throw new Error(`forbidden_news_ai_summarizer_in_v11:${JSON.stringify(newsAiSummarizer)}`);
+    }
   } else {
     if (newsRead === undefined) newsRead = "multi-source";
+    if (newsAiSummarizer === undefined) newsAiSummarizer = "off";
     if (!isExact(newsRead, VALID_PROD_NEWS_READ)) {
       throw new Error(`invalid_news_read:${JSON.stringify(newsRead)}`);
+    }
+    if (!isExact(newsAiSummarizer, VALID_ENABLED_OFF)) {
+      throw new Error(`invalid_news_ai_summarizer:${JSON.stringify(newsAiSummarizer)}`);
     }
   }
 
@@ -185,6 +197,9 @@ export function validateAndResolveReleaseVars(options, nowMs = Date.now()) {
     MVP_NEWS_READ: newsRead,
     MVP_MATCHES_SYNC: matchesSync,
     MVP_NEWS_INTEL_INGEST: newsIntelIngest,
+    ...(mode !== "v1.1-matches"
+      ? { MVP_NEWS_AI_SUMMARIZER: newsAiSummarizer }
+      : {}),
     MVP_GUIDES_ENABLED: guides,
     ...(mode === "v1.3-full"
       ? { MVP_EDITORIAL_ADMIN_INGEST: editorialAdminIngest }
@@ -232,6 +247,9 @@ export function buildReleaseWranglerConfig({
   if (releaseVars.MVP_MATCHES_SYNC === "off") {
     delete nextVars.MVP_MATCHES_GRANT_REF;
     delete nextVars.MVP_MATCHES_GRANT_UNTIL;
+  }
+  if (releaseVars.MVP_RELEASE_MODE === "v1.1-matches") {
+    delete nextVars.MVP_NEWS_AI_SUMMARIZER;
   }
   if (releaseVars.MVP_RELEASE_MODE !== "v1.3-full") {
     delete nextVars.MVP_EDITORIAL_ADMIN_INGEST;

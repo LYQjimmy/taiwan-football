@@ -13,19 +13,28 @@ import {
 import {
   articleIntelligenceFromEvent,
   assessPublishedArticleIntelligence,
+  evaluatePublicContentQuality,
+  filterVerifiedPublicSources,
   type ArticleIntelligenceSummary,
 } from "./intelligence/presentation";
+import { normalizeTaiwanEntities } from "./intelligence/taiwan-terms";
+import { extractValidAiSummaryFromSnapshot } from "./summarizer.server";
 
 export type PublicNewsSource = {
   name: string;
   permalink: string;
   published_at: string;
+  headline?: string;
 };
 
 export type PublicNewsArticle = {
   id: string;
   title: string;
   summary: string;
+  bullet_points?: string[];
+  body?: string | null;
+  stage_label_zh?: string | null;
+  ai_summarized?: boolean;
   category: "transfer" | "personnel" | "major_news";
   subcategory: string | null;
   source: string;
@@ -195,6 +204,10 @@ type IntelPublicRow = {
   published_at: string;
   updated_at: string;
   category: PublicNewsArticle["category"];
+  title: string;
+  summary: string;
+  body: string | null;
+  public_snapshot_json: string | null;
 };
 
 async function verifiedIntelArticle(
@@ -213,43 +226,84 @@ async function verifiedIntelArticle(
   );
   if (!verified) return null;
   const { event } = verified;
+
+  const aiSummary = extractValidAiSummaryFromSnapshot(row.public_snapshot_json);
+  const effectiveCategory = aiSummary ? aiSummary.category : event.category;
+  const effectiveTitle = aiSummary ? aiSummary.titleZh : event.titleZh;
+  const effectiveSummary = aiSummary ? aiSummary.summaryZh : event.summaryZh;
+
+  // Read-time Fail-Closed Anti-Gibberish Gate:
+  // Even if legacy gibberish/slug/canned rows exist in D1, never render them publicly.
+  const quality = evaluatePublicContentQuality(effectiveTitle, effectiveSummary);
+  if (!quality.ok) return null;
+
+  const verifiedSources = filterVerifiedPublicSources(
+    event.originalSources.map((src) => ({
+      name: src.displayName,
+      permalink: src.url,
+      published_at: src.publishedAt,
+      ...(src.headline ? { headline: src.headline } : {}),
+    })),
+  );
+  if (verifiedSources.length === 0) return null;
+
   const latestStage = event.latestStage;
   const outcome =
-    latestStage === "completed" ||
-    latestStage === "collapsed" ||
-    latestStage === "cancelled" ||
-    latestStage === "staying"
-      ? latestStage
-      : event.category === "transfer"
-        ? "pending"
-        : null;
+    effectiveCategory !== "transfer"
+      ? null
+      : latestStage === "completed" ||
+          latestStage === "collapsed" ||
+          latestStage === "cancelled" ||
+          latestStage === "staying"
+        ? latestStage
+        : "pending";
   const status =
-    latestStage &&
-    [
-      "rumour",
-      "interest",
-      "contact",
-      "negotiations",
-      "bid",
-      "agreement",
-      "official",
-    ].includes(latestStage)
-      ? latestStage
-      : latestStage === "medical"
-        ? "agreement"
-        : null;
+    effectiveCategory !== "transfer"
+      ? null
+      : latestStage &&
+          [
+            "rumour",
+            "interest",
+            "contact",
+            "negotiations",
+            "bid",
+            "agreement",
+            "official",
+          ].includes(latestStage)
+        ? latestStage
+        : latestStage === "medical"
+          ? "agreement"
+          : null;
 
-  const sources: PublicNewsSource[] = event.originalSources.map((src) => ({
-    name: src.displayName,
-    permalink: src.url,
-    published_at: src.publishedAt,
-  }));
+  const players = aiSummary
+    ? normalizeTaiwanEntities(
+        [...aiSummary.involvedPlayersZh, ...event.players],
+        "player",
+      )
+    : event.players;
+  const clubs = aiSummary
+    ? normalizeTaiwanEntities(
+        [...aiSummary.involvedClubsZh, ...event.clubs],
+        "club",
+      )
+    : event.clubs;
 
   const article: PublicNewsArticle = {
     id: row.article_id,
-    title: event.titleZh,
-    summary: event.summaryZh,
-    category: event.category,
+    title: effectiveTitle,
+    summary: effectiveSummary,
+    ...(aiSummary
+      ? {
+          bullet_points: aiSummary.bulletPointsZh,
+          body: aiSummary.bodyZh,
+          stage_label_zh: aiSummary.stageLabelZh,
+          ai_summarized: true,
+        }
+      : {
+          body: row.body ?? null,
+          ai_summarized: false,
+        }),
+    category: effectiveCategory,
     subcategory: null,
     source:
       event.independentClusters[0]?.originSourceId ??
@@ -257,14 +311,14 @@ async function verifiedIntelArticle(
       "multi-source",
     published_at: row.published_at,
     updated_at: event.updatedAt > row.updated_at ? event.updatedAt : row.updated_at,
-    players: event.players,
-    clubs: event.clubs,
+    players,
+    clubs,
     competitions: event.competitions,
     transfer:
-      event.category === "transfer"
+      effectiveCategory === "transfer"
         ? {
             from_club: null,
-            to_club: event.clubs[0] ?? null,
+            to_club: clubs[0] ?? null,
             status,
             bid_status: null,
             outcome,
@@ -276,7 +330,7 @@ async function verifiedIntelArticle(
             contract_length: null,
           }
         : null,
-    sources,
+    sources: verifiedSources,
   };
 
   return {
@@ -384,7 +438,8 @@ export async function listPublishedNewsWithIntelligence(
       (
         await db
           .prepare(
-            `SELECT a.article_id, a.event_id, e.review_state, a.published_at, a.updated_at, e.category
+            `SELECT a.article_id, a.event_id, e.review_state, a.published_at, a.updated_at,
+                    e.category, r.title, r.summary, r.body, r.public_snapshot_json
              FROM news_articles a
              JOIN article_revisions r ON r.article_id = a.article_id AND r.revision_number = a.current_revision_number
              JOIN news_events e ON e.event_id = a.event_id
@@ -476,7 +531,8 @@ export async function getPublishedNewsArticleWithIntelligence(
   if (newsMode === "multi-source") {
     const intelRow = await db
       .prepare(
-        `SELECT a.article_id, a.event_id, e.review_state, a.published_at, a.updated_at, e.category
+        `SELECT a.article_id, a.event_id, e.review_state, a.published_at, a.updated_at,
+                e.category, r.title, r.summary, r.body, r.public_snapshot_json
          FROM news_articles a
          JOIN article_revisions r ON r.article_id = a.article_id AND r.revision_number = a.current_revision_number
          JOIN news_events e ON e.event_id = a.event_id

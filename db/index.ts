@@ -17,6 +17,7 @@ export type DeployedReadsEnv = MatchRelease & {
   MVP_NEWS_READ?: string;
   MVP_MATCHES_READ?: string;
   MVP_NEWS_INTEL_INGEST?: string;
+  MVP_NEWS_AI_SUMMARIZER?: string;
   MVP_GUIDES_ENABLED?: string;
   MVP_EDITORIAL_ADMIN_INGEST?: string;
   MVP_RELEASE_MODE?: string;
@@ -170,6 +171,12 @@ export function resolveDeployedReadsFromEnv(
       return CLOSED_DEPLOYED_READS;
     }
     if (
+      env.MVP_NEWS_AI_SUMMARIZER !== undefined &&
+      !isExactEnabledOrOff(env.MVP_NEWS_AI_SUMMARIZER)
+    ) {
+      return CLOSED_DEPLOYED_READS;
+    }
+    if (
       env.MVP_GUIDES_ENABLED !== undefined &&
       !isExactEnabledOrOff(env.MVP_GUIDES_ENABLED)
     ) {
@@ -217,6 +224,7 @@ export function resolveDeployedReadsFromEnv(
     env.MVP_MATCHES_SYNC === "off" &&
     env.MVP_NEWS_READ === "off" &&
     env.MVP_NEWS_INTEL_INGEST === "off" &&
+    isExactOptionalOff(env.MVP_NEWS_AI_SUMMARIZER) &&
     isExactOptionalOff(env.MVP_GUIDES_ENABLED) &&
     isExactOptionalOff(env.MVP_EDITORIAL_ADMIN_INGEST);
 
@@ -241,6 +249,7 @@ export function resolveDeployedReadsFromEnv(
     isExactMatchSync(env.MVP_MATCHES_SYNC) &&
     env.MVP_NEWS_READ === "off" &&
     env.MVP_NEWS_INTEL_INGEST === "off" &&
+    isExactOptionalOff(env.MVP_NEWS_AI_SUMMARIZER) &&
     isExactOptionalOff(env.MVP_GUIDES_ENABLED) &&
     isExactOptionalOff(env.MVP_EDITORIAL_ADMIN_INGEST);
 
@@ -270,6 +279,8 @@ export function resolveDeployedReadsFromEnv(
     isExactMatchSync(env.MVP_MATCHES_SYNC) &&
     isExactNewsReadProd(env.MVP_NEWS_READ) &&
     isExactEnabledOrOff(env.MVP_NEWS_INTEL_INGEST) &&
+    (env.MVP_NEWS_AI_SUMMARIZER === undefined ||
+      isExactEnabledOrOff(env.MVP_NEWS_AI_SUMMARIZER)) &&
     isExactOptionalOff(env.MVP_GUIDES_ENABLED) &&
     isExactOptionalOff(env.MVP_EDITORIAL_ADMIN_INGEST);
 
@@ -303,6 +314,8 @@ export function resolveDeployedReadsFromEnv(
     isExactMatchSync(env.MVP_MATCHES_SYNC) &&
     isExactNewsReadProd(env.MVP_NEWS_READ) &&
     isExactEnabledOrOff(env.MVP_NEWS_INTEL_INGEST) &&
+    (env.MVP_NEWS_AI_SUMMARIZER === undefined ||
+      isExactEnabledOrOff(env.MVP_NEWS_AI_SUMMARIZER)) &&
     isExactEnabledOrOff(env.MVP_GUIDES_ENABLED) &&
     (env.MVP_EDITORIAL_ADMIN_INGEST === undefined ||
       isExactEnabledOrOff(env.MVP_EDITORIAL_ADMIN_INGEST));

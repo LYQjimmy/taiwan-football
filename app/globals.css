@@ -2325,3 +2325,102 @@ h2 { margin: 0 0 clamp(2.5rem, 5vw, 4.5rem); font-size: clamp(2.15rem, 5vw, 4.25
 .backup-status--error {
   color: #9e2a2b;
 }
+
+/* === v1.2 AI News Summarizer Cards & Detail Page === */
+.news-card__sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.65rem;
+  min-width: 0;
+}
+.news-card__sources-label,
+.news-card__source-count {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+.news-bullets {
+  margin: 1.75rem 0;
+  padding: 1.25rem 1.4rem;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+  background: var(--surface);
+}
+.news-bullets h2,
+.news-body h2,
+.news-entities h2 {
+  margin: 0 0 0.85rem;
+  font-size: 1.15rem;
+  letter-spacing: -0.02em;
+}
+.news-bullets ul {
+  margin: 0;
+  padding-left: 1.25rem;
+  display: grid;
+  gap: 0.55rem;
+  line-height: 1.75;
+  color: #25362f;
+}
+.news-body {
+  margin: 2rem 0;
+}
+.news-body p {
+  margin: 0 0 1.1rem;
+  line-height: 1.9;
+  font-size: 1.04rem;
+  color: #2c3b34;
+}
+.news-entities {
+  margin: 1.75rem 0;
+}
+.news-entity-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.news-entity-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.25rem 0.65rem;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+.news-entity-tag--club {
+  background: var(--accent-soft);
+  border-color: #a8cab8;
+  color: #144b37;
+}
+.news-entity-tag--player {
+  background: #f0ece0;
+  border-color: #d6ccb0;
+  color: #4f4118;
+}
+.news-sources-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.85rem;
+}
+.news-sources-item {
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.news-sources-item a {
+  margin: 0 0 0.35rem;
+}
+.news-sources-item__headline {
+  margin: 0.25rem 0;
+  color: #36473f;
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+.news-sources-item time {
+  display: block;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
