@@ -60,16 +60,31 @@ function extractErrorText(error: unknown): string {
   return parts.join(" | ");
 }
 
+const MISSING_TABLE_RE =
+  /\bno such table:\s*(?:main\.)?(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([^\s:;,)('"`\[\]]+))(?=$|[\s:;,)(\]])/gi;
+
 /**
- * Strictly matches ONLY the explicit missing-table error for `editorial_guides`
- * (pre-0009 migration state). General D1 timeouts, network, permission, or SQL
- * errors MUST return false so callers fail closed instead of reviving static rows.
+ * Strictly matches ONLY the explicit missing-table error for the exact table name
+ * (pre-0009 migration state). Similar table names (e.g. `-backup`, `.old`, `_backup`)
+ * and general D1 timeouts, network, permission, or SQL errors MUST return false so
+ * callers fail closed instead of reviving static rows.
  */
-export function isMissingEditorialGuidesTableError(error: unknown): boolean {
+export function isExactMissingTableError(
+  error: unknown,
+  expectedTableName: string,
+): boolean {
   const text = extractErrorText(error);
-  return /\bno such table:\s*(?:["'`\[]?editorial_guides["'`\]]?)(?:$|[^a-zA-Z0-9_])/i.test(
-    text,
-  );
+  for (const m of text.matchAll(MISSING_TABLE_RE)) {
+    const matchedName = m[1] ?? m[2] ?? m[3] ?? m[4];
+    if (matchedName === expectedTableName) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isMissingEditorialGuidesTableError(error: unknown): boolean {
+  return isExactMissingTableError(error, "editorial_guides");
 }
 
 function isMissingD1BindingInExplicitNodeTest(

@@ -47,11 +47,25 @@ function extractErrorText(error: unknown): string {
   return parts.join(" | ");
 }
 
-export function isMissingBroadcastOverridesTableError(error: unknown): boolean {
+const MISSING_TABLE_RE =
+  /\bno such table:\s*(?:main\.)?(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([^\s:;,)('"`\[\]]+))(?=$|[\s:;,)(\]])/gi;
+
+export function isExactMissingTableError(
+  error: unknown,
+  expectedTableName: string,
+): boolean {
   const text = extractErrorText(error);
-  return /\bno such table:\s*(?:["'`\[]?broadcast_overrides["'`\]]?)(?:$|[^a-zA-Z0-9_])/i.test(
-    text,
-  );
+  for (const m of text.matchAll(MISSING_TABLE_RE)) {
+    const matchedName = m[1] ?? m[2] ?? m[3] ?? m[4];
+    if (matchedName === expectedTableName) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isMissingBroadcastOverridesTableError(error: unknown): boolean {
+  return isExactMissingTableError(error, "broadcast_overrides");
 }
 
 function isMissingD1BindingInExplicitNodeTest(

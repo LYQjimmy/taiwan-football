@@ -65,8 +65,18 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   const competition = getCompetitionBySlug(slug);
   if (!competition) return {};
   const title = `${competition.shortName}比賽`;
-  const broadcast = resolveTaiwanBroadcast({ competitionSlug: competition.slug });
-  const description = `查看${competition.nameZh}即將進行的比賽日期、台灣開賽時間與轉播參考（${broadcast.shortLabelZh}）。`;
+  const broadcastLoad = await loadBroadcastOverridesFromD1();
+  const broadcast = resolveTaiwanBroadcast(
+    { competitionSlug: competition.slug },
+    broadcastLoad.status === "read_error"
+      ? { ...broadcastLoad.overrides, unavailable: true }
+      : broadcastLoad.overrides,
+  );
+  const description =
+    broadcastLoad.status === "read_error" ||
+    broadcast.verifiedLevel === "temporarily_unavailable"
+      ? `查看${competition.nameZh}即將進行的比賽日期與台灣開賽時間（台灣轉播資訊暫時無法確認，請以官方賽前節目表為準）。`
+      : `查看${competition.nameZh}即將進行的比賽日期、台灣開賽時間與轉播參考（${broadcast.shortLabelZh}）。`;
   const url = absoluteUrl(`/matches/${competition.slug}`);
   return {
     title,
