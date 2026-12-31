@@ -894,15 +894,18 @@ function isObservationProhibited(obs: HotnessObservationInput): boolean {
 
 /**
  * Extracts a strict, intent-scoped deterministic cross-source cluster key
- * (`evt:YYYY-MM-DD:club:person:intent` or `evt:YYYY-MM-DD:clubA:clubB:intent`)
  * ONLY when:
  * 1. The story is NOT prohibited and NOT off-field/commercial/chatter (tickets, kits, polls, etc.)
  * 2. Exactly ONE mutually exclusive event intent is detected (`injury`, `contract`, `transfer`, `manager`, `match`)
- * 3. Canonical major club + star person (or two major clubs for `match`/`transfer`) appear in the headline/entities.
+ * 3. Recognized entities satisfy the intent's strict uniqueness threshold WITHOUT silently
+ *    dropping opponent clubs or extra players:
+ *    - `match`: exact 2 distinct clubs (`evt:YYYY-MM-DD:match:clubA:clubB`)
+ *    - `transfer`: exact 1 player + 1..2 clubs (`evt:YYYY-MM-DD:transfer:clubs:player`)
+ *    - `injury` / `contract`: exact 1 club + exact 1 player (`evt:YYYY-MM-DD:intent:club:player`)
+ *    - `manager`: exact 1 club + 0..1 person (`evt:YYYY-MM-DD:manager:club[:person]`)
  *
- * Returns `null` whenever intent is absent or ambiguous so distinct stories
- * (e.g. Saka injury vs Saka contract, or Arsenal vs Liverpool match vs ticket prices)
- * can NEVER be falsely merged.
+ * Returns `null` whenever intent or entities are ambiguous so distinct stories
+ * or distinct fixtures can NEVER be falsely merged.
  */
 export function extractCrossSourceClusterSignature(obs: {
   headline: string;
@@ -961,18 +964,35 @@ export function extractCrossSourceClusterSignature(obs: {
     }
   }
 
-  if (matchedClubs.length >= 1 && matchedPeople.length >= 1) {
-    const clubSlug = [...matchedClubs].sort()[0];
-    const personSlug = [...matchedPeople].sort()[0];
-    return `evt:${utcDay}:${clubSlug}:${personSlug}:${intent}`;
+  const clubs = [...new Set(matchedClubs)].sort();
+  const players = [...new Set(matchedPeople)].sort();
+
+  if (intent === "match") {
+    if (clubs.length !== 2) return null;
+    return `evt:${utcDay}:match:${clubs[0]}:${clubs[1]}`;
   }
 
-  if (
-    matchedClubs.length >= 2 &&
-    (intent === "match" || intent === "transfer")
-  ) {
-    const [c1, c2] = [...matchedClubs].sort();
-    return `evt:${utcDay}:${c1}:${c2}:${intent}`;
+  if (intent === "transfer") {
+    if (players.length !== 1 || clubs.length < 1 || clubs.length > 2) {
+      return null;
+    }
+    return `evt:${utcDay}:transfer:${clubs.join("+")}:${players[0]}`;
+  }
+
+  if (intent === "injury" || intent === "contract") {
+    if (clubs.length !== 1 || players.length !== 1) {
+      return null;
+    }
+    return `evt:${utcDay}:${intent}:${clubs[0]}:${players[0]}`;
+  }
+
+  if (intent === "manager") {
+    if (clubs.length !== 1 || players.length > 1) {
+      return null;
+    }
+    return players.length === 1
+      ? `evt:${utcDay}:manager:${clubs[0]}:${players[0]}`
+      : `evt:${utcDay}:manager:${clubs[0]}`;
   }
 
   return null;

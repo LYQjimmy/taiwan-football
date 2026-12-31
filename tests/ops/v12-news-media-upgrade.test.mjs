@@ -951,8 +951,8 @@ test("P1-01: Cross-source cluster signature enforces single mutually exclusive i
     headline: "Arsenal opens talks with Saka over new contract",
     publishedAt: pub,
   });
-  assert.equal(sakaInjury, "evt:2026-12-31:arsenal:saka:injury");
-  assert.equal(sakaContract, "evt:2026-12-31:arsenal:saka:contract");
+  assert.equal(sakaInjury, "evt:2026-12-31:injury:arsenal:saka");
+  assert.equal(sakaContract, "evt:2026-12-31:contract:arsenal:saka");
   assert.notEqual(
     sakaInjury,
     sakaContract,
@@ -967,7 +967,7 @@ test("P1-01: Cross-source cluster signature enforces single mutually exclusive i
     headline: "Arsenal and Liverpool announce ticket prices",
     publishedAt: pub,
   });
-  assert.equal(arsenalLiverpoolClash, "evt:2026-12-31:arsenal:liverpool:match");
+  assert.equal(arsenalLiverpoolClash, "evt:2026-12-31:match:arsenal:liverpool");
   assert.equal(
     arsenalLiverpoolTickets,
     null,
@@ -980,6 +980,183 @@ test("P1-01: Cross-source cluster signature enforces single mutually exclusive i
     publishedAt: pub,
   });
   assert.equal(mixedIntent, null);
+});
+
+test("P1-01-R1: Cross-source clustering preserves opponent clubs/entities and fails closed when fixtures or transfers cannot be uniquely identified", async (t) => {
+  const pub = "2026-12-31T09:00:00.000Z";
+
+  // 1. Different opponents MUST produce distinct match signatures (never drop clubs[1])
+  const chelseaClash = hotnessMod.extractCrossSourceClusterSignature({
+    headline: "Arsenal's Saka prepares for Chelsea clash",
+    publishedAt: pub,
+  });
+  const liverpoolClash = hotnessMod.extractCrossSourceClusterSignature({
+    headline: "Arsenal's Saka prepares for Liverpool clash",
+    publishedAt: pub,
+  });
+  assert.equal(chelseaClash, "evt:2026-12-31:match:arsenal:chelsea");
+  assert.equal(liverpoolClash, "evt:2026-12-31:match:arsenal:liverpool");
+  assert.notEqual(chelseaClash, liverpoolClash);
+
+  // 2. Single-known-club matches (opponent outside lexicon) & 3-club roundups MUST return null
+  assert.equal(
+    hotnessMod.extractCrossSourceClusterSignature({
+      headline: "Arsenal's Saka prepares for Ipswich clash",
+      publishedAt: pub,
+    }),
+    null,
+    "Match with only 1 recognized club MUST return null",
+  );
+  assert.equal(
+    hotnessMod.extractCrossSourceClusterSignature({
+      headline: "Arsenal's Saka prepares for Sunderland clash",
+      publishedAt: pub,
+    }),
+    null,
+    "Match with only 1 recognized club MUST return null",
+  );
+  assert.equal(
+    hotnessMod.extractCrossSourceClusterSignature({
+      headline: "Arsenal beat Chelsea as Liverpool chase title",
+      publishedAt: pub,
+    }),
+    null,
+    "3-club roundup MUST return null",
+  );
+
+  // 3. Multi-club transfers MUST retain all recognized clubs (never drop destination club)
+  const rmTransfer = hotnessMod.extractCrossSourceClusterSignature({
+    headline: "Arsenal's Saka linked with Real Madrid transfer",
+    publishedAt: pub,
+  });
+  const barcaTransfer = hotnessMod.extractCrossSourceClusterSignature({
+    headline: "Arsenal's Saka linked with Barcelona transfer",
+    publishedAt: pub,
+  });
+  assert.equal(rmTransfer, "evt:2026-12-31:transfer:arsenal+real-madrid:saka");
+  assert.equal(barcaTransfer, "evt:2026-12-31:transfer:arsenal+barcelona:saka");
+  assert.notEqual(rmTransfer, barcaTransfer);
+
+  // 4. Verify real pipeline.server.ts ingest keeps different-opponent matches & null-signature matches on SEPARATE topicKeys
+  const persistDir = await mkdtemp(
+    path.resolve(root, ".test-results", "v12-p101-r1-"),
+  );
+  const app = await site(
+    {
+      ...admin,
+      MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
+      MVP_RELEASE_MODE: "v1.2-news",
+      MVP_NEWS_READ: "multi-source",
+      MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
+      MVP_NEWS_INTEL_INGEST: "enabled",
+      MVP_NEWS_AI_SUMMARIZER: "off",
+      NEWS_SIDECAR_TOKEN: SIDECAR_TOKEN,
+    },
+    "dist",
+    persistDir,
+  );
+  t.after(async () => {
+    await app.close();
+    await rm(persistDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  await migrate(app.db);
+  await activateSources(app.db, ["bbc-sport-rss", "guardian-football-rss"]);
+
+  const ing = await pipelineMod.ingestMultiSourceObservations(
+    app.db,
+    [
+      {
+        observationId: "r1-chelsea-bbc",
+        sourceId: "bbc-sport-rss",
+        providerKind: "rss",
+        canonicalUrl: "https://www.bbc.com/sport/football/articles/cr1che00001o",
+        publishedAt: pub,
+        observedAt: "2026-12-31T09:05:00.000Z",
+        headline: "Arsenal's Saka prepares for Chelsea clash",
+        excerpt: "BBC preview of Arsenal against Chelsea.",
+        language: "en",
+        category: "major_news",
+        eventTopicKey: "bbc-arsenal-chelsea-clash",
+        players: [],
+        clubs: [],
+        competitions: ["Premier League"],
+        grantRef: "grant_upg_bbc_sport_rss",
+        claim: { stage: "rumour", stance: "report" },
+      },
+      {
+        observationId: "r1-liverpool-guardian",
+        sourceId: "guardian-football-rss",
+        providerKind: "rss",
+        canonicalUrl: "https://www.theguardian.com/football/2026/dec/31/arsenal-saka-liverpool-clash",
+        publishedAt: pub,
+        observedAt: "2026-12-31T09:06:00.000Z",
+        headline: "Arsenal's Saka prepares for Liverpool clash",
+        excerpt: "Guardian preview of Arsenal against Liverpool.",
+        language: "en",
+        category: "major_news",
+        eventTopicKey: "guardian-arsenal-liverpool-clash",
+        players: [],
+        clubs: [],
+        competitions: ["Premier League"],
+        grantRef: "grant_upg_guardian_football_rss",
+        claim: { stage: "rumour", stance: "report" },
+      },
+      {
+        observationId: "r1-ipswich-bbc",
+        sourceId: "bbc-sport-rss",
+        providerKind: "rss",
+        canonicalUrl: "https://www.bbc.com/sport/football/articles/cr1ips00002o",
+        publishedAt: pub,
+        observedAt: "2026-12-31T09:07:00.000Z",
+        headline: "Arsenal's Saka prepares for Ipswich clash",
+        excerpt: "BBC preview of Arsenal against Ipswich.",
+        language: "en",
+        category: "major_news",
+        eventTopicKey: "bbc-arsenal-ipswich",
+        players: [],
+        clubs: [],
+        competitions: ["Premier League"],
+        grantRef: "grant_upg_bbc_sport_rss",
+        claim: { stage: "rumour", stance: "report" },
+      },
+      {
+        observationId: "r1-sunderland-guardian",
+        sourceId: "guardian-football-rss",
+        providerKind: "rss",
+        canonicalUrl: "https://www.theguardian.com/football/2026/dec/31/arsenal-saka-sunderland-clash",
+        publishedAt: pub,
+        observedAt: "2026-12-31T09:08:00.000Z",
+        headline: "Arsenal's Saka prepares for Sunderland clash",
+        excerpt: "Guardian preview of Arsenal against Sunderland.",
+        language: "en",
+        category: "major_news",
+        eventTopicKey: "guardian-arsenal-sunderland",
+        players: [],
+        clubs: [],
+        competitions: ["Premier League"],
+        grantRef: "grant_upg_guardian_football_rss",
+        claim: { stage: "rumour", stance: "report" },
+      },
+    ],
+    {
+      nowMs: Date.parse("2026-12-31T10:00:00.000Z"),
+      env: { MVP_NEWS_AI_SUMMARIZER: "off" },
+    },
+  );
+
+  const topicKeys = new Set(ing.recalculated.map((r) => r.topicKey));
+  assert.equal(
+    topicKeys.size,
+    4,
+    `All 4 distinct opponent fixtures MUST stay on 4 distinct topicKeys, got: ${JSON.stringify([...topicKeys])}`,
+  );
+  assert.ok(topicKeys.has("bbc-arsenal-chelsea-clash"));
+  assert.ok(topicKeys.has("guardian-arsenal-liverpool-clash"));
+  assert.ok(topicKeys.has("bbc-arsenal-ipswich"));
+  assert.ok(topicKeys.has("guardian-arsenal-sunderland"));
 });
 
 test("P1-02: Strict O(n) linear-time hotness scoring & clustering defeats ReDoS on 'slot '.repeat(8000)", () => {
