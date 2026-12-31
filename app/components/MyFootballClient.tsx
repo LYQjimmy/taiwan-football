@@ -3,9 +3,10 @@
 import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  FAVORITES_IMPORT_MAX_BYTES,
   exportFavoritesBackupJson,
   fixtureMatchReasons,
-  parseAndValidateFavoritesImport,
+  readAndValidateFavoritesBackupFile,
 } from "../../lib/favorites";
 import {
   classifyTaipeiViewingSlot,
@@ -237,9 +238,16 @@ export function MyFootballClient({
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
+    // P2-01: Pre-check file.size before calling file.text() to avoid loading huge files into memory
+    if (file.size > FAVORITES_IMPORT_MAX_BYTES) {
+      setBackupMessage({
+        kind: "error",
+        text: `備份檔大小超過上限（最多 ${FAVORITES_IMPORT_MAX_BYTES} bytes）。`,
+      });
+      return;
+    }
     try {
-      const text = await file.text();
-      const parsed = parseAndValidateFavoritesImport(text);
+      const parsed = await readAndValidateFavoritesBackupFile(file);
       if (!parsed.ok) {
         setBackupMessage({ kind: "error", text: parsed.error });
         return;

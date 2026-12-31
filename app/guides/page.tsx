@@ -77,10 +77,11 @@ export default async function GuidesIndexPage({
       ? rawCat
       : undefined;
 
-  const [guides, broadcastOverrides] = await Promise.all([
+  const [guides, broadcastLoad] = await Promise.all([
     listPublishedGuidesServer({ category: activeCategory, readsOverride: reads }),
     loadBroadcastOverridesFromD1({ readsOverride: reads }),
   ]);
+  const broadcastOverrides = broadcastLoad.overrides;
   const featuredComps = FEATURED_BROADCAST_SLUGS.map((slug) =>
     COMPETITIONS.find((c) => c.slug === slug),
   ).filter((c): c is (typeof COMPETITIONS)[number] => Boolean(c));

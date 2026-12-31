@@ -93,6 +93,18 @@ test("Wave 3 (unit): merged favorites .ics dedup/folding, strict favorites JSON 
     false,
   );
 
+  // P2-01: Oversized backup file MUST be rejected by file.size pre-check BEFORE calling file.text()
+  let textCalled = false;
+  const oversizedFileResult = await favMod.readAndValidateFavoritesBackupFile({
+    size: favMod.FAVORITES_IMPORT_MAX_BYTES + 1,
+    async text() {
+      textCalled = true;
+      return "{}";
+    },
+  });
+  assert.equal(oversizedFileResult.ok, false);
+  assert.equal(textCalled, false, "P2-01: file.text() must NOT be called when file.size exceeds cap");
+
   // 3. Broadcast platform search filtering aligns with 2026/27 Taiwan rights
   const sampleFixtures = [
     {

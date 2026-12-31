@@ -189,6 +189,24 @@ test("Wave 4 Red-Team (3): XSS, JSON-LD injection, SQLi/path-traversal slug, pro
   );
   assert.equal(broadcastServer.validateBroadcastOverrideUpsertPayload(protoBroadcast).ok, false);
 
+  // P1-04: Static JSON parser & resolveTaiwanBroadcast reject prototype keys and use null-proto containers
+  const broadcastMod = await localService("lib/matches/broadcast.ts");
+  const parsedStaticOverrides = broadcastMod.parseBroadcastOverridesJson(
+    '{"byFixtureId":{"__proto__":{"platformsZh":["Evil"],"shortLabelZh":"Evil"},"constructor":{"platformsZh":["Evil"],"shortLabelZh":"Evil"},"ok_fix":{"platformsZh":["DAZN"],"shortLabelZh":"DAZN"}},"byCompetitionSlug":{"prototype":{"platformsZh":["Evil"],"shortLabelZh":"Evil"}}}',
+  );
+  assert.equal(Object.getPrototypeOf(parsedStaticOverrides.byFixtureId), null);
+  assert.equal(Object.getPrototypeOf(parsedStaticOverrides.byCompetitionSlug), null);
+  assert.equal(Object.hasOwn(parsedStaticOverrides.byFixtureId, "__proto__"), false);
+  assert.equal(Object.hasOwn(parsedStaticOverrides.byFixtureId, "constructor"), false);
+  assert.equal(Object.hasOwn(parsedStaticOverrides.byFixtureId, "ok_fix"), true);
+  assert.equal(Object.hasOwn(parsedStaticOverrides.byCompetitionSlug, "prototype"), false);
+  const protoLookup = broadcastMod.resolveTaiwanBroadcast(
+    { competitionSlug: "constructor", fixtureId: "toString" },
+    parsedStaticOverrides,
+  );
+  assert.equal(protoLookup.isOverride, false);
+  assert.equal(protoLookup.verifiedLevel, "unverified");
+
   const protoFav =
     '{"version":1,"competitions":["premier-league"],"teams":[{"name":"Arsenal","__proto__":{"polluted":true}}]}';
   assert.equal(favMod.parseAndValidateFavoritesImport(protoFav).ok, false);

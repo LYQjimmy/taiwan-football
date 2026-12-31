@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 
 const PROHIBITED_RE = /\bfabrizio[\s_-]*romano\b|\bfabriziorom\b/i;
 const STRICT_HTTPS_RAW_RE = /^https:\/\/[^/?#@\\]+(?:[/?#]|$)/;
+const SOURCE_ID_RE = /^[a-z0-9_-]{2,64}$/;
 const FORBIDDEN_TEST_KEYS = new Set([
   "mockPayload",
   "simulateGemini429",
@@ -10,6 +11,28 @@ const FORBIDDEN_TEST_KEYS = new Set([
   "fakeNow",
   "overrideTime",
   "allowMockPayload",
+]);
+
+/**
+ * P2-05: Strict closed allowlist of CI-safe error reason codes.
+ * Raw upstream error strings are NEVER written directly to CI logs.
+ */
+export const CONTROLLED_ERROR_CODES = Object.freeze([
+  "network_error",
+  "http_4xx",
+  "http_5xx",
+  "http_unexpected",
+  "invalid_json",
+  "body_not_ok",
+  "zero_jobs",
+  "count_mismatch",
+  "partial_failure",
+  "quota_halted",
+  "source_unknown",
+  "adapter_missing",
+  "upstream_error",
+  "config_error",
+  "prohibited_source",
 ]);
 
 function isStrictHttpsUrl(raw) {
@@ -35,7 +58,7 @@ function isStrictHttpsUrl(raw) {
 function containsProhibitedOrForbidden(value, depth = 0) {
   if (depth > 8 || value === null || value === undefined) return null;
   if (typeof value === "string") {
-    return PROHIBITED_RE.test(value) ? "prohibited_source_fabrizio_romano" : null;
+    return PROHIBITED_RE.test(value) ? "prohibited_source" : null;
   }
   if (Array.isArray(value)) {
     for (const item of value) {
@@ -47,13 +70,61 @@ function containsProhibitedOrForbidden(value, depth = 0) {
   if (typeof value === "object") {
     for (const [k, v] of Object.entries(value)) {
       if (FORBIDDEN_TEST_KEYS.has(k)) {
-        return `forbidden_test_field:${k}`;
+        return "config_error";
       }
       const hit = containsProhibitedOrForbidden(v, depth + 1);
       if (hit) return hit;
     }
   }
   return null;
+}
+
+export function classifyHttpStatusCode(status) {
+  if (typeof status !== "number" || !Number.isFinite(status)) return "http_unexpected";
+  if (status >= 400 && status < 500) return "http_4xx";
+  if (status >= 500 && status < 600) return "http_5xx";
+  return "http_unexpected";
+}
+
+export function classifyProviderErrorCode(providerResult) {
+  if (!providerResult || typeof providerResult !== "object") {
+    return "upstream_error";
+  }
+  const httpStatus = providerResult.httpStatus;
+  if (typeof httpStatus === "number" && httpStatus >= 400) {
+    return classifyHttpStatusCode(httpStatus);
+  }
+  const rawErr =
+    typeof providerResult.error === "string"
+      ? providerResult.error.trim().toLowerCase()
+      : "";
+  if (rawErr === "source_unknown") return "source_unknown";
+  if (rawErr === "adapter_missing") return "adapter_missing";
+  if (rawErr.includes("quota") || rawErr.includes("429")) return "quota_halted";
+  if (rawErr.includes("network") || rawErr.includes("timeout") || rawErr.includes("fetch")) {
+    return "network_error";
+  }
+  if (rawErr.includes("json") || rawErr.includes("parse")) return "invalid_json";
+  if (/4\d\d/.test(rawErr)) return "http_4xx";
+  if (/5\d\d/.test(rawErr)) return "http_5xx";
+  return "upstream_error";
+}
+
+export function classifyRunnerErrorCode(error) {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  if (msg === "prohibited_source" || msg.includes("prohibited_source")) {
+    return "prohibited_source";
+  }
+  if (
+    msg.startsWith("missing_") ||
+    msg.startsWith("invalid_") ||
+    msg.startsWith("forbidden_") ||
+    msg === "config_error"
+  ) {
+    return "config_error";
+  }
+  if (msg === "network_error") return "network_error";
+  return "network_error";
 }
 
 export function parseAndValidateNewsSyncJobs(rawJson) {
@@ -79,11 +150,11 @@ export function parseAndValidateNewsSyncJobs(rawJson) {
     if (violation) {
       throw new Error(violation);
     }
-    if (typeof job.sourceId !== "string" || !/^[a-z0-9_-]{2,64}$/.test(job.sourceId)) {
-      throw new Error(`invalid_source_id:${String(job.sourceId ?? "")}`);
+    if (typeof job.sourceId !== "string" || !SOURCE_ID_RE.test(job.sourceId)) {
+      throw new Error("invalid_source_id");
     }
     if (!job.request || typeof job.request !== "object" || Array.isArray(job.request)) {
-      throw new Error(`missing_job_request:${job.sourceId}`);
+      throw new Error("missing_job_request");
     }
     normalized.push({
       sourceId: job.sourceId,
@@ -100,8 +171,14 @@ export function parseAndValidateNewsSyncJobs(rawJson) {
  * Strictly evaluates the HTTP response from `/api/internal/news-intel/ingest`
  * to eliminate false-green runs where HTTP 200 masks partial or total provider
  * fetch failures or Gemini quota halts.
+ * P2-05: Emits ONLY controlled error codes in `reasons` and `failedProviderCodes`.
  */
-export function evaluateNewsSyncResponse({ status, body, requestedCount }) {
+export function evaluateNewsSyncResponse({
+  status,
+  body,
+  requestedCount,
+  invalidJson = false,
+}) {
   const providerResults = Array.isArray(body?.providerResults)
     ? body.providerResults
     : [];
@@ -110,20 +187,25 @@ export function evaluateNewsSyncResponse({ status, body, requestedCount }) {
   const quotaHalted = body?.quotaHalted === true;
   const reasons = [];
 
-  if (status !== 200) reasons.push(`http_status_${status}`);
-  if (body?.ok !== true) reasons.push("body_ok_not_true");
-  if (requestedCount <= 0) reasons.push("zero_requested_jobs");
-  if (providerResults.length !== requestedCount) {
-    reasons.push(`provider_result_count_mismatch:${providerResults.length}/${requestedCount}`);
+  if (status !== 200) reasons.push(classifyHttpStatusCode(status));
+  if (invalidJson) reasons.push("invalid_json");
+  if (!invalidJson && body?.ok !== true) reasons.push("body_not_ok");
+  if (requestedCount <= 0) reasons.push("zero_jobs");
+  if (!invalidJson && providerResults.length !== requestedCount) {
+    reasons.push("count_mismatch");
   }
   if (failed.length > 0) {
-    reasons.push(
-      `provider_failures:${failed
-        .map((f) => `${f?.sourceId ?? "unknown"}:${f?.error ?? "failed"}`)
-        .join(",")}`,
-    );
+    reasons.push("partial_failure");
   }
   if (quotaHalted) reasons.push("quota_halted");
+
+  const failedProviderCodes = failed.map((f) => ({
+    sourceId:
+      typeof f?.sourceId === "string" && SOURCE_ID_RE.test(f.sourceId)
+        ? f.sourceId
+        : "unknown",
+    code: classifyProviderErrorCode(f),
+  }));
 
   return {
     passed: reasons.length === 0,
@@ -136,7 +218,8 @@ export function evaluateNewsSyncResponse({ status, body, requestedCount }) {
       persistedCount: Number(body?.persistedCount ?? 0),
       rejectedCount: Number(body?.rejectedCount ?? 0),
       quotaHalted,
-      reasons,
+      reasons: [...new Set(reasons)],
+      failedProviderCodes,
     },
   };
 }
@@ -148,7 +231,7 @@ export async function runNewsSync(env = process.env, fetchImpl = fetch) {
       passed: true,
       summary: {
         skipped: true,
-        reason: "NEWS_SYNC_ENABLED is not 'true'",
+        reason: "disabled",
       },
     };
   }
@@ -164,27 +247,50 @@ export async function runNewsSync(env = process.env, fetchImpl = fetch) {
 
   const jobs = parseAndValidateNewsSyncJobs(env.NEWS_SYNC_JOBS_JSON);
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/api/internal/news-intel/ingest`;
-  const response = await fetchImpl(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ jobs }),
-    redirect: "error",
-  });
+  let response;
+  try {
+    response = await fetchImpl(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ jobs }),
+      redirect: "error",
+    });
+  } catch {
+    return {
+      skipped: false,
+      passed: false,
+      summary: {
+        httpStatus: 0,
+        ok: false,
+        requestedJobs: jobs.length,
+        succeededProviders: 0,
+        failedProviders: jobs.length,
+        persistedCount: 0,
+        rejectedCount: 0,
+        quotaHalted: false,
+        reasons: ["network_error"],
+        failedProviderCodes: [],
+      },
+    };
+  }
 
   let body = null;
+  let invalidJson = false;
   try {
     body = await response.json();
   } catch {
     body = null;
+    invalidJson = true;
   }
 
   const verdict = evaluateNewsSyncResponse({
     status: response.status,
     body,
     requestedCount: jobs.length,
+    invalidJson,
   });
 
   return {
@@ -210,7 +316,7 @@ if (isMain) {
       console.error(
         JSON.stringify({
           ok: false,
-          error: error instanceof Error ? error.message : String(error),
+          errorCode: classifyRunnerErrorCode(error),
         }),
       );
       process.exitCode = 1;

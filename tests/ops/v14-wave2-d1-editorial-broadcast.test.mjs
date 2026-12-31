@@ -47,8 +47,8 @@ test("Wave 2 (D1 read & degradation + Wave 0 strict evidence check): works befor
   const broadcastMod = await localService("lib/matches/broadcast.ts");
   const dbMod = await localService("db/index.ts");
 
-  // Fake D1 throwing "no such table" (simulating pre-0009 production D1)
-  const pre0009D1 = {
+  // Fake D1 throwing explicit "no such table: editorial_guides" / "no such table: broadcast_overrides"
+  const pre0009GuidesD1 = {
     prepare() {
       return {
         bind() { return this; },
@@ -57,31 +57,49 @@ test("Wave 2 (D1 read & degradation + Wave 0 strict evidence check): works befor
       };
     },
   };
+  const pre0009BroadcastD1 = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async all() { throw new Error("D1_ERROR: no such table: broadcast_overrides"); },
+        async first() { throw new Error("D1_ERROR: no such table: broadcast_overrides"); },
+      };
+    },
+  };
+  const timeoutD1 = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async all() { throw new Error("D1_ERROR: network timeout"); },
+        async first() { throw new Error("D1_ERROR: network timeout"); },
+      };
+    },
+  };
 
   // Fail-closed ALWAYS returns empty/null even with static fallback available
   assert.deepEqual(
     await guidesServer.listPublishedGuidesServer({
       readsOverride: dbMod.CLOSED_DEPLOYED_READS,
-      db: pre0009D1,
+      db: pre0009GuidesD1,
     }),
     [],
   );
   assert.equal(
     await guidesServer.getPublishedGuideBySlugServer("taiwan-late-night-football-guide", {
       readsOverride: dbMod.CLOSED_DEPLOYED_READS,
-      db: pre0009D1,
+      db: pre0009GuidesD1,
     }),
     null,
   );
-  assert.deepEqual(
-    await broadcastServer.loadBroadcastOverridesFromD1({
-      readsOverride: dbMod.CLOSED_DEPLOYED_READS,
-      db: pre0009D1,
-    }),
-    {},
-  );
+  const closedBc = await broadcastServer.loadBroadcastOverridesFromD1({
+    readsOverride: dbMod.CLOSED_DEPLOYED_READS,
+    db: pre0009BroadcastD1,
+  });
+  assert.equal(closedBc.status, "ok");
+  assert.equal(Object.keys(closedBc.overrides.byFixtureId ?? {}).length, 0);
+  assert.equal(Object.getPrototypeOf(closedBc.overrides.byFixtureId), null);
 
-  // Enabled v1.3-full smoothly degrades to built-in static baseline when 0009 table does not exist
+  // Enabled v1.3-full smoothly degrades to built-in static baseline ONLY on explicit missing table
   const v13Reads = dbMod.resolveDeployedReadsFromEnv({
     MVP_STAGE: "production",
     P0_PUBLIC: "enabled",
@@ -94,15 +112,234 @@ test("Wave 2 (D1 read & degradation + Wave 0 strict evidence check): works befor
   });
   const staticFallback = await guidesServer.listPublishedGuidesServer({
     readsOverride: v13Reads,
-    db: pre0009D1,
+    db: pre0009GuidesD1,
   });
   assert.ok(staticFallback.length >= 3);
   assert.equal(
     staticFallback.some((g) => g.slug === "internal-draft-preview-not-public"),
     false,
   );
+  const staticSlugFallback = await guidesServer.getPublishedGuideBySlugServer(
+    "taiwan-late-night-football-guide",
+    { readsOverride: v13Reads, db: pre0009GuidesD1 },
+  );
+  assert.equal(staticSlugFallback?.slug, "taiwan-late-night-football-guide");
 
-  // Tampered D1 broadcast row with invalid URL ("https:///path") + valid date MUST downgrade to unverified_override
+  // P1-01: Non-missing-table D1 error (e.g. network timeout) MUST fail closed — NEVER revive static guides!
+  assert.deepEqual(
+    await guidesServer.listPublishedGuidesServer({
+      readsOverride: v13Reads,
+      db: timeoutD1,
+    }),
+    [],
+    "P1-01: non-missing-table D1 error must return [] for guide list",
+  );
+  assert.equal(
+    await guidesServer.getPublishedGuideBySlugServer(
+      "taiwan-late-night-football-guide",
+      { readsOverride: v13Reads, db: timeoutD1 },
+    ),
+    null,
+    "P1-01: non-missing-table D1 error must return null (hard 404) even for static slug",
+  );
+
+  // P1-01: Also verify built Worker returns hard HTTP 404 on /guides/<static-slug> when D1 throws non-missing-table error
+  const { importWorker } = await import("../import-worker.mjs");
+  const workerUrl = new URL("../../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("p101", `${process.pid}-${Date.now()}`);
+  const { default: builtWorker } = await importWorker(workerUrl.href);
+  const timeoutGuideRes = await builtWorker.fetch(
+    new Request(
+      "https://football-competition-guide-tw.jimmy484002.chatgpt.site/guides/taiwan-late-night-football-guide",
+    ),
+    {
+      MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
+      MVP_RELEASE_MODE: "v1.3-full",
+      MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
+      MVP_NEWS_READ: "multi-source",
+      MVP_NEWS_INTEL_INGEST: "off",
+      MVP_GUIDES_ENABLED: "enabled",
+      DB: timeoutD1,
+      ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) },
+    },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+  assert.equal(
+    timeoutGuideRes.status,
+    404,
+    "P1-01: Worker must return hard HTTP 404 on D1 read timeout even for static slug",
+  );
+
+  // P1-01-R1: Exact missing-table matching (positive + similar-name negative cases)
+  for (const [fn, table] of [
+    [guidesServer.isMissingEditorialGuidesTableError, "editorial_guides"],
+    [broadcastServer.isMissingBroadcastOverridesTableError, "broadcast_overrides"],
+  ]) {
+    const positiveCases = [
+      `no such table: ${table}`,
+      `D1_ERROR: no such table: ${table}: SQLITE_ERROR`,
+      `D1_ERROR: no such table: ${table} at offset 14`,
+      `no such table: "${table}"`,
+      `no such table: main.${table}`,
+      `no such table: \`${table}\``,
+      `no such table: [${table}]`,
+    ];
+    for (const msg of positiveCases) {
+      assert.equal(fn(new Error(msg)), true, `P1-01-R1 expected TRUE for ${table}: ${msg}`);
+    }
+    const negativeCases = [
+      `no such table: ${table}_backup`,
+      `no such table: ${table}-backup`,
+      `no such table: ${table}.old`,
+      `no such table: "${table}-backup"`,
+      `no such table: "${table}".old`,
+      `no such table: main.${table}.old`,
+      `no such table: temp.${table}`,
+      "D1 permission denied",
+      "D1_ERROR: network timeout",
+    ];
+    for (const msg of negativeCases) {
+      assert.equal(fn(new Error(msg)), false, `P1-01-R1 expected FALSE for ${table}: ${msg}`);
+    }
+  }
+  // Similar-name missing-table error MUST fail closed (NOT fall back to static guides / primary_rights)
+  const similarGuidesErrD1 = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async all() { throw new Error('D1_ERROR: no such table: "editorial_guides-backup"'); },
+        async first() { throw new Error("D1_ERROR: no such table: editorial_guides.old"); },
+      };
+    },
+  };
+  assert.deepEqual(
+    await guidesServer.listPublishedGuidesServer({ readsOverride: v13Reads, db: similarGuidesErrD1 }),
+    [],
+    "P1-01-R1: editorial_guides-backup error must fail closed",
+  );
+  assert.equal(
+    await guidesServer.getPublishedGuideBySlugServer("taiwan-late-night-football-guide", {
+      readsOverride: v13Reads,
+      db: similarGuidesErrD1,
+    }),
+    null,
+    "P1-01-R1: editorial_guides.old error must return null",
+  );
+  const similarBroadcastErrD1 = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async all() { throw new Error("D1_ERROR: no such table: broadcast_overrides-backup"); },
+        async first() { throw new Error("D1_ERROR: no such table: broadcast_overrides.old"); },
+      };
+    },
+  };
+  const similarBcRes = await broadcastServer.loadBroadcastOverridesFromD1({
+    readsOverride: v13Reads,
+    db: similarBroadcastErrD1,
+  });
+  assert.equal(similarBcRes.status, "read_error");
+  assert.equal(similarBcRes.overrides.unavailable, true);
+
+  // P1-02-R1: Competition page generateMetadata() on D1 read_error MUST NOT leak static platform names
+  const broadcastOnlyFailD1 = {
+    prepare(sql) {
+      const isBroadcastQuery = /broadcast_overrides/i.test(String(sql));
+      return {
+        bind() { return this; },
+        async all() {
+          if (isBroadcastQuery) {
+            throw new Error("D1_ERROR: network timeout");
+          }
+          return { results: [] };
+        },
+        async first() {
+          if (isBroadcastQuery) {
+            throw new Error("D1_ERROR: network timeout");
+          }
+          return null;
+        },
+      };
+    },
+  };
+  const prevTestDb = globalThis.__SITES_D1_TEST_DATABASE__;
+  globalThis.__SITES_D1_TEST_DATABASE__ = broadcastOnlyFailD1;
+  try {
+    for (const slug of ["premier-league", "laliga"]) {
+      const compRes = await builtWorker.fetch(
+        new Request(`https://football-competition-guide-tw.jimmy484002.chatgpt.site/matches/${slug}`),
+        {
+          MVP_STAGE: "production",
+          P0_PUBLIC: "enabled",
+          MVP_RELEASE_MODE: "v1.3-full",
+          MVP_MATCHES_READ: "enabled",
+          MVP_MATCHES_SYNC: "off",
+          MVP_NEWS_READ: "multi-source",
+          MVP_NEWS_INTEL_INGEST: "off",
+          MVP_GUIDES_ENABLED: "enabled",
+          DB: broadcastOnlyFailD1,
+          ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) },
+        },
+        { waitUntil() {}, passThroughOnException() {} },
+      );
+      assert.equal(compRes.status, 200, `P1-02-R1: /matches/${slug} must render 200 on broadcast read_error`);
+      const html = await compRes.text();
+      const metaDesc = html.match(/<meta\s+name="description"\s+content="([^"]*)"/i)?.[1] ?? "";
+      const ogDesc = html.match(/<meta\s+property="og:description"\s+content="([^"]*)"/i)?.[1] ?? "";
+      const twDesc = html.match(/<meta\s+name="twitter:description"\s+content="([^"]*)"/i)?.[1] ?? "";
+      for (const [label, value] of [
+        ["description", metaDesc],
+        ["og:description", ogDesc],
+        ["twitter:description", twDesc],
+      ]) {
+        assert.match(value, /暫時無法確認/, `P1-02-R1: ${slug} ${label} must indicate broadcast unavailable`);
+        assert.doesNotMatch(
+          value,
+          /愛爾達|ELTA|MOD|Hami Video|DAZN/i,
+          `P1-02-R1: ${slug} ${label} must NOT leak stale static platform names on read_error: ${value}`,
+        );
+      }
+    }
+  } finally {
+    if (prevTestDb === undefined) {
+      delete globalThis.__SITES_D1_TEST_DATABASE__;
+    } else {
+      globalThis.__SITES_D1_TEST_DATABASE__ = prevTestDb;
+    }
+  }
+
+  // P1-02: Missing broadcast_overrides table -> status: missing_table -> normal 2026/27 baseline
+  const missingBc = await broadcastServer.loadBroadcastOverridesFromD1({
+    readsOverride: v13Reads,
+    db: pre0009BroadcastD1,
+  });
+  assert.equal(missingBc.status, "missing_table");
+  const plFromMissing = broadcastMod.resolveTaiwanBroadcast(
+    { competitionSlug: "premier-league" },
+    missingBc.overrides,
+  );
+  assert.equal(plFromMissing.verifiedLevel, "primary_rights");
+
+  // P1-02: General D1 error -> status: read_error -> degraded temporarily_unavailable (NOT primary_rights!)
+  const errorBc = await broadcastServer.loadBroadcastOverridesFromD1({
+    readsOverride: v13Reads,
+    db: timeoutD1,
+  });
+  assert.equal(errorBc.status, "read_error");
+  assert.equal(errorBc.overrides.unavailable, true);
+  const plFromError = broadcastMod.resolveTaiwanBroadcast(
+    { competitionSlug: "premier-league" },
+    errorBc.overrides,
+  );
+  assert.equal(plFromError.verifiedLevel, "temporarily_unavailable");
+  assert.equal(plFromError.sourceUrl, null);
+  assert.equal(plFromError.verifiedAt, null);
+  assert.equal(plFromError.shortLabelZh, "轉播待確認");
+
+  // Tampered D1 broadcast row with invalid URL ("https:///path") + valid date MUST downgrade to unverified_override,
+  // AND P1-04 reserved prototype keys ("__proto__", "constructor", "prototype", "toString") MUST be ignored safely.
   const tamperedBroadcastD1 = {
     prepare() {
       return {
@@ -124,19 +361,71 @@ test("Wave 2 (D1 read & degradation + Wave 0 strict evidence check): works befor
                 active: 1,
                 updated_at: "2026-12-31T00:00:00.000Z",
               },
+              {
+                override_id: "fixture:__proto__",
+                scope_kind: "fixture",
+                target_key: "__proto__",
+                platforms_json: JSON.stringify(["Evil"]),
+                short_label_zh: "Evil",
+                disclaimer_zh: null,
+                season: null,
+                rights_holder_zh: null,
+                coverage_scope_zh: null,
+                source_url: null,
+                verified_at: null,
+                active: 1,
+                updated_at: "2026-12-31T00:00:00.000Z",
+              },
+              {
+                override_id: "fixture:constructor",
+                scope_kind: "fixture",
+                target_key: "constructor",
+                platforms_json: JSON.stringify(["Evil"]),
+                short_label_zh: "Evil",
+                disclaimer_zh: null,
+                season: null,
+                rights_holder_zh: null,
+                coverage_scope_zh: null,
+                source_url: null,
+                verified_at: null,
+                active: 1,
+                updated_at: "2026-12-31T00:00:00.000Z",
+              },
+              {
+                override_id: "competition:prototype",
+                scope_kind: "competition",
+                target_key: "prototype",
+                platforms_json: JSON.stringify(["Evil"]),
+                short_label_zh: "Evil",
+                disclaimer_zh: null,
+                season: null,
+                rights_holder_zh: null,
+                coverage_scope_zh: null,
+                source_url: null,
+                verified_at: null,
+                active: 1,
+                updated_at: "2026-12-31T00:00:00.000Z",
+              },
             ],
           };
         },
       };
     },
   };
-  const overrides = await broadcastServer.loadBroadcastOverridesFromD1({
+  const loaded = await broadcastServer.loadBroadcastOverridesFromD1({
     readsOverride: v13Reads,
     db: tamperedBroadcastD1,
   });
+  assert.equal(loaded.status, "ok");
+  assert.equal(Object.getPrototypeOf(loaded.overrides.byFixtureId), null);
+  assert.equal(Object.getPrototypeOf(loaded.overrides.byCompetitionSlug), null);
+  assert.equal(Object.hasOwn(loaded.overrides.byFixtureId, "__proto__"), false);
+  assert.equal(Object.hasOwn(loaded.overrides.byFixtureId, "constructor"), false);
+  assert.equal(Object.hasOwn(loaded.overrides.byCompetitionSlug, "prototype"), false);
+
   const resolved = broadcastMod.resolveTaiwanBroadcast(
     { competitionSlug: "laliga" },
-    overrides,
+    loaded.overrides,
   );
   assert.equal(resolved.isOverride, true);
   assert.equal(resolved.verifiedLevel, "unverified_override");
@@ -380,8 +669,129 @@ test("Wave 2 (Miniflare E2E): controlled internal upsert APIs, zero-redeploy D1 
 
     const plHtml = await (await app.dispatch(new URL("/matches/premier-league", app.url))).text();
     assert.match(plHtml, /愛爾達體育 1 台（D1 即時覆寫）/);
+    // P1-02-R1: Competition page SEO metadata reflects active D1 broadcast override
+    const plMetaDesc = plHtml.match(/<meta\s+name="description"\s+content="([^"]*)"/i)?.[1] ?? "";
+    const plOgDesc = plHtml.match(/<meta\s+property="og:description"\s+content="([^"]*)"/i)?.[1] ?? "";
+    const plTwDesc = plHtml.match(/<meta\s+name="twitter:description"\s+content="([^"]*)"/i)?.[1] ?? "";
+    for (const [label, value] of [
+      ["description", plMetaDesc],
+      ["og:description", plOgDesc],
+      ["twitter:description", plTwDesc],
+    ]) {
+      assert.match(
+        value,
+        /愛爾達 1 台覆寫/,
+        `P1-02-R1: /matches/premier-league ${label} must reflect active D1 broadcast override`,
+      );
+    }
+
+    // P1-04: Upsert endpoint rejects reserved prototype keys as targetKey with HTTP 400
+    for (const badKey of ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"]) {
+      const protoKeyRes = await app.dispatch(
+        new URL("/api/internal/broadcast-overrides/upsert", app.url),
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${ADMIN_TOKEN}`,
+          },
+          body: JSON.stringify({
+            scopeKind: "fixture",
+            targetKey: badKey,
+            platformsZh: ["DAZN"],
+            shortLabelZh: "DAZN",
+          }),
+        },
+      );
+      assert.equal(protoKeyRes.status, 400, `P1-04: targetKey=${badKey} must return 400`);
+    }
+
+    // P2-02: Oversized request body (> 64 KB) on internal upsert endpoints returns HTTP 413
+    const hugeBody = JSON.stringify({
+      slug: "huge-body",
+      title: "T",
+      subtitle: "S",
+      summary: "Sum",
+      category: "column",
+      status: "draft",
+      markdownBody: "A".repeat(70_000),
+    });
+    const tooLargeEditorial = await app.dispatch(
+      new URL("/api/internal/editorial/upsert", app.url),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ADMIN_TOKEN}`,
+        },
+        body: hugeBody,
+      },
+    );
+    assert.equal(tooLargeEditorial.status, 413, "P2-02: >64KB editorial upsert must return 413");
+
+    const tooLargeBroadcast = await app.dispatch(
+      new URL("/api/internal/broadcast-overrides/upsert", app.url),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ADMIN_TOKEN}`,
+        },
+        body: hugeBody,
+      },
+    );
+    assert.equal(tooLargeBroadcast.status, 413, "P2-02: >64KB broadcast upsert must return 413");
   } finally {
     await app.close();
+  }
+
+  // P1-03: Direct Worker call (bypassing production-entry) with invalid/incomplete prod env (P0_PUBLIC=disabled)
+  // MUST fail closed with HTTP 404 even when Authorization Bearer token is valid!
+  const directPkgDir = await mkdtemp(path.resolve(root, ".test-results/wave2-direct-pkg-"));
+  t.after(() => rm(directPkgDir, { recursive: true, force: true }));
+  await cp(path.resolve(root, "dist/server"), path.resolve(directPkgDir, "server"), { recursive: true });
+  await cp(path.resolve(root, "dist/client"), path.resolve(directPkgDir, "client"), { recursive: true });
+
+  const failClosedDirectApp = await site(
+    {
+      MVP_STAGE: "production",
+      P0_PUBLIC: "disabled",
+      MVP_RELEASE_MODE: "v1.3-full",
+      MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
+      MVP_NEWS_READ: "multi-source",
+      MVP_NEWS_INTEL_INGEST: "off",
+      MVP_GUIDES_ENABLED: "enabled",
+      MVP_EDITORIAL_ADMIN_INGEST: "enabled",
+      EDITORIAL_ADMIN_TOKEN: ADMIN_TOKEN,
+    },
+    directPkgDir,
+    persistDir,
+  );
+  try {
+    for (const endpoint of [
+      "/api/internal/editorial/upsert",
+      "/api/internal/broadcast-overrides/upsert",
+    ]) {
+      const blocked = await failClosedDirectApp.dispatch(
+        new URL(endpoint, failClosedDirectApp.url),
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${ADMIN_TOKEN}`,
+          },
+          body: JSON.stringify({ slug: "should-be-blocked" }),
+        },
+      );
+      assert.equal(
+        blocked.status,
+        404,
+        `P1-03: fail-closed env (P0_PUBLIC=disabled) must block ${endpoint} with 404`,
+      );
+    }
+  } finally {
+    await failClosedDirectApp.close();
   }
 
   // C. Flag off or non-v1.3 mode strictly rejects internal editorial upsert (404)

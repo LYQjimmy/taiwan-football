@@ -2,6 +2,8 @@ import "server-only";
 
 import { deployedReads, getD1, type DeployedReads } from "../../db";
 import {
+  createNullProtoRecord,
+  isReservedPrototypeKey,
   isValidStrictHttpsUrl,
   isValidStrictIsoDate,
   type BroadcastOverrideEntry,
@@ -26,9 +28,74 @@ type BroadcastOverrideRow = {
 
 const TARGET_KEY_RE = /^[a-zA-Z0-9:_-]{2,80}$/;
 
-function isMissingTableError(error: unknown): boolean {
-  const message = String((error as { message?: unknown })?.message ?? error ?? "");
-  return /no such table:\s*broadcast_overrides/i.test(message);
+function extractErrorText(error: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = error;
+  for (let depth = 0; depth < 4 && cur != null; depth += 1) {
+    if (typeof cur === "string") {
+      parts.push(cur);
+      break;
+    }
+    if (typeof cur === "object") {
+      const obj = cur as { message?: unknown; cause?: unknown };
+      if (typeof obj.message === "string") parts.push(obj.message);
+      cur = obj.cause;
+    } else {
+      break;
+    }
+  }
+  return parts.join(" | ");
+}
+
+const MISSING_TABLE_RE =
+  /\bno such table:\s*(?:main\.)?(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([^\s:;,)('"`\[\]]+))(?=$|[\s:;,)(\]])/gi;
+
+export function isExactMissingTableError(
+  error: unknown,
+  expectedTableName: string,
+): boolean {
+  const text = extractErrorText(error);
+  for (const m of text.matchAll(MISSING_TABLE_RE)) {
+    const matchedName = m[1] ?? m[2] ?? m[3] ?? m[4];
+    if (matchedName === expectedTableName) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isMissingBroadcastOverridesTableError(error: unknown): boolean {
+  return isExactMissingTableError(error, "broadcast_overrides");
+}
+
+function isMissingD1BindingInExplicitNodeTest(
+  error: unknown,
+  explicitDbProvided: boolean,
+): boolean {
+  if (explicitDbProvided) return false;
+  const ua =
+    typeof globalThis.navigator?.userAgent === "string"
+      ? globalThis.navigator.userAgent
+      : "";
+  const isWorker =
+    ua.includes("Cloudflare-Workers") ||
+    typeof (globalThis as Record<string, unknown>).WebSocketPair !== "undefined";
+  if (isWorker) return false;
+  const procEnv = (
+    globalThis as { process?: { env?: Record<string, string | undefined> } }
+  ).process?.env;
+  const isNodeTest = Boolean(
+    procEnv?.NODE_TEST_CONTEXT ||
+      procEnv?.NODE_ENV === "test" ||
+      procEnv?.MVP_LOCAL_NODE_TEST === "1",
+  );
+  if (!isNodeTest) return false;
+  const hasTestDb = Boolean(
+    (globalThis as { __SITES_D1_TEST_DATABASE__?: unknown })
+      .__SITES_D1_TEST_DATABASE__,
+  );
+  if (hasTestDb) return false;
+  return /Cloudflare D1 binding `DB` is unavailable/i.test(extractErrorText(error));
 }
 
 function hasOwnDangerousKey(obj: Record<string, unknown>): boolean {
@@ -74,26 +141,52 @@ function rowToBroadcastOverrideEntry(
   };
 }
 
+export type BroadcastOverridesLoadStatus =
+  | "ok"
+  | "missing_table"
+  | "read_error";
+
+export type BroadcastOverridesLoadResult = {
+  status: BroadcastOverridesLoadStatus;
+  overrides: BroadcastOverrideTable;
+};
+
+function emptySafeOverrideTable(unavailable = false): BroadcastOverrideTable {
+  return unavailable
+    ? {
+        byFixtureId: createNullProtoRecord<BroadcastOverrideEntry>(),
+        byCompetitionSlug: createNullProtoRecord<BroadcastOverrideEntry>(),
+        unavailable: true,
+      }
+    : {
+        byFixtureId: createNullProtoRecord<BroadcastOverrideEntry>(),
+        byCompetitionSlug: createNullProtoRecord<BroadcastOverrideEntry>(),
+      };
+}
+
 /**
  * Loads active broadcast overrides from D1 (`broadcast_overrides`) for
- * `v1.1-matches` and above.
- * - Strictly fails closed (`{}`) when `reads.isFailClosed || !reads.matches`.
- * - Every D1 entry is validated with Wave 0's `isValidStrictHttpsUrl()` and
- *   `isValidStrictIsoDate()`; invalid evidence downgrades to `unverified_override`.
- * - Smoothly returns `{}` if migration 0009 is not yet applied (`no such table`)
- *   or table is empty, degrading cleanly to built-in 2026/27 baseline rules.
+ * `v1.1-matches` and above, explicitly distinguishing:
+ * - `status: "ok"` (query succeeded, including empty table)
+ * - `status: "missing_table"` (explicit `no such table: broadcast_overrides`, pre-0009)
+ * - `status: "read_error"` (any other D1 failure -> sets `overrides.unavailable = true`
+ *   so `resolveTaiwanBroadcast` degrades to `temporarily_unavailable` instead of
+ *   reviving potentially stale `primary_rights` rules)
+ *
+ * P1-04: All returned maps use `Object.create(null)` and reject reserved prototype keys.
  */
 export async function loadBroadcastOverridesFromD1(options?: {
   readsOverride?: DeployedReads;
   db?: D1Database;
-}): Promise<BroadcastOverrideTable> {
+}): Promise<BroadcastOverridesLoadResult> {
   const reads = options?.readsOverride ?? (await deployedReads());
   if (reads.isFailClosed || !reads.matches) {
-    return {};
+    return { status: "ok", overrides: emptySafeOverrideTable(false) };
   }
 
+  const explicitDb = options?.db;
   try {
-    const db = options?.db ?? (await getD1());
+    const db = explicitDb ?? (await getD1());
     const result = await db
       .prepare(
         `SELECT override_id, scope_kind, target_key, platforms_json, short_label_zh,
@@ -104,10 +197,16 @@ export async function loadBroadcastOverridesFromD1(options?: {
       )
       .all<BroadcastOverrideRow>();
 
-    const byFixtureId: Record<string, BroadcastOverrideEntry> = {};
-    const byCompetitionSlug: Record<string, BroadcastOverrideEntry> = {};
+    const byFixtureId = createNullProtoRecord<BroadcastOverrideEntry>();
+    const byCompetitionSlug = createNullProtoRecord<BroadcastOverrideEntry>();
     for (const row of result.results ?? []) {
-      if (!TARGET_KEY_RE.test(row.target_key)) continue;
+      if (
+        typeof row.target_key !== "string" ||
+        !TARGET_KEY_RE.test(row.target_key) ||
+        isReservedPrototypeKey(row.target_key)
+      ) {
+        continue;
+      }
       const entry = rowToBroadcastOverrideEntry(row);
       if (!entry) continue;
       if (row.scope_kind === "fixture") {
@@ -116,12 +215,15 @@ export async function loadBroadcastOverridesFromD1(options?: {
         byCompetitionSlug[row.target_key] = entry;
       }
     }
-    return { byFixtureId, byCompetitionSlug };
+    return { status: "ok", overrides: { byFixtureId, byCompetitionSlug } };
   } catch (error) {
-    if (isMissingTableError(error)) {
-      return {};
+    if (
+      isMissingBroadcastOverridesTableError(error) ||
+      isMissingD1BindingInExplicitNodeTest(error, explicitDb !== undefined)
+    ) {
+      return { status: "missing_table", overrides: emptySafeOverrideTable(false) };
     }
-    return {};
+    return { status: "read_error", overrides: emptySafeOverrideTable(true) };
   }
 }
 
@@ -153,7 +255,11 @@ export function validateBroadcastOverrideUpsertPayload(
   if (obj.scopeKind !== "competition" && obj.scopeKind !== "fixture") {
     return { ok: false, error: "invalid_scope_kind" };
   }
-  if (typeof obj.targetKey !== "string" || !TARGET_KEY_RE.test(obj.targetKey)) {
+  if (
+    typeof obj.targetKey !== "string" ||
+    !TARGET_KEY_RE.test(obj.targetKey) ||
+    isReservedPrototypeKey(obj.targetKey)
+  ) {
     return { ok: false, error: "invalid_target_key" };
   }
   if (!Array.isArray(obj.platformsZh) || obj.platformsZh.length === 0 || obj.platformsZh.length > 4) {

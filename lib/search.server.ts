@@ -3,7 +3,10 @@ import "server-only";
 import { deployedReads } from "../db";
 import type { EditorialGuide } from "./editorial/guides";
 import { listPublishedGuidesServer } from "./editorial/guides.server";
-import type { BroadcastOverrideTable } from "./matches/broadcast";
+import {
+  toSerializableBroadcastOverrides,
+  type BroadcastOverrideTable,
+} from "./matches/broadcast";
 import { loadBroadcastOverridesFromD1 } from "./matches/broadcast.server";
 import { COMPETITIONS, type Competition } from "./matches/catalog";
 import { listAllUpcomingFixtures, listSyncedTeams } from "./matches/public.server";
@@ -96,7 +99,7 @@ export async function runSiteSearch(
   const reads = await deployedReads();
   const guidesEnabled = !reads.isFailClosed && reads.guides;
 
-  const [fixturesResult, newsResult, broadcastOverrides, publishedGuides] =
+  const [fixturesResult, newsResult, broadcastLoad, publishedGuides] =
     await Promise.all([
       listAllUpcomingFixtures(500),
       listPublishedNewsWithIntelligence({ limit: 24 })
@@ -116,6 +119,8 @@ export async function runSiteSearch(
         ? listPublishedGuidesServer({ readsOverride: reads })
         : Promise.resolve([] as EditorialGuide[]),
     ]);
+  const broadcastOverrides =
+    toSerializableBroadcastOverrides(broadcastLoad.overrides) ?? {};
 
   const syncedTeamsResult =
     fixturesResult.unavailable || fixturesResult.readState === "disabled"

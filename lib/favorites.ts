@@ -311,3 +311,25 @@ export function parseAndValidateFavoritesImport(
   });
   return { ok: true, state: sanitized };
 }
+
+/**
+ * P2-01: Pre-checks `file.size` BEFORE calling `file.text()` so oversized
+ * files are rejected immediately without reading them into memory.
+ */
+export async function readAndValidateFavoritesBackupFile(
+  file: { size: number; text: () => Promise<string> },
+  now: Date = new Date(),
+): Promise<{ ok: true; state: FavoritesState } | { ok: false; error: string }> {
+  if (
+    typeof file.size === "number" &&
+    Number.isFinite(file.size) &&
+    file.size > FAVORITES_IMPORT_MAX_BYTES
+  ) {
+    return {
+      ok: false,
+      error: `備份檔大小超過上限（最多 ${FAVORITES_IMPORT_MAX_BYTES} bytes）。`,
+    };
+  }
+  const text = await file.text();
+  return parseAndValidateFavoritesImport(text, now);
+}

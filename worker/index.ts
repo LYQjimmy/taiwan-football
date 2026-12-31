@@ -75,6 +75,70 @@ function timingSafeEqualString(a: string, b: string): boolean {
   return diff === 0;
 }
 
+const MAX_INTERNAL_UPSERT_BODY_BYTES = 65_536;
+
+async function readBoundedJsonBody(
+  request: Request,
+  maxBytes: number,
+): Promise<
+  | { ok: true; payload: unknown }
+  | { ok: false; status: 400 | 413; error: string }
+> {
+  const rawContentLength = request.headers.get("content-length");
+  if (rawContentLength !== null) {
+    const parsedLen = Number(rawContentLength);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      return { ok: false, status: 413, error: "payload_too_large" };
+    }
+  }
+
+  let text = "";
+  if (request.body && typeof request.body.getReader === "function") {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return { ok: false, status: 413, error: "payload_too_large" };
+          }
+          chunks.push(value);
+        }
+      }
+    } catch {
+      return { ok: false, status: 400, error: "invalid_json" };
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    text = new TextDecoder().decode(merged);
+  } else {
+    try {
+      const buf = await request.arrayBuffer();
+      if (buf.byteLength > maxBytes) {
+        return { ok: false, status: 413, error: "payload_too_large" };
+      }
+      text = new TextDecoder().decode(buf);
+    } catch {
+      return { ok: false, status: 400, error: "invalid_json" };
+    }
+  }
+
+  try {
+    return { ok: true, payload: JSON.parse(text) as unknown };
+  } catch {
+    return { ok: false, status: 400, error: "invalid_json" };
+  }
+}
+
 const FORBIDDEN_PROD_KEYS = new Set([
   "mockPayload",
   "simulateGemini429",
@@ -234,9 +298,12 @@ const worker = {
       const providedToken = providedAuth.startsWith("Bearer ")
         ? providedAuth.slice(7)
         : "";
+      // P1-03: Strictly validate complete fail-closed stage/mode/flag matrix via resolveDeployedReadsFromEnv
+      const reads = resolveDeployedReadsFromEnv(env as DeployedReadsEnv);
       const modePermitted =
-        env.MVP_STAGE === "staging" ||
-        (env.MVP_STAGE === "production" && env.MVP_RELEASE_MODE === "v1.3-full");
+        !reads.isFailClosed &&
+        (reads.stage === "staging" ||
+          (reads.stage === "production" && reads.releaseMode === "v1.3-full"));
       if (
         request.method !== "POST" ||
         !modePermitted ||
@@ -246,15 +313,18 @@ const worker = {
       ) {
         return new Response(null, { status: 404, headers: privHeaders });
       }
-      let payload: unknown;
-      try {
-        payload = await request.json();
-      } catch {
+      // P2-02: Enforce 64 KB bounded body read before JSON parsing
+      const bodyResult = await readBoundedJsonBody(
+        request,
+        MAX_INTERNAL_UPSERT_BODY_BYTES,
+      );
+      if (!bodyResult.ok) {
         return Response.json(
-          { ok: false, error: "invalid_json" },
-          { status: 400, headers: privHeaders },
+          { ok: false, error: bodyResult.error },
+          { status: bodyResult.status, headers: privHeaders },
         );
       }
+      const payload = bodyResult.payload;
       if (containsForbiddenTestField(payload)) {
         return Response.json(
           { ok: false, error: "test_overrides_forbidden_in_production" },
