@@ -9,7 +9,7 @@ import {
   type ArticleIntelligenceSummary,
 } from "../../lib/news/intelligence/presentation";
 import {
-  assignArticlePhotos,
+  formatShortPhotoCreditZh,
   resolveArticlePhoto,
 } from "../../lib/news/photo-catalog";
 
@@ -40,7 +40,6 @@ export function RelatedNewsSlot({
   }
 
   const visible = articles.slice(0, maxItems);
-  const photoMap = assignArticlePhotos(visible);
 
   return (
     <section className="related-news-slot" aria-label={heading}>
@@ -59,22 +58,27 @@ export function RelatedNewsSlot({
             intelligenceByArticleId?.[article.id] ??
             assessPublishedArticleIntelligence(article);
           const verifiedSources = filterVerifiedPublicSources(article.sources);
-          const photo = photoMap.get(article.id) ?? resolveArticlePhoto(article);
+          const photo = resolveArticlePhoto(article);
           return (
             <article className="news-card related-news-card" key={article.id}>
-              <Link
-                href={`/transfer-news/${article.id}`}
-                className="news-card__media related-news-card__media"
-                aria-label={article.title}
-              >
-                <img
-                  src={photo.path}
-                  alt={photo.altZh}
-                  width={photo.width}
-                  height={photo.height}
-                  loading="lazy"
-                />
-              </Link>
+              <figure className="news-card__figure">
+                <Link
+                  href={`/transfer-news/${article.id}`}
+                  className="news-card__media related-news-card__media"
+                  aria-label={article.title}
+                >
+                  <img
+                    src={photo.path}
+                    alt={photo.altZh}
+                    width={photo.width}
+                    height={photo.height}
+                    loading="lazy"
+                  />
+                </Link>
+                <figcaption className="news-card__credit">
+                  {formatShortPhotoCreditZh(photo)}
+                </figcaption>
+              </figure>
               <div className="news-card__body">
                 <div className="news-card__meta">
                   <span>{getNewsCategoryLabelZh(article.category)}</span>

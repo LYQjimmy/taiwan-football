@@ -643,8 +643,25 @@ export async function recomputeTopicIntelligence(
       if (budget && budget.quotaHalted) {
         summaryOutcome = "pending_summary";
       } else if (budget && budget.remaining <= 0) {
-        // Expected batch queuing beyond per-ingest cap (NOT a failure)
-        summaryOutcome = "pending_summary";
+        // P1-04: Before deferring as expected RPM/per-ingest pending_summary,
+        // verify live shared D1 daily quota & pause state so daily exhaustion
+        // NEVER produces a false-green run.
+        const liveQuota = await getIntelGeminiQuotaStatus(
+          db,
+          options.env,
+          nowMs,
+        );
+        if (liveQuota.paused || liveQuota.used >= liveQuota.limit) {
+          if (!liveQuota.paused) {
+            await pauseIntelGemini(db, "model_quota_exhausted", nowMs);
+          }
+          budget.quotaHalted = true;
+          summaryOutcome = "failed";
+          summaryErrorCode = "quota_exhausted";
+        } else {
+          // Confirmed healthy daily quota & not paused -> expected RPM/batch deferral
+          summaryOutcome = "pending_summary";
+        }
       } else {
         const slot = await reserveIntelGeminiQuota(db, options.env, nowMs);
         if (slot.ok) {
@@ -676,10 +693,23 @@ export async function recomputeTopicIntelligence(
             summaryErrorCode = sumRes.errorCode;
           }
         } else if (slot.reason === "model_rpm_exhausted") {
-          // Smooth RPM deferral: per-minute ceiling reached while daily quota & pause are healthy.
-          // Defer cleanly to pending_summary rather than marking the run as failed.
-          if (budget) budget.remaining = 0;
-          summaryOutcome = "pending_summary";
+          const liveQuota = await getIntelGeminiQuotaStatus(
+            db,
+            options.env,
+            nowMs,
+          );
+          if (liveQuota.paused || liveQuota.used >= liveQuota.limit) {
+            if (!liveQuota.paused) {
+              await pauseIntelGemini(db, "model_quota_exhausted", nowMs);
+            }
+            if (budget) budget.quotaHalted = true;
+            summaryOutcome = "failed";
+            summaryErrorCode = "quota_exhausted";
+          } else {
+            // Smooth RPM deferral: per-minute ceiling reached while daily quota & pause are healthy.
+            if (budget) budget.remaining = 0;
+            summaryOutcome = "pending_summary";
+          }
         } else {
           if (
             budget &&
@@ -1099,14 +1129,58 @@ export async function ingestMultiSourceObservations(
       obs,
       entry,
       baseTopicKey: normalizeTopicKey(obs.eventTopicKey),
-      clusterSignature: extractCrossSourceClusterSignature(obs),
+      clusterSignature: auth.canAutoPublish
+        ? extractCrossSourceClusterSignature({
+            headline: obs.headline,
+            excerpt: obs.excerpt,
+            publishedAt: obs.publishedAt,
+            clubs: obs.clubs,
+            players: obs.players,
+            sourceId: entry.sourceId,
+            prohibited: entry.prohibited,
+          })
+        : null,
     });
   }
 
+  // P1-03: Shared live D1 source authorization & prohibited-source re-verifier
+  // for existing persisted observations used in cross-source clustering and hotness ranking.
+  const isAuthorizedPublicPersistedRow = (row: {
+    source_id: string;
+    canonical_url: string;
+    headline: string;
+    excerpt: string;
+    origin_source_id: string | null;
+    cited_primary_url: string | null;
+    cited_reporter: string | null;
+    grant_ref: string | null;
+  }): boolean => {
+    if (
+      isProhibitedSource(row.source_id) ||
+      isProhibitedSource(row.canonical_url) ||
+      isProhibitedSource(row.headline) ||
+      isProhibitedSource(row.excerpt) ||
+      (row.origin_source_id && isProhibitedSource(row.origin_source_id)) ||
+      (row.cited_primary_url && isProhibitedSource(row.cited_primary_url)) ||
+      (row.cited_reporter && isProhibitedSource(row.cited_reporter))
+    ) {
+      return false;
+    }
+    const entry = registry.get(row.source_id);
+    const auth = validateSourceAuthorization(entry, nowMs);
+    if (!entry || entry.prohibited || !auth.allowed || !auth.canAutoPublish) {
+      return false;
+    }
+    if (row.grant_ref && row.grant_ref !== entry.grantRef) {
+      return false;
+    }
+    return isAllowedSourceUrl(entry, row.canonical_url);
+  };
+
   // Cross-source same-day event aggregation:
-  // When >= 2 independent sources report on the same (UTC day, major club, player/manager)
-  // with different raw URL slugs (e.g. BBC random ID vs Guardian slug vs Sky Sports ID),
-  // unify them under a shared canonical cluster key so they aggregate into a multi-source event.
+  // When >= 2 independent authorized publishable sources report on the same
+  // (UTC day, major club, player/manager, mutually exclusive intent),
+  // unify them under a shared canonical cluster key.
   const sigSourcesInBatch = new Map<string, Set<string>>();
   const sigTopicKeysInBatch = new Map<string, Set<string>>();
   for (const item of acceptedItems) {
@@ -1119,13 +1193,15 @@ export async function ingestMultiSourceObservations(
     sigTopicKeysInBatch.set(item.clusterSignature, tkSet);
   }
 
-  // Also check existing same-day active observations from other sources in D1
+  // Also check existing same-day active observations from other live-authorized sources in D1
   const existingSigToTopicKey = new Map<string, { topicKey: string; sourceIds: Set<string> }>();
   const batchSigs = [...sigSourcesInBatch.keys()];
   if (batchSigs.length > 0) {
     const existingRes = await db
       .prepare(
-        `SELECT event_topic_key, source_id, headline, excerpt, published_at, clubs_json, players_json
+        `SELECT event_topic_key, source_id, canonical_url, headline, excerpt,
+                published_at, clubs_json, players_json,
+                origin_source_id, cited_primary_url, cited_reporter, grant_ref
          FROM news_intel_observations
          WHERE withdrawn_at IS NULL AND revoked_at IS NULL
          ORDER BY published_at DESC
@@ -1134,19 +1210,26 @@ export async function ingestMultiSourceObservations(
       .all<{
         event_topic_key: string;
         source_id: string;
+        canonical_url: string;
         headline: string;
         excerpt: string;
         published_at: string;
         clubs_json: string;
         players_json: string;
+        origin_source_id: string | null;
+        cited_primary_url: string | null;
+        cited_reporter: string | null;
+        grant_ref: string | null;
       }>();
     for (const row of existingRes.results ?? []) {
+      if (!isAuthorizedPublicPersistedRow(row)) continue;
       const sig = extractCrossSourceClusterSignature({
         headline: row.headline,
         excerpt: row.excerpt,
         publishedAt: row.published_at,
         clubs: safeJsonParse<string[]>(row.clubs_json, []),
         players: safeJsonParse<string[]>(row.players_json, []),
+        sourceId: row.source_id,
       });
       if (!sig) continue;
       const rec = existingSigToTopicKey.get(sig);
@@ -1268,8 +1351,9 @@ export async function ingestMultiSourceObservations(
   for (const topicKey of touchedTopics) {
     const obsRes = await db
       .prepare(
-        `SELECT source_id, provider_kind, headline, excerpt, published_at,
-                category, clubs_json, players_json, competitions_json
+        `SELECT source_id, provider_kind, canonical_url, headline, excerpt, published_at,
+                category, clubs_json, players_json, competitions_json,
+                origin_source_id, cited_primary_url, cited_reporter, grant_ref
          FROM news_intel_observations
          WHERE event_topic_key = ?
            AND withdrawn_at IS NULL
@@ -1279,6 +1363,7 @@ export async function ingestMultiSourceObservations(
       .all<{
         source_id: string;
         provider_kind: NewsProviderKind;
+        canonical_url: string;
         headline: string;
         excerpt: string;
         published_at: string;
@@ -1286,10 +1371,15 @@ export async function ingestMultiSourceObservations(
         clubs_json: string;
         players_json: string;
         competitions_json: string;
+        origin_source_id: string | null;
+        cited_primary_url: string | null;
+        cited_reporter: string | null;
+        grant_ref: string | null;
       }>();
+    const verifiedRows = (obsRes.results ?? []).filter(isAuthorizedPublicPersistedRow);
     topicEntriesForRanking.push({
       topicKey,
-      observations: (obsRes.results ?? []).map((r) => ({
+      observations: verifiedRows.map((r) => ({
         sourceId: r.source_id,
         providerKind: r.provider_kind,
         headline: r.headline,

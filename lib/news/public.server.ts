@@ -22,6 +22,7 @@ import { normalizeTaiwanEntities } from "./intelligence/taiwan-terms";
 import {
   extractValidAiSummaryFromSnapshot,
   hasAiSummaryInSnapshot,
+  validateSummaryParagraphs,
 } from "./summarizer.server";
 
 export type PublicNewsSource = {
@@ -317,6 +318,29 @@ async function verifiedIntelArticle(
       )
     : event.clubs;
 
+  // P1-05: Enforce read-time per-paragraph anti-gibberish verification on both
+  // AI body paragraphs and any legacy fallback `body` split before publishing.
+  let verifiedBodyParagraphs: string[] | undefined;
+  let verifiedBody: string | null = null;
+  if (aiSummary) {
+    const rawParas =
+      aiSummary.bodyParagraphsZh && aiSummary.bodyParagraphsZh.length > 0
+        ? aiSummary.bodyParagraphsZh
+        : aiSummary.bodyZh.split(/\n+/);
+    const paraCheck = validateSummaryParagraphs(effectiveTitle, rawParas);
+    if (!paraCheck.ok) return null;
+    verifiedBodyParagraphs = paraCheck.paragraphs;
+    verifiedBody = paraCheck.paragraphs.join("\n\n");
+  } else if (row.body && row.body.trim().length > 0) {
+    const paraCheck = validateSummaryParagraphs(
+      effectiveTitle,
+      row.body.split(/\n+/),
+    );
+    if (!paraCheck.ok) return null;
+    verifiedBodyParagraphs = paraCheck.paragraphs;
+    verifiedBody = paraCheck.paragraphs.join("\n\n");
+  }
+
   const article: PublicNewsArticle = {
     id: row.article_id,
     title: effectiveTitle,
@@ -324,19 +348,16 @@ async function verifiedIntelArticle(
     ...(aiSummary
       ? {
           bullet_points: aiSummary.bulletPointsZh,
-          body_paragraphs:
-            aiSummary.bodyParagraphsZh && aiSummary.bodyParagraphsZh.length > 0
-              ? aiSummary.bodyParagraphsZh
-              : aiSummary.bodyZh
-                  .split(/\n+/)
-                  .map((p) => p.trim())
-                  .filter(Boolean),
-          body: aiSummary.bodyZh,
+          body_paragraphs: verifiedBodyParagraphs,
+          body: verifiedBody,
           stage_label_zh: effectiveStageLabelZh,
           ai_summarized: true,
         }
       : {
-          body: row.body ?? null,
+          ...(verifiedBodyParagraphs
+            ? { body_paragraphs: verifiedBodyParagraphs }
+            : {}),
+          body: verifiedBody,
           ai_summarized: false,
         }),
     category: effectiveCategory,

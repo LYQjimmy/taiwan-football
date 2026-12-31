@@ -870,15 +870,18 @@ test("Upgrade 3: Photo catalog integrity (12 real local JPEGs, 15KB-350KB, valid
     "san-siro.jpg",
   );
 
-  // Adjacent generic cards avoid repeating the exact same fallback image
+  // P1-07: List, slot, and detail surfaces always resolve the exact same photo per article
   const genericArticles = [
     { id: "gen-1", title: "歐洲足總公布賽程調整", category: "major_news" },
     { id: "gen-2", title: "國際足壇冬季轉會窗開啟", category: "major_news" },
     { id: "gen-3", title: "歐洲聯賽裁判制度新規定", category: "major_news" },
   ];
   const assigned = photoCatalogMod.assignArticlePhotos(genericArticles);
-  assert.notEqual(assigned.get("gen-1").id, assigned.get("gen-2").id);
-  assert.notEqual(assigned.get("gen-2").id, assigned.get("gen-3").id);
+  for (const art of genericArticles) {
+    const direct = photoCatalogMod.resolveArticlePhoto(art);
+    assert.equal(assigned.get(art.id).id, direct.id);
+    assert.equal(assigned.get(art.id).artist, direct.artist);
+  }
 
   // Verify production-entry.js allows /images/news/*.jpg while rejecting traversal
   const entrySource = await readFile(
@@ -936,4 +939,653 @@ test("Upgrade 3: Photo catalog integrity (12 real local JPEGs, 15KB-350KB, valid
     {},
   );
   assert.equal(badPath.status, 404);
+});
+
+test("P1-01: Cross-source cluster signature enforces single mutually exclusive intent and blocks commercial/off-field mis-merging", () => {
+  const pub = "2026-12-31T09:00:00.000Z";
+  const sakaInjury = hotnessMod.extractCrossSourceClusterSignature({
+    headline: "Arsenal's Saka suffers hamstring injury",
+    publishedAt: pub,
+  });
+  const sakaContract = hotnessMod.extractCrossSourceClusterSignature({
+    headline: "Arsenal opens talks with Saka over new contract",
+    publishedAt: pub,
+  });
+  assert.equal(sakaInjury, "evt:2026-12-31:arsenal:saka:injury");
+  assert.equal(sakaContract, "evt:2026-12-31:arsenal:saka:contract");
+  assert.notEqual(
+    sakaInjury,
+    sakaContract,
+    "Injury story and contract renewal story for the same player MUST NEVER share a cluster key",
+  );
+
+  const arsenalLiverpoolClash = hotnessMod.extractCrossSourceClusterSignature({
+    headline: "Arsenal and Liverpool prepare for Premier League clash",
+    publishedAt: pub,
+  });
+  const arsenalLiverpoolTickets = hotnessMod.extractCrossSourceClusterSignature({
+    headline: "Arsenal and Liverpool announce ticket prices",
+    publishedAt: pub,
+  });
+  assert.equal(arsenalLiverpoolClash, "evt:2026-12-31:arsenal:liverpool:match");
+  assert.equal(
+    arsenalLiverpoolTickets,
+    null,
+    "Commercial ticket prices news MUST return null and never merge into match events",
+  );
+
+  // Ambiguous multi-intent headline (injury + contract) MUST return null
+  const mixedIntent = hotnessMod.extractCrossSourceClusterSignature({
+    headline: "Arsenal's Saka suffers hamstring injury amid new contract talks",
+    publishedAt: pub,
+  });
+  assert.equal(mixedIntent, null);
+});
+
+test("P1-02: Strict O(n) linear-time hotness scoring & clustering defeats ReDoS on 'slot '.repeat(8000)", () => {
+  const adversarial = "slot ".repeat(8000);
+  const started = performance.now();
+  const sig = hotnessMod.extractCrossSourceClusterSignature({
+    headline: adversarial,
+    excerpt: adversarial,
+    publishedAt: "2026-12-31T09:00:00.000Z",
+  });
+  const score = hotnessMod.scoreNewsTopicHotness(
+    "redos-check",
+    [
+      {
+        sourceId: "bbc-sport-rss",
+        providerKind: "rss",
+        headline: adversarial,
+        excerpt: adversarial,
+        publishedAt: "2026-12-31T09:00:00.000Z",
+      },
+    ],
+    Date.parse("2026-12-31T10:00:00.000Z"),
+  );
+  const elapsedMs = performance.now() - started;
+  assert.equal(sig, null);
+  assert.equal(score.independentMediaCount, 1);
+  assert.ok(
+    elapsedMs < 50,
+    `Expected strict linear execution (<50ms) for 'slot '.repeat(8000), took ${elapsedMs.toFixed(2)}ms`,
+  );
+});
+
+test("P1-03: Prohibited (fabriziorom) and expired/unauthorized D1 observations never inflate independentMediaCount, hotness score, or cross-source clustering", async (t) => {
+  const nowMs = Date.parse("2026-12-31T10:00:00.000Z");
+
+  // 1. Direct hotness.ts guard rejects fabriziorom even if passed directly
+  const hotnessRes = hotnessMod.scoreNewsTopicHotness(
+    "p103-romano-guard",
+    [
+      {
+        sourceId: "bbc-sport-rss",
+        providerKind: "rss",
+        headline: "Arsenal open transfer talks for Martin Zubimendi",
+        publishedAt: "2026-12-31T09:00:00.000Z",
+      },
+      {
+        sourceId: "fabriziorom",
+        providerKind: "meta",
+        headline: "Here we go! Arsenal close to Martin Zubimendi transfer",
+        publishedAt: "2026-12-31T09:05:00.000Z",
+      },
+      {
+        sourceId: "guardian-football-rss",
+        providerKind: "rss",
+        headline: "Per Fabrizio Romano Arsenal agree Zubimendi deal",
+        publishedAt: "2026-12-31T09:10:00.000Z",
+      },
+    ],
+    nowMs,
+  );
+  assert.equal(hotnessRes.independentMediaCount, 1);
+  assert.ok(
+    !hotnessRes.matchedSignals.some((s) => s.startsWith("multi_source:")),
+    `Prohibited sources must never produce multi_source signal: ${JSON.stringify(hotnessRes.matchedSignals)}`,
+  );
+
+  // 2. D1 pipeline clustering & hotness ranking strictly re-verify live D1 grants
+  const persistDir = await mkdtemp(
+    path.resolve(root, ".test-results", "v12-p103-d1-"),
+  );
+  const app = await site(
+    {
+      ...admin,
+      MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
+      MVP_RELEASE_MODE: "v1.2-news",
+      MVP_NEWS_READ: "multi-source",
+      MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
+      MVP_NEWS_INTEL_INGEST: "enabled",
+      MVP_NEWS_AI_SUMMARIZER: "off",
+      NEWS_SIDECAR_TOKEN: SIDECAR_TOKEN,
+    },
+    "dist",
+    persistDir,
+  );
+  t.after(async () => {
+    await app.close();
+    await rm(persistDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  await migrate(app.db);
+  await activateSources(app.db, ["bbc-sport-rss", "guardian-football-rss"]);
+
+  // Expire guardian-football-rss in D1 and seed an old guardian observation + a fabriziorom row
+  await app.db
+    .prepare(
+      "UPDATE news_source_registry SET expires_at = '2020-01-01T00:00:00.000Z' WHERE source_id = 'guardian-football-rss'",
+    )
+    .run();
+  await app.db.batch([
+    app.db
+      .prepare(
+        `INSERT INTO news_intel_observations (
+          observation_id, event_topic_key, source_id, provider_kind, canonical_url,
+          content_hash, published_at, observed_at, headline, excerpt, language,
+          category, players_json, clubs_json, competitions_json, grant_ref, claim_json, revision_number
+        ) VALUES ('expired-guard-1', 'expired-topic-key', 'guardian-football-rss', 'rss',
+          'https://www.theguardian.com/football/2026/dec/31/arsenal-zubimendi-transfer',
+          'h1', '2026-12-31T08:00:00.000Z', '2026-12-31T08:05:00.000Z',
+          'Arsenal open transfer talks for Martin Zubimendi', 'Expired source text',
+          'en', 'transfer', '[]', '[]', '[]', 'grant_upg_guardian_football_rss', '{"stance":"report","stage":"rumour"}', 1)`,
+      ),
+    app.db
+      .prepare(
+        `INSERT INTO news_intel_observations (
+          observation_id, event_topic_key, source_id, provider_kind, canonical_url,
+          content_hash, published_at, observed_at, headline, excerpt, language,
+          category, players_json, clubs_json, competitions_json, grant_ref, claim_json, revision_number
+        ) VALUES ('prohibited-romano-1', 'bbc-fresh-slug', 'fabriziorom', 'meta',
+          'https://www.instagram.com/fabriziorom/p/999/',
+          'h2', '2026-12-31T08:10:00.000Z', '2026-12-31T08:15:00.000Z',
+          'Arsenal open transfer talks for Martin Zubimendi', 'Prohibited source text',
+          'en', 'transfer', '[]', '[]', '[]', NULL, '{"stance":"report","stage":"rumour"}', 1)`,
+      ),
+  ]);
+
+  const ing = await pipelineMod.ingestMultiSourceObservations(
+    app.db,
+    [
+      {
+        observationId: "bbc-valid-p103",
+        sourceId: "bbc-sport-rss",
+        providerKind: "rss",
+        canonicalUrl: "https://www.bbc.com/sport/football/articles/cp103000001o",
+        publishedAt: "2026-12-31T09:00:00.000Z",
+        observedAt: "2026-12-31T09:05:00.000Z",
+        headline: "Arsenal open transfer talks for Martin Zubimendi",
+        excerpt: "BBC Sport reports Arsenal opened transfer talks.",
+        language: "en",
+        category: "transfer",
+        eventTopicKey: "bbc-fresh-slug",
+        players: [],
+        clubs: [],
+        competitions: [],
+        grantRef: "grant_upg_bbc_sport_rss",
+        claim: { stage: "rumour", stance: "report" },
+      },
+    ],
+    { nowMs, env: { MVP_NEWS_AI_SUMMARIZER: "off" } },
+  );
+
+  // Must NOT merge with expired Guardian's 'expired-topic-key'
+  assert.equal(ing.recalculated.length, 1);
+  assert.equal(ing.recalculated[0].topicKey, "bbc-fresh-slug");
+  const intelRow = await app.db
+    .prepare(
+      "SELECT independent_source_count FROM news_event_intelligence WHERE event_topic_key = 'bbc-fresh-slug'",
+    )
+    .first();
+  assert.equal(intelRow.independent_source_count, 1);
+});
+
+test("P1-04: Daily quota exhaustion on the last remaining slot (dailyRemaining=1, rpmRemaining=1, 2 pending topics) fails closed with quotaHalted=true and passed=false", async (t) => {
+  const persistDir = await mkdtemp(
+    path.resolve(root, ".test-results", "v12-p104-quota-"),
+  );
+  const app = await site(
+    {
+      ...admin,
+      MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
+      MVP_RELEASE_MODE: "v1.2-news",
+      MVP_NEWS_READ: "multi-source",
+      MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
+      MVP_NEWS_INTEL_INGEST: "enabled",
+      MVP_NEWS_AI_SUMMARIZER: "enabled",
+      NEWS_SIDECAR_TOKEN: SIDECAR_TOKEN,
+      GEMINI_API_KEY: GEMINI_KEY,
+    },
+    "dist",
+    persistDir,
+  );
+  t.after(async () => {
+    await app.close();
+    await rm(persistDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  await migrate(app.db);
+  await activateSources(app.db, ["bbc-sport-rss"]);
+
+  const nowMs = Date.parse("2026-12-31T10:00:00.000Z");
+  let geminiCalls = 0;
+  const mockFetch = async () => {
+    geminiCalls += 1;
+    return new Response(
+      makeGeminiResponse({
+        titleZh: "皇家馬德里推進冬季中場引援評估作業",
+        summaryZh:
+          "據 BBC Sport 報導，皇家馬德里球團高層正評估中場陣容深度，將多名歐洲主力納入冬季觀察清單。",
+        bulletPointsZh: [
+          "皇家馬德里針對中場輪換啟動前置評估作業",
+          "球團著重考察具備歐冠實戰經驗之中場戰力",
+          "目前仍處評估階段，尚未遞交正式報價文件",
+        ],
+        bodyParagraphsZh: [
+          "根據 BBC Sport 最新報導，西甲豪門皇家馬德里近期正積極評估中場陣容深度，並針對歐洲主流聯賽多名主力展開追蹤觀察。",
+          "在聯賽與歐冠雙線密集賽程下，管理層希望提前為中場輪換做好準備，以降低傷病對爭冠節奏的衝擊。",
+          "目前球團尚未對外公布正式報價或簽約時程，後續動向仍有待球會官方進一步說明。",
+        ],
+        category: "transfer",
+        stageLabelZh: "轉會觀察",
+        involvedClubsZh: ["皇家馬德里"],
+        involvedPlayersZh: [],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+  // Daily limit = 1, RPM limit = 1 -> remaining daily = 1, remaining RPM = 1, 2 pending topics!
+  const ing = await pipelineMod.ingestMultiSourceObservations(
+    app.db,
+    [
+      {
+        observationId: "p104-topic-1",
+        sourceId: "bbc-sport-rss",
+        providerKind: "rss",
+        canonicalUrl: "https://www.bbc.com/sport/football/articles/cp104000001o",
+        publishedAt: "2026-12-31T09:00:00.000Z",
+        observedAt: "2026-12-31T09:05:00.000Z",
+        headline: "Real Madrid assess midfield transfer bid",
+        excerpt: "BBC Sport reports Real Madrid assess midfield options.",
+        language: "en",
+        category: "transfer",
+        eventTopicKey: "p104-topic-1",
+        players: [],
+        clubs: ["Real Madrid"],
+        competitions: ["La Liga"],
+        grantRef: "grant_upg_bbc_sport_rss",
+        claim: { stage: "rumour", stance: "report" },
+      },
+      {
+        observationId: "p104-topic-2",
+        sourceId: "bbc-sport-rss",
+        providerKind: "rss",
+        canonicalUrl: "https://www.bbc.com/sport/football/articles/cp104000002o",
+        publishedAt: "2026-12-31T09:10:00.000Z",
+        observedAt: "2026-12-31T09:15:00.000Z",
+        headline: "Liverpool monitor defender transfer shortlist",
+        excerpt: "BBC Sport reports Liverpool monitor defensive targets.",
+        language: "en",
+        category: "transfer",
+        eventTopicKey: "p104-topic-2",
+        players: [],
+        clubs: ["Liverpool"],
+        competitions: ["Premier League"],
+        grantRef: "grant_upg_bbc_sport_rss",
+        claim: { stage: "rumour", stance: "report" },
+      },
+    ],
+    {
+      nowMs,
+      env: {
+        MVP_NEWS_AI_SUMMARIZER: "enabled",
+        GEMINI_API_KEY: GEMINI_KEY,
+        REL_GEMINI_DAY_LIMIT: "1",
+        REL_GEMINI_RPM: "1",
+      },
+      fetchFn: mockFetch,
+      retry5xxDelayMs: 0,
+    },
+  );
+
+  assert.equal(geminiCalls, 1);
+  assert.equal(ing.summarizedCount, 1);
+  assert.equal(ing.summarizerQuotaHalted, true);
+  assert.ok(ing.summarizerFailedCount >= 1);
+  assert.ok(ing.summarizerErrorCodes.includes("quota_exhausted"));
+
+  const verdict = evaluateNewsSyncResponse({
+    status: 200,
+    requestedCount: 1,
+    body: {
+      ok: true,
+      providerResults: [{ sourceId: "bbc-sport-rss", ok: true, discovered: 2 }],
+      summarizedCount: ing.summarizedCount,
+      pendingSummaryCount: ing.pendingSummaryCount,
+      summarizerFailedCount: ing.summarizerFailedCount,
+      summarizerErrorCodes: ing.summarizerErrorCodes,
+      quotaHalted: ing.summarizerQuotaHalted,
+    },
+  });
+  assert.equal(
+    verdict.passed,
+    false,
+    "Daily quota exhaustion on remaining topic MUST fail closed (never false-green)",
+  );
+  assert.ok(verdict.summary.reasons.includes("quota_exhausted"));
+  assert.ok(verdict.summary.reasons.includes("quota_halted"));
+});
+
+test("P1-05: Write-time fallback split and read-time snapshot parsing both reject gibberish paragraphs", () => {
+  const poisonedBody = "球隊更新消息\n\nabcdefghijklmnop\n\nqrstuvwxyzabcdef";
+  const basePayload = {
+    titleZh: "英超豪門最新傷病與陣容備戰動向更新",
+    summaryZh:
+      "根據英國權威媒體最新消息，英超球團於賽前更新陣容傷病狀態，並公布周末賽事備戰重點與輪換評估。",
+    bulletPointsZh: [
+      "球團賽前記者會更新主力球員傷病恢復進度",
+      "教練團將視最後訓練狀況決定周末賽事輪換名單",
+    ],
+    bodyZh: poisonedBody,
+    category: "personnel",
+    stageLabelZh: "傷病動態",
+    involvedClubsZh: ["兵工廠"],
+    involvedPlayersZh: [],
+  };
+
+  // Write-time validation (bodyZh fallback split) MUST reject
+  const writeCheck = summarizerMod.validateAndNormalizeAiSummary(basePayload, {
+    sourceFingerprint: "fp-p105",
+    model: "gemini-3.5-flash-lite",
+    generatedAt: "2026-12-31T10:00:00.000Z",
+  });
+  assert.equal(
+    writeCheck.ok,
+    false,
+    "Write-time fallback split MUST reject gibberish paragraphs",
+  );
+
+  // Write-time validation (bodyParagraphsZh array with 1 good + 1 gibberish) MUST reject
+  const mixedArrayCheck = summarizerMod.validateAndNormalizeAiSummary(
+    {
+      ...basePayload,
+      bodyParagraphsZh: [
+        "根據英國媒體最新報導，英超豪門已完成賽前主力體能評估，並針對密集賽程調整先發陣容配置。",
+        "abcdefghijklmnop",
+      ],
+    },
+    {
+      sourceFingerprint: "fp-p105-arr",
+      model: "gemini-3.5-flash-lite",
+      generatedAt: "2026-12-31T10:00:00.000Z",
+    },
+  );
+  assert.equal(
+    mixedArrayCheck.ok,
+    false,
+    "Mixed valid + gibberish bodyParagraphsZh MUST be rejected",
+  );
+
+  // Read-time snapshot extractor MUST return null for persisted poisoned snapshot
+  const poisonedSnapshot = JSON.stringify({
+    aiSummary: {
+      ...basePayload,
+      bodyParagraphsZh: ["球隊更新消息", "abcdefghijklmnop", "qrstuvwxyzabcdef"],
+      sourceFingerprint: "fp-p105",
+      model: "gemini-3.5-flash-lite",
+      generatedAt: "2026-12-31T10:00:00.000Z",
+    },
+  });
+  const readExtracted =
+    summarizerMod.extractValidAiSummaryFromSnapshot(poisonedSnapshot);
+  assert.equal(
+    readExtracted,
+    null,
+    "Read-time snapshot extraction MUST discard gibberish paragraphs",
+  );
+});
+
+test("P1-06: PrivateStaging entry enforces fail-closed MVP_NEWS_AI_MODEL check BEFORE serving /images/news/* static assets", async () => {
+  const stagingSource = await readFile(
+    path.resolve(root, "config/mvp/staging-entry.js"),
+    "utf8",
+  );
+  const transformed = stagingSource
+    .replace(
+      'import site from "./index.js";',
+      'const site = { async fetch() { return new Response("SITE_OK", { status: 200, headers: { "content-type": "text/html" } }); } };',
+    )
+    .replace(
+      'import { WorkerEntrypoint } from "cloudflare:workers";',
+      "class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }",
+    )
+    .replace("export default ", "globalThis.__stagingDefault = ")
+    .replace("export class PrivateStaging", "globalThis.PrivateStaging = class PrivateStaging");
+
+  const sandbox = {
+    Response,
+    Headers,
+    URL,
+    Request,
+    RegExp,
+    HTMLRewriter: class {
+      on() {
+        return this;
+      }
+      transform(r) {
+        return r;
+      }
+    },
+    globalThis: {},
+  };
+  vm.runInNewContext(transformed, sandbox);
+  const PrivateStaging = sandbox.globalThis.PrivateStaging;
+
+  const mockAssets = {
+    async fetch() {
+      return new Response("JPEG_BYTES", {
+        status: 200,
+        headers: { "content-type": "image/jpeg" },
+      });
+    },
+  };
+
+  for (const badModel of ["", " gemini-3.5-flash-lite ", "../bad", "gpt-4o"]) {
+    const worker = new PrivateStaging({}, {
+      MVP_STAGE: "staging",
+      MVP_NEWS_AI_MODEL: badModel,
+      ASSETS: mockAssets,
+    });
+    const res = await worker.fetch(
+      new Request("https://staging.invalid/images/news/emirates-stadium.jpg"),
+    );
+    assert.equal(
+      res.status,
+      404,
+      `PrivateStaging must return 404 for /images/news/* with invalid MVP_NEWS_AI_MODEL=${JSON.stringify(badModel)}`,
+    );
+  }
+
+  for (const okModel of [undefined, "gemini-3.5-flash-lite"]) {
+    const worker = new PrivateStaging({}, {
+      MVP_STAGE: "staging",
+      ...(okModel !== undefined ? { MVP_NEWS_AI_MODEL: okModel } : {}),
+      ASSETS: mockAssets,
+    });
+    const res = await worker.fetch(
+      new Request("https://staging.invalid/images/news/emirates-stadium.jpg"),
+    );
+    assert.equal(
+      res.status,
+      200,
+      `PrivateStaging must serve /images/news/* when MVP_NEWS_AI_MODEL=${JSON.stringify(okModel)}`,
+    );
+  }
+});
+
+test("P1-07: List page, RelatedNewsSlot, and Detail page render 100% identical photos per article with visible CC BY / CC BY-SA credits on list cards", async (t) => {
+  // 1. Multiple same-category articles produce identical photo.id & artist regardless of list ordering
+  const sameCategoryArticles = [
+    { id: "same-cat-a", title: "歐洲足壇最新規則討論", category: "major_news" },
+    { id: "same-cat-b", title: "歐戰賽制與賽程調整評估", category: "major_news" },
+    { id: "same-cat-c", title: "球團財務公平規範最新動向", category: "major_news" },
+    { id: "same-cat-d", title: "歐洲聯賽球員工會會議焦點", category: "major_news" },
+  ];
+  const forwardMap = photoCatalogMod.assignArticlePhotos(sameCategoryArticles);
+  const reversedMap = photoCatalogMod.assignArticlePhotos(
+    [...sameCategoryArticles].reverse(),
+  );
+  for (const art of sameCategoryArticles) {
+    const detailPhoto = photoCatalogMod.resolveArticlePhoto(art);
+    assert.equal(forwardMap.get(art.id).id, detailPhoto.id);
+    assert.equal(forwardMap.get(art.id).artist, detailPhoto.artist);
+    assert.equal(reversedMap.get(art.id).id, detailPhoto.id);
+    assert.equal(reversedMap.get(art.id).artist, detailPhoto.artist);
+  }
+
+  // 2. Verify live rendered /transfer-news cards & /transfer-news/[id] show identical image + visible artist & license credit
+  const persistDir = await mkdtemp(
+    path.resolve(root, ".test-results", "v12-p107-parity-"),
+  );
+  const mockOutbound = async (request) => {
+    const url = new URL(typeof request === "string" ? request : request.url);
+    if (url.hostname === "generativelanguage.googleapis.com") {
+      return new Response(
+        makeGeminiResponse({
+          titleZh: "歐足總公布新賽季賽程調整與球員休息方案",
+          summaryZh:
+            "據英國媒體報導，歐洲足壇針對密集賽程與球員負荷展開最新討論，預計於新賽季導入更明確的休息間隔安排。",
+          bulletPointsZh: [
+            "歐洲足壇管理單位針對密集賽程提出調整方向",
+            "球員工會要求保障洲際賽事間最低恢復天數",
+            "各國聯賽代表將於下月會議確認實施細節",
+          ],
+          bodyParagraphsZh: [
+            "根據外媒報導，歐洲足壇相關單位近日就新賽季賽程密度召開跨聯賽協調會議，回應外界對球員出賽負荷過高的關切。",
+            "隨著歐戰與國家隊賽事場次增加，多家球團與醫療團隊指出傷病風險明顯上升，呼籲建立更透明的輪休與賽程間隔原則。",
+            "各方代表預計將於近期公布進一步磋商成果，台灣球迷可持續關注後續正式公告。",
+          ],
+          category: "major_news",
+          stageLabelZh: "媒體報導",
+          involvedClubsZh: [],
+          involvedPlayersZh: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  const app = await site(
+    {
+      ...admin,
+      MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
+      MVP_RELEASE_MODE: "v1.2-news",
+      MVP_NEWS_READ: "multi-source",
+      MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
+      MVP_NEWS_INTEL_INGEST: "enabled",
+      MVP_NEWS_AI_SUMMARIZER: "enabled",
+      NEWS_SIDECAR_TOKEN: SIDECAR_TOKEN,
+      GEMINI_API_KEY: GEMINI_KEY,
+    },
+    "dist",
+    persistDir,
+    mockOutbound,
+  );
+  t.after(async () => {
+    await app.close();
+    await rm(persistDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  await migrate(app.db);
+  await activateSources(app.db, ["bbc-sport-rss"]);
+
+  const ing = await pipelineMod.ingestMultiSourceObservations(
+    app.db,
+    [
+      {
+        observationId: "p107-obs-1",
+        sourceId: "bbc-sport-rss",
+        providerKind: "rss",
+        canonicalUrl: "https://www.bbc.com/sport/football/articles/cp107000001o",
+        publishedAt: "2026-12-31T09:00:00.000Z",
+        observedAt: "2026-12-31T09:05:00.000Z",
+        headline: "European calendar talks continue over player welfare",
+        excerpt: "Governing bodies review European fixture congestion.",
+        language: "en",
+        category: "major_news",
+        eventTopicKey: "p107-calendar-1",
+        players: [],
+        clubs: [],
+        competitions: [],
+        grantRef: "grant_upg_bbc_sport_rss",
+        claim: { stage: "rumour", stance: "report" },
+      },
+      {
+        observationId: "p107-obs-2",
+        sourceId: "bbc-sport-rss",
+        providerKind: "rss",
+        canonicalUrl: "https://www.bbc.com/sport/football/articles/cp107000002o",
+        publishedAt: "2026-12-31T09:10:00.000Z",
+        observedAt: "2026-12-31T09:15:00.000Z",
+        headline: "European referees review VAR protocol guidance",
+        excerpt: "Referees committee reviews VAR transparency guidelines.",
+        language: "en",
+        category: "major_news",
+        eventTopicKey: "p107-var-2",
+        players: [],
+        clubs: [],
+        competitions: [],
+        grantRef: "grant_upg_bbc_sport_rss",
+        claim: { stage: "rumour", stance: "report" },
+      },
+    ],
+    {
+      nowMs: Date.parse("2026-12-31T10:00:00.000Z"),
+      env: {
+        MVP_NEWS_AI_SUMMARIZER: "enabled",
+        GEMINI_API_KEY: GEMINI_KEY,
+        REL_GEMINI_DAY_LIMIT: "20",
+        REL_GEMINI_RPM: "6",
+      },
+      fetchFn: mockOutbound,
+      retry5xxDelayMs: 0,
+    },
+  );
+  assert.equal(ing.summarizedCount, 2);
+
+  const apiList = await (await app.dispatch(origin + "/api/news")).json();
+  assert.equal(apiList.articles.length, 2);
+  const listHtml = await (await app.dispatch(origin + "/transfer-news")).text();
+
+  for (const art of apiList.articles) {
+    const expectedPhoto = photoCatalogMod.resolveArticlePhoto(art);
+    const detailHtml = await (
+      await app.dispatch(origin + `/transfer-news/${art.id}`)
+    ).text();
+    assert.ok(
+      listHtml.includes(expectedPhoto.path),
+      `List page must contain exact resolved photo ${expectedPhoto.path}`,
+    );
+    assert.ok(
+      listHtml.includes(`攝影：${expectedPhoto.artist}（${expectedPhoto.licenseName}）`),
+      `List card must display visible CC BY / CC BY-SA credit for ${expectedPhoto.artist}`,
+    );
+    assert.ok(
+      detailHtml.includes(expectedPhoto.path),
+      `Detail page must display identical photo ${expectedPhoto.path}`,
+    );
+    assert.ok(
+      detailHtml.includes(expectedPhoto.artist),
+      `Detail page must display artist ${expectedPhoto.artist}`,
+    );
+  }
 });

@@ -12,7 +12,7 @@ import {
   type ArticleIntelligenceSummary,
 } from "../../lib/news/intelligence/presentation";
 import {
-  assignArticlePhotos,
+  formatShortPhotoCreditZh,
   resolveArticlePhoto,
   type NewsPhotoEntry,
 } from "../../lib/news/photo-catalog";
@@ -72,19 +72,24 @@ function NewsCard({
   const entityTags = [...article.clubs.slice(0, 3), ...article.players.slice(0, 2)].slice(0, 4);
   return (
     <article className={featured ? "news-card news-hero-card" : "news-card"}>
-      <Link
-        href={`/transfer-news/${article.id}`}
-        className="news-card__media"
-        aria-label={article.title}
-      >
-        <img
-          src={photo.path}
-          alt={photo.altZh}
-          width={photo.width}
-          height={photo.height}
-          loading={featured ? "eager" : "lazy"}
-        />
-      </Link>
+      <figure className="news-card__figure">
+        <Link
+          href={`/transfer-news/${article.id}`}
+          className="news-card__media"
+          aria-label={article.title}
+        >
+          <img
+            src={photo.path}
+            alt={photo.altZh}
+            width={photo.width}
+            height={photo.height}
+            loading={featured ? "eager" : "lazy"}
+          />
+        </Link>
+        <figcaption className="news-card__credit">
+          {formatShortPhotoCreditZh(photo)}
+        </figcaption>
+      </figure>
       <div className="news-card__body">
         <div className="news-card__meta">
           <span>{getNewsCategoryLabelZh(article.category)}</span>
@@ -172,7 +177,6 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
       (!term || [a.title, a.summary, ...a.clubs, ...a.players, ...a.competitions].some(text => normalize(text).includes(term)))
     );
   });
-  const photoByArticleId = assignArticlePhotos(matches);
   const heroArticle = matches[0] ?? null;
   const gridArticles = matches.slice(1);
   return (
@@ -230,7 +234,7 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
                 key={heroArticle.id}
                 article={heroArticle}
                 intelligence={intelligenceByArticleId[heroArticle.id]}
-                photo={photoByArticleId.get(heroArticle.id) ?? resolveArticlePhoto(heroArticle)}
+                photo={resolveArticlePhoto(heroArticle)}
                 featured
               />
             ) : null}
@@ -241,7 +245,7 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
                     key={article.id}
                     article={article}
                     intelligence={intelligenceByArticleId[article.id]}
-                    photo={photoByArticleId.get(article.id) ?? resolveArticlePhoto(article)}
+                    photo={resolveArticlePhoto(article)}
                   />
                 ))}
               </div>

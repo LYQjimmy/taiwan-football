@@ -173,6 +173,67 @@ function defaultStageLabelForCategory(
   return "足壇焦點";
 }
 
+const ALPHABET_RUN_GIBBERISH_RE =
+  /abcdef|bcdefg|cdefgh|defghi|efghij|fghijk|ghijkl|hijklm|ijklmn|jklmno|klmnop|lmnopq|mnopqr|nopqrs|opqrst|pqrstu|qrstuv|rstuvw|stuvwx|tuvwxy|uvwxyz|qwertyui|asdfghjk/i;
+const LONG_PURE_ASCII_TOKEN_RE = /(?<![A-Za-z0-9])[A-Za-z]{16,}(?![A-Za-z0-9])/;
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/g;
+
+/**
+ * P1-05: Strict per-paragraph quality & anti-gibberish validator shared across
+ * BOTH write-time (`summarizer.server.ts`) and read-time (`public.server.ts`).
+ * Every non-empty paragraph (whether from `bodyParagraphsZh` or `bodyZh.split(/\n+/)`)
+ * MUST independently pass quality checks, contain meaningful Traditional Chinese text,
+ * and be free of prohibited sources, random IDs, URL slugs, or ASCII gibberish.
+ */
+export function validateSummaryParagraphs(
+  titleZh: string,
+  rawParagraphs: readonly unknown[],
+  maxParagraphs = 5,
+): { ok: true; paragraphs: string[] } | { ok: false; reason: string } {
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawPara of rawParagraphs) {
+    if (typeof rawPara !== "string") {
+      return { ok: false, reason: "ai_summary_paragraph_not_string" };
+    }
+    if (!rawPara.trim()) continue;
+    const cleanPara = cleanPlainText(rawPara, 700).replace(/\n+/g, " ").trim();
+    if (cleanPara.length < 10) {
+      return { ok: false, reason: "ai_summary_paragraph_too_short" };
+    }
+    if (isProhibitedSource(cleanPara)) {
+      return { ok: false, reason: "ai_summary_prohibited_source" };
+    }
+    const q = evaluatePublicContentQuality(titleZh, cleanPara);
+    if (!q.ok) {
+      return {
+        ok: false,
+        reason: `ai_summary_paragraph_rejected:${q.reasons[0] ?? "invalid"}`,
+      };
+    }
+    const cjkCount = (cleanPara.match(CJK_CHAR_RE) ?? []).length;
+    if (cjkCount < 6) {
+      return { ok: false, reason: "ai_summary_paragraph_insufficient_zh" };
+    }
+    if (
+      ALPHABET_RUN_GIBBERISH_RE.test(cleanPara) ||
+      LONG_PURE_ASCII_TOKEN_RE.test(cleanPara)
+    ) {
+      return { ok: false, reason: "ai_summary_paragraph_ascii_gibberish" };
+    }
+    if (seen.has(cleanPara)) continue;
+    seen.add(cleanPara);
+    cleaned.push(cleanPara);
+    if (cleaned.length >= maxParagraphs) break;
+  }
+
+  if (cleaned.length === 0) {
+    return { ok: false, reason: "ai_summary_body_too_short" };
+  }
+  return { ok: true, paragraphs: cleaned };
+}
+
 /**
  * Strictly validates, sanitizes, and Taiwan-normalizes Gemini JSON output.
  * Applies P2-03 conservative stage-label cross-check when `credibilityGrade` is supplied.
@@ -206,48 +267,11 @@ export function validateAndNormalizeAiSummary(
   const titleZh = cleanSingleLine(obj.titleZh, 90);
   const summaryZh = cleanSingleLine(obj.summaryZh, 360);
 
-  const bodyParagraphsZh: string[] = [];
-  const seenParagraphs = new Set<string>();
-  if (Array.isArray(obj.bodyParagraphsZh)) {
-    for (const rawPara of obj.bodyParagraphsZh) {
-      const cleanPara = cleanPlainText(rawPara, 700).replace(/\n+/g, " ").trim();
-      if (cleanPara.length < 10) continue;
-      if (isProhibitedSource(cleanPara)) {
-        return { ok: false, reason: "ai_summary_prohibited_source" };
-      }
-      const q = evaluatePublicContentQuality(titleZh, cleanPara);
-      if (!q.ok) continue;
-      if (seenParagraphs.has(cleanPara)) continue;
-      seenParagraphs.add(cleanPara);
-      bodyParagraphsZh.push(cleanPara);
-      if (bodyParagraphsZh.length >= 5) break;
-    }
-  }
-
-  let bodyZh = "";
-  if (bodyParagraphsZh.length > 0) {
-    bodyZh = bodyParagraphsZh.join("\n\n").slice(0, 2600);
-  } else {
-    bodyZh = cleanPlainText(obj.bodyZh, 2600);
-    if (bodyZh) {
-      for (const piece of bodyZh.split(/\n+/)) {
-        const cleanPara = piece.trim();
-        if (cleanPara.length >= 10 && !seenParagraphs.has(cleanPara)) {
-          seenParagraphs.add(cleanPara);
-          bodyParagraphsZh.push(cleanPara);
-        }
-      }
-    }
-  }
-
   if (titleZh.length < 6) {
     return { ok: false, reason: "ai_summary_title_too_short" };
   }
   if (summaryZh.length < 20) {
     return { ok: false, reason: "ai_summary_summary_too_short" };
-  }
-  if (bodyZh.length < 25) {
-    return { ok: false, reason: "ai_summary_body_too_short" };
   }
 
   const primaryQuality = evaluatePublicContentQuality(titleZh, summaryZh);
@@ -256,6 +280,26 @@ export function validateAndNormalizeAiSummary(
       ok: false,
       reason: `ai_summary_quality_rejected:${primaryQuality.reasons[0] ?? "invalid"}`,
     };
+  }
+
+  let rawParagraphSource: readonly unknown[] = [];
+  if (Array.isArray(obj.bodyParagraphsZh) && obj.bodyParagraphsZh.length > 0) {
+    rawParagraphSource = obj.bodyParagraphsZh;
+  } else if (typeof obj.bodyZh === "string" && obj.bodyZh.trim().length > 0) {
+    rawParagraphSource = obj.bodyZh.split(/\n+/);
+  } else {
+    return { ok: false, reason: "ai_summary_body_too_short" };
+  }
+
+  const paraValidation = validateSummaryParagraphs(titleZh, rawParagraphSource);
+  if (!paraValidation.ok) {
+    return paraValidation;
+  }
+  const bodyParagraphsZh = paraValidation.paragraphs;
+  const bodyZh = bodyParagraphsZh.join("\n\n").slice(0, 2600);
+
+  if (bodyZh.length < 25) {
+    return { ok: false, reason: "ai_summary_body_too_short" };
   }
 
   const bodyQuality = evaluatePublicContentQuality(titleZh, bodyZh);

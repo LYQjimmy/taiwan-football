@@ -340,7 +340,6 @@ function stableHash(input: string): number {
 function pickFromPool(
   poolIds: readonly string[],
   seed: string,
-  avoidPhotoId?: string,
 ): NewsPhotoEntry {
   const candidates = poolIds
     .map((id) => PHOTO_BY_ID.get(id))
@@ -349,24 +348,17 @@ function pickFromPool(
     return NEWS_PHOTO_CATALOG[NEWS_PHOTO_CATALOG.length - 1];
   }
   const idx = stableHash(seed) % candidates.length;
-  const primary = candidates[idx];
-  if (avoidPhotoId && primary.id === avoidPhotoId && candidates.length > 1) {
-    return candidates[(idx + 1) % candidates.length];
-  }
-  return primary;
+  return candidates[idx];
 }
 
 /**
  * Resolves a 100% local, legally licensed European football photo for an article.
- * Priority:
- * 1. Explicit `involvedClubsZh` / `clubs` array
- * 2. Club keywords in title/summary
- * 3. League/competition match
- * 4. Deterministic category-aware rotation across general football photos
+ * Strictly deterministic from the article's own attributes (clubs, title/summary,
+ * competitions, category, and `article.id`) so list view, RelatedNewsSlot, and
+ * detail page ALWAYS display the exact same photograph and attribution.
  */
 export function resolveArticlePhoto(
   article: ArticlePhotoInput,
-  options?: { avoidPhotoId?: string },
 ): NewsPhotoEntry {
   const clubsText = (article.clubs ?? []).join(" ");
   if (clubsText) {
@@ -393,41 +385,34 @@ export function resolveArticlePhoto(
   ].join(" ");
   for (const matcher of LEAGUE_MATCHERS) {
     if (matcher.pattern.test(compText)) {
-      return pickFromPool(
-        matcher.photoIds,
-        article.id || article.title,
-        options?.avoidPhotoId,
-      );
+      return pickFromPool(matcher.photoIds, article.id || article.title);
     }
   }
 
   const fallbackPool =
     GENERAL_POOL_BY_CATEGORY[article.category] ??
     GENERAL_POOL_BY_CATEGORY.major_news;
-  return pickFromPool(
-    fallbackPool,
-    article.id || article.title,
-    options?.avoidPhotoId,
-  );
+  return pickFromPool(fallbackPool, article.id || article.title);
 }
 
 /**
- * Assigns photos for an ordered list of articles so adjacent cards avoid
- * repeating the exact same generic/league fallback photo.
+ * Pure deterministic map helper delegating 100% to `resolveArticlePhoto(article)`
+ * with zero position-dependent overrides, ensuring identical photos across all surfaces.
  */
 export function assignArticlePhotos<T extends ArticlePhotoInput>(
   articles: readonly T[],
 ): Map<string, NewsPhotoEntry> {
   const assigned = new Map<string, NewsPhotoEntry>();
-  let prevPhotoId: string | undefined;
   for (const article of articles) {
-    const photo = resolveArticlePhoto(article, { avoidPhotoId: prevPhotoId });
-    assigned.set(article.id, photo);
-    prevPhotoId = photo.id;
+    assigned.set(article.id, resolveArticlePhoto(article));
   }
   return assigned;
 }
 
 export function formatPhotoAttributionZh(photo: NewsPhotoEntry): string {
   return `照片來源：${photo.artist}（${photo.licenseName}，Wikimedia Commons）`;
+}
+
+export function formatShortPhotoCreditZh(photo: NewsPhotoEntry): string {
+  return `攝影：${photo.artist}（${photo.licenseName}）`;
 }
