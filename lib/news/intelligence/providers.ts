@@ -531,11 +531,11 @@ function decodeXmlEntities(input: string): string {
     .replace(/&mdash;/gi, "—")
     .replace(/&ndash;/gi, "–")
     .replace(/&hellip;/gi, "…")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
       const cp = parseInt(hex, 16);
       return Number.isFinite(cp) && cp >= 0x20 && cp <= 0x10ffff
@@ -551,11 +551,78 @@ function decodeXmlEntities(input: string): string {
 }
 
 const MAX_RSS_FIELD_CHARS = 32_768;
+const MAX_RSS_BLOCKS = 250;
+
+/**
+ * Pure ASCII-only lowercase conversion (charCode 65..90 -> 97..122).
+ * Guarantees `toAsciiLower(s).length === s.length` so UTF-16 slice indices
+ * never drift on Unicode case-expanding characters like `İ` (U+0130).
+ */
+function toAsciiLower(input: string): string {
+  let out = "";
+  let chunkStart = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      if (i > chunkStart) {
+        out += input.slice(chunkStart, i);
+      }
+      out += String.fromCharCode(code + 32);
+      chunkStart = i + 1;
+    }
+  }
+  if (chunkStart === 0) return input;
+  if (chunkStart < input.length) {
+    out += input.slice(chunkStart);
+  }
+  return out;
+}
+
+function isXmlTagBoundary(ch: string | undefined): boolean {
+  return (
+    ch === ">" ||
+    ch === "/" ||
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r"
+  );
+}
+
+function findClosingTagRange(
+  lower: string,
+  closePrefix: string,
+  fromIndex: number,
+): { start: number; after: number } | null {
+  let searchFrom = fromIndex;
+  while (searchFrom < lower.length) {
+    const idx = lower.indexOf(closePrefix, searchFrom);
+    if (idx === -1) return null;
+    const afterName = idx + closePrefix.length;
+    const nextCh = lower[afterName];
+    if (nextCh === ">") {
+      return { start: idx, after: afterName + 1 };
+    }
+    if (
+      nextCh === " " ||
+      nextCh === "\t" ||
+      nextCh === "\n" ||
+      nextCh === "\r"
+    ) {
+      const gt = lower.indexOf(">", afterName + 1);
+      if (gt === -1) return null;
+      return { start: idx, after: gt + 1 };
+    }
+    searchFrom = afterName;
+  }
+  return null;
+}
 
 function stripTagBlockLinear(text: string, tagName: string): string {
-  const lower = text.toLowerCase();
-  const openPrefix = `<${tagName}`;
-  const closeToken = `</${tagName}>`;
+  const lower = toAsciiLower(text);
+  const lowerTag = toAsciiLower(tagName);
+  const openPrefix = `<${lowerTag}`;
+  const closePrefix = `</${lowerTag}`;
   const parts: string[] = [];
   let pos = 0;
   while (pos < text.length) {
@@ -565,26 +632,22 @@ function stripTagBlockLinear(text: string, tagName: string): string {
       break;
     }
     const nextChar = lower[start + openPrefix.length];
-    const isBoundary =
-      nextChar === undefined ||
-      nextChar === ">" ||
-      nextChar === "/" ||
-      nextChar === " " ||
-      nextChar === "\t" ||
-      nextChar === "\n" ||
-      nextChar === "\r";
-    if (!isBoundary) {
+    if (nextChar !== undefined && !isXmlTagBoundary(nextChar)) {
       parts.push(text.slice(pos, start + openPrefix.length));
       pos = start + openPrefix.length;
       continue;
     }
     if (start > pos) parts.push(text.slice(pos, start));
     parts.push(" ");
-    const end = lower.indexOf(closeToken, start + openPrefix.length);
-    if (end === -1) {
+    const closeRange = findClosingTagRange(
+      lower,
+      closePrefix,
+      start + openPrefix.length,
+    );
+    if (!closeRange) {
       break;
     }
-    pos = end + closeToken.length;
+    pos = closeRange.after;
   }
   return parts.join("");
 }
@@ -613,10 +676,9 @@ function stripAngleBracketTagsLinear(text: string): string {
 }
 
 /**
- * Strict O(n) linear-time XML/HTML tag stripper with per-field size cap (32,768 chars)
- * and bounded multi-layer entity decode loop (max 3 passes) to prevent ReDoS
- * backtracking on malformed inputs (e.g. 16,000+ unclosed `&lt;`) while removing
- * double/triple-encoded script/HTML tags cleanly.
+ * Strict O(n) linear-time XML/HTML tag stripper with per-field size cap (32,768 chars),
+ * equal-length ASCII tag scanning, and bounded multi-layer decode-then-strip loop
+ * (max 3 passes). Never decodes entities again after the loop ends.
  */
 export function stripXmlTags(input: string): string {
   if (!input) return "";
@@ -635,10 +697,106 @@ export function stripXmlTags(input: string): string {
     if (current === prev) break;
   }
 
-  return decodeXmlEntities(current)
+  return current
+    .replace(/[<>]/g, " ")
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/**
+ * Strict O(n) single-pass linear cursor scanner extracting inner XML blocks for
+ * `<tagName ...>...</tagName>` without backtracking regexes.
+ *
+ * Anti-quadratic guarantee: if an opening tag has no closing `>` or no matching
+ * `</tagName>` exists ahead, the loop immediately `break`s.
+ */
+function extractTagBlocksLinear(
+  xml: string,
+  tagName: string,
+  maxBlocks = MAX_RSS_BLOCKS,
+  preLowered?: string,
+): string[] {
+  if (!xml || !tagName || maxBlocks <= 0) return [];
+  const lower = preLowered ?? toAsciiLower(xml);
+  const lowerTag = toAsciiLower(tagName);
+  const openPrefix = `<${lowerTag}`;
+  const closePrefix = `</${lowerTag}`;
+  const blocks: string[] = [];
+  let cursor = 0;
+
+  while (cursor < lower.length && blocks.length < maxBlocks) {
+    const openStart = lower.indexOf(openPrefix, cursor);
+    if (openStart === -1) break;
+
+    const afterOpenName = openStart + openPrefix.length;
+    if (!isXmlTagBoundary(lower[afterOpenName])) {
+      cursor = afterOpenName;
+      continue;
+    }
+
+    const openEnd = lower.indexOf(">", afterOpenName);
+    if (openEnd === -1) break;
+
+    if (lower[openEnd - 1] === "/") {
+      cursor = openEnd + 1;
+      continue;
+    }
+
+    const closeRange = findClosingTagRange(lower, closePrefix, openEnd + 1);
+    if (!closeRange) {
+      break;
+    }
+
+    blocks.push(xml.slice(openEnd + 1, closeRange.start));
+    cursor = closeRange.after;
+  }
+
+  return blocks;
+}
+
+function extractAtomLinkHrefLinear(block: string, lowerBlock: string): string {
+  const openPrefix = "<link";
+  let cursor = 0;
+  while (cursor < lowerBlock.length) {
+    const openStart = lowerBlock.indexOf(openPrefix, cursor);
+    if (openStart === -1) break;
+    const afterName = openStart + openPrefix.length;
+    if (!isXmlTagBoundary(lowerBlock[afterName])) {
+      cursor = afterName;
+      continue;
+    }
+    const openEnd = lowerBlock.indexOf(">", afterName);
+    if (openEnd === -1) break;
+
+    const tagSliceLower = lowerBlock.slice(afterName, openEnd);
+    let attrPos = 0;
+    while (attrPos < tagSliceLower.length) {
+      const hrefIdx = tagSliceLower.indexOf("href=", attrPos);
+      if (hrefIdx === -1) break;
+      const beforeHref = hrefIdx > 0 ? tagSliceLower[hrefIdx - 1] : " ";
+      if (
+        beforeHref !== " " &&
+        beforeHref !== "\t" &&
+        beforeHref !== "\n" &&
+        beforeHref !== "\r"
+      ) {
+        attrPos = hrefIdx + 5;
+        continue;
+      }
+      const quoteChar = tagSliceLower[hrefIdx + 5];
+      if (quoteChar === '"' || quoteChar === "'") {
+        const valStart = afterName + hrefIdx + 6;
+        const valEnd = block.indexOf(quoteChar, valStart);
+        if (valEnd !== -1 && valEnd < openEnd) {
+          return block.slice(valStart, valEnd);
+        }
+      }
+      break;
+    }
+    cursor = openEnd + 1;
+  }
+  return "";
 }
 
 function combineFeedDescription(
@@ -667,23 +825,27 @@ export type ParsedFeedItem = {
 };
 
 /**
- * Lightweight, zero-dependency, XXE-safe RSS 2.0 & Atom 1.0 feed parser.
+ * Lightweight, zero-dependency, XXE-safe, strict O(n) RSS 2.0 & Atom 1.0 feed parser.
  */
 export function parseSafeRssItems(xml: string): ParsedFeedItem[] {
   if (!xml || /<!ENTITY\b/i.test(xml)) {
     throw new Error("rss_xxe_rejected");
   }
   const items: ParsedFeedItem[] = [];
+  const lowerXml = toAsciiLower(xml);
 
   // 1. RSS 2.0 <item>
-  const rssMatches = xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi);
-  for (const match of rssMatches) {
-    const block = match[1];
+  const rssBlocks = extractTagBlocksLinear(
+    xml,
+    "item",
+    MAX_RSS_BLOCKS,
+    lowerXml,
+  );
+  for (const block of rssBlocks) {
+    const lowerBlock = toAsciiLower(block);
     const pick = (tag: string) => {
-      const m = block.match(
-        new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"),
-      );
-      return m ? stripXmlTags(m[1]) : "";
+      const found = extractTagBlocksLinear(block, tag, 1, lowerBlock);
+      return found.length > 0 ? stripXmlTags(found[0]) : "";
     };
     const title = pick("title");
     const link = pick("link");
@@ -700,17 +862,19 @@ export function parseSafeRssItems(xml: string): ParsedFeedItem[] {
 
   // 2. Atom 1.0 <entry>
   if (items.length === 0) {
-    const atomMatches = xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi);
-    for (const match of atomMatches) {
-      const block = match[1];
+    const atomBlocks = extractTagBlocksLinear(
+      xml,
+      "entry",
+      MAX_RSS_BLOCKS,
+      lowerXml,
+    );
+    for (const block of atomBlocks) {
+      const lowerBlock = toAsciiLower(block);
       const pick = (tag: string) => {
-        const m = block.match(
-          new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"),
-        );
-        return m ? stripXmlTags(m[1]) : "";
+        const found = extractTagBlocksLinear(block, tag, 1, lowerBlock);
+        return found.length > 0 ? stripXmlTags(found[0]) : "";
       };
-      const linkAttr =
-        block.match(/<link\b[^>]*\bhref=["']([^"']+)["'][^>]*>/i)?.[1] ?? "";
+      const linkAttr = extractAtomLinkHrefLinear(block, lowerBlock);
       const link = decodeXmlEntities(linkAttr).trim();
       const title = pick("title");
       const guid = pick("id") || link;

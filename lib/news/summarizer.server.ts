@@ -446,14 +446,6 @@ export async function readBoundedResponseText(
   }
 }
 
-type GeminiGenerateContentResponse = {
-  candidates?: Array<{
-    content?: {
-      parts?: Array<{ text?: string }>;
-    };
-  }>;
-};
-
 /**
  * Calls Gemini `generateContent` with structured JSON output (`responseMimeType: "application/json"`)
  * to generate a grounded Taiwan zh-TW news summary from engine-verified publishable observations.
@@ -600,26 +592,99 @@ export async function summarizeNewsEventWithGemini(
     clearTimeout(timer);
   }
 
-  let parsedEnvelope: GeminiGenerateContentResponse;
+  let candidateText = "";
   try {
-    parsedEnvelope = JSON.parse(bodyText) as GeminiGenerateContentResponse;
+    const parsedEnvelope: unknown = JSON.parse(bodyText);
+    if (
+      parsedEnvelope === null ||
+      typeof parsedEnvelope !== "object" ||
+      Array.isArray(parsedEnvelope)
+    ) {
+      return {
+        ok: false,
+        error: "summarizer_invalid_envelope",
+        errorCode: "gemini_invalid_output",
+        httpStatus: response.status,
+      };
+    }
+
+    const candidates = (parsedEnvelope as Record<string, unknown>).candidates;
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+      return {
+        ok: false,
+        error: "summarizer_invalid_candidates",
+        errorCode: "gemini_invalid_output",
+        httpStatus: response.status,
+      };
+    }
+
+    const firstCandidate = candidates[0];
+    if (
+      firstCandidate === null ||
+      typeof firstCandidate !== "object" ||
+      Array.isArray(firstCandidate)
+    ) {
+      return {
+        ok: false,
+        error: "summarizer_invalid_candidate_entry",
+        errorCode: "gemini_invalid_output",
+        httpStatus: response.status,
+      };
+    }
+
+    const content = (firstCandidate as Record<string, unknown>).content;
+    if (
+      content === null ||
+      typeof content !== "object" ||
+      Array.isArray(content)
+    ) {
+      return {
+        ok: false,
+        error: "summarizer_invalid_content",
+        errorCode: "gemini_invalid_output",
+        httpStatus: response.status,
+      };
+    }
+
+    const parts = (content as Record<string, unknown>).parts;
+    if (!Array.isArray(parts) || parts.length === 0) {
+      return {
+        ok: false,
+        error: "summarizer_invalid_parts",
+        errorCode: "gemini_invalid_output",
+        httpStatus: response.status,
+      };
+    }
+
+    const textSegments: string[] = [];
+    for (const part of parts) {
+      if (part === null || typeof part !== "object" || Array.isArray(part)) {
+        return {
+          ok: false,
+          error: "summarizer_invalid_part_entry",
+          errorCode: "gemini_invalid_output",
+          httpStatus: response.status,
+        };
+      }
+      const partText = (part as Record<string, unknown>).text;
+      if (typeof partText === "string" && partText.length > 0) {
+        textSegments.push(partText);
+      }
+    }
+
+    candidateText = textSegments.join("\n").trim();
+    if (!candidateText) {
+      return {
+        ok: false,
+        error: "summarizer_empty_output",
+        errorCode: "gemini_invalid_output",
+        httpStatus: response.status,
+      };
+    }
   } catch {
     return {
       ok: false,
       error: "summarizer_invalid_envelope_json",
-      errorCode: "gemini_invalid_output",
-      httpStatus: response.status,
-    };
-  }
-
-  const candidateText = (parsedEnvelope?.candidates?.[0]?.content?.parts ?? [])
-    .map((p) => (typeof p.text === "string" ? p.text : ""))
-    .join("\n")
-    .trim();
-  if (!candidateText) {
-    return {
-      ok: false,
-      error: "summarizer_empty_output",
       errorCode: "gemini_invalid_output",
       httpStatus: response.status,
     };
@@ -637,12 +702,22 @@ export async function summarizeNewsEventWithGemini(
     };
   }
 
-  const validated = validateAndNormalizeAiSummary(parsedPayload, {
-    sourceFingerprint,
-    model,
-    generatedAt: new Date(options.nowMs ?? Date.now()).toISOString(),
-    credibilityGrade: input.credibilityGrade,
-  });
+  let validated: ReturnType<typeof validateAndNormalizeAiSummary>;
+  try {
+    validated = validateAndNormalizeAiSummary(parsedPayload, {
+      sourceFingerprint,
+      model,
+      generatedAt: new Date(options.nowMs ?? Date.now()).toISOString(),
+      credibilityGrade: input.credibilityGrade,
+    });
+  } catch {
+    return {
+      ok: false,
+      error: "summarizer_validation_exception",
+      errorCode: "gemini_invalid_output",
+      httpStatus: response.status,
+    };
+  }
   if (!validated.ok) {
     return {
       ok: false,

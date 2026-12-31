@@ -1373,3 +1373,169 @@ test("P1-05 & P2-02 & P2-03: Linear O(n) stripXmlTags, streaming byte-bounded Ge
     "官方宣布",
   );
 });
+
+test("P1-04-R1: Malformed Gemini JSON envelopes never throw TypeError or HTTP 500; always return controlled gemini_invalid_output and fail runner", async (t) => {
+  const persistDir = await mkdtemp(path.resolve(".test-results", "p1-04-r1-"));
+  const pipelineSvc = await localService("lib/news/intelligence/pipeline.server.ts");
+
+  const malformedEnvelopes = [
+    ["parts_object", { candidates: [{ content: { parts: { text: "x" } } }] }],
+    ["parts_null_item", { candidates: [{ content: { parts: [null] } }] }],
+    ["candidates_string", { candidates: "not-an-array" }],
+    ["candidates_null_item", { candidates: [null] }],
+  ];
+
+  let activePayload = malformedEnvelopes[0][1];
+  const mockOutbound = async (request) => {
+    const url = new URL(request.url);
+    if (url.hostname === "www.bbc.com") {
+      return new Response(SAMPLE_BBC_RSS, {
+        status: 200,
+        headers: { "content-type": "application/rss+xml" },
+      });
+    }
+    if (url.hostname === "generativelanguage.googleapis.com") {
+      return new Response(JSON.stringify(activePayload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  const app = await site(
+    {
+      ...admin,
+      MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
+      MVP_RELEASE_MODE: "v1.2-news",
+      MVP_NEWS_READ: "multi-source",
+      MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "off",
+      MVP_NEWS_INTEL_INGEST: "enabled",
+      MVP_NEWS_AI_SUMMARIZER: "enabled",
+      NEWS_SIDECAR_TOKEN: SIDECAR_TOKEN,
+      GEMINI_API_KEY: GEMINI_KEY,
+      REL_GEMINI_DAY_LIMIT: "20",
+      REL_GEMINI_RPM: "10",
+    },
+    "dist",
+    persistDir,
+    mockOutbound,
+  );
+  t.after(async () => {
+    await app.close();
+    await rm(persistDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  await migrate(app.db);
+  await activateRssSources(pipelineSvc, app.db);
+
+  const bbcJobPayload = {
+    jobs: [
+      {
+        sourceId: "bbc-sport-rss",
+        request: {
+          sourceId: "bbc-sport-rss",
+          feedUrl: "https://www.bbc.com/sport/football/rss.xml",
+        },
+      },
+    ],
+  };
+
+  for (const [label, envelope] of malformedEnvelopes) {
+    activePayload = envelope;
+    const res = await app.dispatch(origin + "/api/internal/news-intel/ingest", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${SIDECAR_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(bbcJobPayload),
+    });
+    assert.equal(
+      res.status,
+      200,
+      `P1-04-R1 (${label}): must return controlled HTTP 200 JSON, never unhandled HTTP 500`,
+    );
+    const body = await res.json();
+    assert.equal(body.summarizerFailedCount, 1, `P1-04-R1 (${label}): summarizerFailedCount`);
+    assert.deepEqual(
+      body.summarizerErrorCodes,
+      ["gemini_invalid_output"],
+      `P1-04-R1 (${label}): summarizerErrorCodes`,
+    );
+
+    const verdict = evaluateNewsSyncResponse({
+      status: res.status,
+      body,
+      requestedCount: 1,
+    });
+    assert.equal(verdict.passed, false, `P1-04-R1 (${label}): runner must fail closed`);
+    assert.ok(verdict.summary.reasons.includes("gemini_invalid_output"));
+  }
+});
+
+test("P1-05-R1: Strict O(n) unclosed RSS/Atom parsing, Unicode İ index parity, and sealed multi-layer numeric entity stripping", () => {
+  // 1. 8,000 unclosed <item> and <entry> tags complete linearly (< 100ms) and return []
+  const unclosedItems = "<rss><channel>" + "<item>".repeat(8_000);
+  const tItemStart = Date.now();
+  const parsedItems = providersMod.parseSafeRssItems(unclosedItems);
+  const itemElapsedMs = Date.now() - tItemStart;
+  assert.deepEqual(parsedItems, []);
+  assert.ok(
+    itemElapsedMs < 100,
+    `P1-05-R1: 8,000 unclosed <item> must parse in <100ms, got ${itemElapsedMs}ms`,
+  );
+
+  const unclosedEntries = "<feed>" + "<entry>".repeat(8_000);
+  const tEntryStart = Date.now();
+  const parsedEntries = providersMod.parseSafeRssItems(unclosedEntries);
+  const entryElapsedMs = Date.now() - tEntryStart;
+  assert.deepEqual(parsedEntries, []);
+  assert.ok(
+    entryElapsedMs < 100,
+    `P1-05-R1: 8,000 unclosed <entry> must parse in <100ms, got ${entryElapsedMs}ms`,
+  );
+
+  // Verify valid Atom <entry> parsing remains intact with linear cursor scanner
+  const validAtom = `<?xml version="1.0" encoding="utf-8"?>
+  <feed xmlns="http://www.w3.org/2005/Atom">
+    <entry>
+      <id>atom-1</id>
+      <title>Arsenal confirm squad update</title>
+      <link rel="alternate" href="https://www.theguardian.com/football/2026/dec/30/arsenal-update" />
+      <updated>2026-12-30T10:00:00Z</updated>
+      <summary>Arsenal confirm injury news ahead of weekend fixture.</summary>
+    </entry>
+  </feed>`;
+  const atomItems = providersMod.parseSafeRssItems(validAtom);
+  assert.equal(atomItems.length, 1);
+  assert.equal(atomItems[0].title, "Arsenal confirm squad update");
+  assert.equal(
+    atomItems[0].link,
+    "https://www.theguardian.com/football/2026/dec/30/arsenal-update",
+  );
+
+  // 2. Unicode case-expanding İ (U+0130) must NOT drift indices in stripTagBlockLinear
+  const unicodeInput = "İ".repeat(32) + "<script>alert(1)</script>安全標題";
+  const cleanedUnicode = providersMod.stripXmlTags(unicodeInput);
+  assert.doesNotMatch(cleanedUnicode, /alert|<script|<\/script>|<|>/i);
+  assert.match(cleanedUnicode, /安全標題/);
+
+  // 3. Multi-layer numeric entity encoding + extreme >3-layer encoding never leak <script>
+  const numericEncodedCases = [
+    "&amp;#60;script&amp;#62;alert(1)&amp;#60;/script&amp;#62;乾淨內容",
+    "&#38;#60;script&#38;#62;alert(1)&#38;#60;/script&#38;#62;乾淨內容",
+    "&amp;amp;amp;amp;lt;script&amp;amp;amp;amp;gt;alert(1)&amp;amp;amp;amp;lt;/script&amp;amp;amp;amp;gt;乾淨內容",
+  ];
+  for (const raw of numericEncodedCases) {
+    const cleaned = providersMod.stripXmlTags(raw);
+    assert.doesNotMatch(
+      cleaned,
+      /<script|<\/script>|<|>/i,
+      `P1-05-R1: residual tag syntax leaked for input=${raw} -> ${cleaned}`,
+    );
+    assert.match(cleaned, /乾淨內容/);
+  }
+});
