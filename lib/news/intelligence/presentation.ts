@@ -3,6 +3,8 @@ import type { PublicNewsArticle, PublicNewsSource } from "../public.server";
 import {
   CREDIBILITY_GRADE_LABELS_ZH,
   evaluatePublicContentQuality,
+  normalizeTimelineForCategory,
+  resolveTimelineStageLabelZh,
   TIMELINE_STAGE_LABELS_ZH,
 } from "./engine";
 import {
@@ -150,8 +152,16 @@ export type ArticleIntelligenceSummary = {
  */
 export function articleIntelligenceFromEvent(
   event: AggregatedNewsEvent,
+  options?: { effectiveCategory?: PublicNewsArticle["category"] },
 ): ArticleIntelligenceSummary {
   const { credibility } = event;
+  const effectiveCategory = options?.effectiveCategory ?? event.category;
+  const normalizedTimeline = normalizeTimelineForCategory(
+    event.timeline,
+    effectiveCategory,
+    event.originalSources,
+    event.publicObservations,
+  );
   const sourceCountBadgeZh =
     credibility.independentSourceCount <= 1
       ? "1 個獨立來源"
@@ -174,7 +184,7 @@ export function articleIntelligenceFromEvent(
     hasOfficialConfirmation: credibility.hasOfficialConfirmation,
     explanationZh: credibility.explanationZh,
     cautionZh: credibility.cautionZh,
-    timeline: event.timeline.map((step) => ({
+    timeline: normalizedTimeline.map((step) => ({
       at: step.publishedAt,
       labelZh: step.stageLabelZh,
       sourceName: step.sourceDisplayName,
@@ -228,6 +238,34 @@ export function formatMediaDisplayName(source: PublicNewsSource): string {
     }
     if (host === "fifa.com" || host.endsWith(".fifa.com")) {
       return "FIFA 官方";
+    }
+    if (host === "skysports.com" || host.endsWith(".skysports.com")) {
+      return "Sky Sports 天空體育";
+    }
+    if (
+      host === "espn.com" ||
+      host.endsWith(".espn.com") ||
+      host === "espn.co.uk" ||
+      host.endsWith(".espn.co.uk")
+    ) {
+      return "ESPN FC";
+    }
+    if (host === "cbssports.com" || host.endsWith(".cbssports.com")) {
+      return "CBS Sports";
+    }
+    if (
+      host === "marca.com" ||
+      host.endsWith(".marca.com") ||
+      host === "uecdn.es" ||
+      host.endsWith(".uecdn.es")
+    ) {
+      return "Marca 馬卡報";
+    }
+    if (
+      host === "football-italia.net" ||
+      host.endsWith(".football-italia.net")
+    ) {
+      return "Football Italia";
     }
   } catch {
     // fall through
@@ -317,25 +355,32 @@ export function assessPublishedArticleIntelligence(
       "本則消息尚未獲得球會官方或獨立一線媒體確認，進度與結果仍可能變動，請勿視為最終定案。";
   }
 
-  const stageLabel =
-    status && status in TIMELINE_STAGE_LABELS_ZH
-      ? status === "official" && !tiers.has("official")
-        ? "來源稱已官宣"
-        : TIMELINE_STAGE_LABELS_ZH[status as keyof typeof TIMELINE_STAGE_LABELS_ZH]
-      : article.category === "transfer"
-        ? "轉會動態"
-        : article.category === "personnel"
-          ? "人事異動"
-          : "重大新聞";
-
   const timeline = [...sources]
     .sort((a, b) => a.published_at.localeCompare(b.published_at))
-    .map((src) => ({
-      at: src.published_at,
-      labelZh: stageLabel,
-      sourceName: src.name,
-      permalink: src.permalink,
-    }));
+    .map((src) => {
+      const srcTier = inferSourceTier(src);
+      const labelZh =
+        article.category === "transfer" && status && status in TIMELINE_STAGE_LABELS_ZH
+          ? status === "official" && srcTier !== "official"
+            ? "來源稱已官宣"
+            : TIMELINE_STAGE_LABELS_ZH[status as keyof typeof TIMELINE_STAGE_LABELS_ZH]
+          : article.category === "transfer"
+            ? "轉會動態"
+            : resolveTimelineStageLabelZh({
+                category: article.category,
+                stage: "rumour",
+                stance: "report",
+                reliabilityTier: srcTier,
+                headline: src.headline ?? article.title,
+                excerpt: article.summary,
+              });
+      return {
+        at: src.published_at,
+        labelZh,
+        sourceName: src.name,
+        permalink: src.permalink,
+      };
+    });
 
   const conservativeTier = mapGradeToConservativeTier(grade);
   return {

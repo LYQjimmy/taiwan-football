@@ -705,7 +705,7 @@ test("P1-01: Unified fail-closed MVP_NEWS_AI_MODEL validation across production-
   // Valid default (undefined) & valid custom model
   assert.deepEqual(summarizerMod.resolveNewsAiModel({}), {
     ok: true,
-    model: "gemini-2.5-flash",
+    model: "gemini-3.5-flash-lite",
   });
   assert.deepEqual(
     summarizerMod.resolveNewsAiModel({ MVP_NEWS_AI_MODEL: "gemini-2.5-pro" }),

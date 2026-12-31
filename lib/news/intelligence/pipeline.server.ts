@@ -14,7 +14,12 @@ import {
   computeSummarySourceFingerprint,
   enforceConservativeStageLabel,
   evaluatePublicContentQuality,
+  normalizeTimelineForCategory,
 } from "./engine";
+import {
+  extractCrossSourceClusterSignature,
+  rankTopicsByHotness,
+} from "./hotness";
 import { NewsProviderRouter } from "./providers";
 import {
   DEFAULT_SOURCE_REGISTRY,
@@ -413,6 +418,7 @@ export type TopicSummaryOutcome =
 export type RecomputeTopicOptions = {
   env?: Record<string, string | undefined>;
   fetchFn?: typeof fetch;
+  retry5xxDelayMs?: number;
   summarizerBudget?: {
     remaining: number;
     quotaHalted: boolean;
@@ -655,6 +661,7 @@ export async function recomputeTopicIntelligence(
               env: options.env,
               fetchFn: options.fetchFn,
               nowMs,
+              retry5xxDelayMs: options.retry5xxDelayMs,
             },
           );
           if (sumRes.ok) {
@@ -668,6 +675,11 @@ export async function recomputeTopicIntelligence(
             summaryOutcome = "failed";
             summaryErrorCode = sumRes.errorCode;
           }
+        } else if (slot.reason === "model_rpm_exhausted") {
+          // Smooth RPM deferral: per-minute ceiling reached while daily quota & pause are healthy.
+          // Defer cleanly to pending_summary rather than marking the run as failed.
+          if (budget) budget.remaining = 0;
+          summaryOutcome = "pending_summary";
         } else {
           if (
             budget &&
@@ -685,15 +697,23 @@ export async function recomputeTopicIntelligence(
 
   const finalTitle = aiSummary ? aiSummary.titleZh : aggregated.titleZh;
   const finalSummary = aiSummary ? aiSummary.summaryZh : aggregated.summaryZh;
+  const finalBodyParagraphs = aiSummary?.bodyParagraphsZh;
   const finalBody = aiSummary ? aiSummary.bodyZh : null;
   const finalCategory = aiSummary ? aiSummary.category : aggregated.category;
+  const finalTimeline = normalizeTimelineForCategory(
+    aggregated.timeline,
+    finalCategory,
+    aggregated.originalSources,
+    aggregated.publicObservations,
+  );
   const finalStageLabelZh = aiSummary
     ? enforceConservativeStageLabel(
         aiSummary.stageLabelZh,
         aggregated.credibility.grade,
         finalCategory,
       )
-    : aggregated.latestStageLabelZh;
+    : finalTimeline[finalTimeline.length - 1]?.stageLabelZh ??
+      aggregated.latestStageLabelZh;
   const finalPlayers = aiSummary
     ? normalizeTaiwanEntities(
         [...aiSummary.involvedPlayersZh, ...aggregated.players],
@@ -714,8 +734,11 @@ export async function recomputeTopicIntelligence(
     titleZh: finalTitle,
     summaryZh: finalSummary,
     bulletPointsZh: aiSummary?.bulletPointsZh,
+    bodyParagraphsZh: finalBodyParagraphs,
     bodyZh: finalBody,
     stageLabelZh: finalStageLabelZh,
+    latestStageLabelZh: finalStageLabelZh,
+    timeline: finalTimeline,
     aiSummarized: Boolean(aiSummary),
     qualityGatePassed: finalQuality.ok,
     qualityReasons: finalQuality.reasons,
@@ -986,6 +1009,7 @@ export async function ingestMultiSourceObservations(
     nowMs?: number;
     env?: Record<string, string | undefined>;
     fetchFn?: typeof fetch;
+    retry5xxDelayMs?: number;
   } = {},
 ): Promise<{
   persistedObservationIds: string[];
@@ -1012,6 +1036,14 @@ export async function ingestMultiSourceObservations(
   const persistedObservationIds: string[] = [];
   const rejected: Array<{ observationId: string; sourceId: string; reason: string }> = [];
   const touchedTopics = new Set<string>();
+
+  type ValidatedIngestItem = {
+    obs: RawNewsObservation;
+    entry: SourceRegistryEntry;
+    baseTopicKey: string;
+    clusterSignature: string | null;
+  };
+  const acceptedItems: ValidatedIngestItem[] = [];
 
   for (const obs of observations) {
     if (
@@ -1063,7 +1095,92 @@ export async function ingestMultiSourceObservations(
       continue;
     }
 
-    const topicKey = normalizeTopicKey(obs.eventTopicKey);
+    acceptedItems.push({
+      obs,
+      entry,
+      baseTopicKey: normalizeTopicKey(obs.eventTopicKey),
+      clusterSignature: extractCrossSourceClusterSignature(obs),
+    });
+  }
+
+  // Cross-source same-day event aggregation:
+  // When >= 2 independent sources report on the same (UTC day, major club, player/manager)
+  // with different raw URL slugs (e.g. BBC random ID vs Guardian slug vs Sky Sports ID),
+  // unify them under a shared canonical cluster key so they aggregate into a multi-source event.
+  const sigSourcesInBatch = new Map<string, Set<string>>();
+  const sigTopicKeysInBatch = new Map<string, Set<string>>();
+  for (const item of acceptedItems) {
+    if (!item.clusterSignature) continue;
+    const srcSet = sigSourcesInBatch.get(item.clusterSignature) ?? new Set<string>();
+    srcSet.add(item.entry.sourceId);
+    sigSourcesInBatch.set(item.clusterSignature, srcSet);
+    const tkSet = sigTopicKeysInBatch.get(item.clusterSignature) ?? new Set<string>();
+    tkSet.add(item.baseTopicKey);
+    sigTopicKeysInBatch.set(item.clusterSignature, tkSet);
+  }
+
+  // Also check existing same-day active observations from other sources in D1
+  const existingSigToTopicKey = new Map<string, { topicKey: string; sourceIds: Set<string> }>();
+  const batchSigs = [...sigSourcesInBatch.keys()];
+  if (batchSigs.length > 0) {
+    const existingRes = await db
+      .prepare(
+        `SELECT event_topic_key, source_id, headline, excerpt, published_at, clubs_json, players_json
+         FROM news_intel_observations
+         WHERE withdrawn_at IS NULL AND revoked_at IS NULL
+         ORDER BY published_at DESC
+         LIMIT 200`,
+      )
+      .all<{
+        event_topic_key: string;
+        source_id: string;
+        headline: string;
+        excerpt: string;
+        published_at: string;
+        clubs_json: string;
+        players_json: string;
+      }>();
+    for (const row of existingRes.results ?? []) {
+      const sig = extractCrossSourceClusterSignature({
+        headline: row.headline,
+        excerpt: row.excerpt,
+        publishedAt: row.published_at,
+        clubs: safeJsonParse<string[]>(row.clubs_json, []),
+        players: safeJsonParse<string[]>(row.players_json, []),
+      });
+      if (!sig) continue;
+      const rec = existingSigToTopicKey.get(sig);
+      if (!rec) {
+        existingSigToTopicKey.set(sig, {
+          topicKey: row.event_topic_key,
+          sourceIds: new Set([row.source_id]),
+        });
+      } else {
+        rec.sourceIds.add(row.source_id);
+      }
+    }
+  }
+
+  for (const item of acceptedItems) {
+    const { obs, entry } = item;
+    let topicKey = item.baseTopicKey;
+    if (item.clusterSignature) {
+      const batchSources = sigSourcesInBatch.get(item.clusterSignature);
+      const batchTopicKeys = sigTopicKeysInBatch.get(item.clusterSignature);
+      const existingRec = existingSigToTopicKey.get(item.clusterSignature);
+      const hasOtherBatchSource = (batchSources?.size ?? 0) >= 2;
+      const hasDistinctTopicKeysInBatch = (batchTopicKeys?.size ?? 0) >= 2;
+      const hasOtherExistingSource =
+        existingRec !== undefined &&
+        ([...existingRec.sourceIds].some((s) => s !== entry.sourceId));
+
+      if (hasOtherExistingSource && existingRec) {
+        topicKey = existingRec.topicKey;
+      } else if (hasOtherBatchSource && hasDistinctTopicKeysInBatch) {
+        topicKey = normalizeTopicKey(item.clusterSignature);
+      }
+    }
+
     const contentHash = await sha256Hex(
       JSON.stringify({
         headline: obs.headline,
@@ -1084,6 +1201,7 @@ export async function ingestMultiSourceObservations(
           revision_number, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
         ON CONFLICT(observation_id) DO UPDATE SET
+          event_topic_key = excluded.event_topic_key,
           headline = excluded.headline,
           excerpt = excluded.excerpt,
           content_hash = excluded.content_hash,
@@ -1132,8 +1250,84 @@ export async function ingestMultiSourceObservations(
     touchedTopics.add(topicKey);
   }
 
+  // Rank touched topics by Taiwan fan hotness score BEFORE consuming limited Gemini RPM slots
+  const topicEntriesForRanking: Array<{
+    topicKey: string;
+    observations: Array<{
+      sourceId: string;
+      providerKind: NewsProviderKind;
+      headline: string;
+      excerpt: string;
+      publishedAt: string;
+      category: RawNewsObservation["category"];
+      clubs: string[];
+      players: string[];
+      competitions: string[];
+    }>;
+  }> = [];
+  for (const topicKey of touchedTopics) {
+    const obsRes = await db
+      .prepare(
+        `SELECT source_id, provider_kind, headline, excerpt, published_at,
+                category, clubs_json, players_json, competitions_json
+         FROM news_intel_observations
+         WHERE event_topic_key = ?
+           AND withdrawn_at IS NULL
+           AND revoked_at IS NULL`,
+      )
+      .bind(topicKey)
+      .all<{
+        source_id: string;
+        provider_kind: NewsProviderKind;
+        headline: string;
+        excerpt: string;
+        published_at: string;
+        category: RawNewsObservation["category"];
+        clubs_json: string;
+        players_json: string;
+        competitions_json: string;
+      }>();
+    topicEntriesForRanking.push({
+      topicKey,
+      observations: (obsRes.results ?? []).map((r) => ({
+        sourceId: r.source_id,
+        providerKind: r.provider_kind,
+        headline: r.headline,
+        excerpt: r.excerpt,
+        publishedAt: r.published_at,
+        category: r.category,
+        clubs: safeJsonParse<string[]>(r.clubs_json, []),
+        players: safeJsonParse<string[]>(r.players_json, []),
+        competitions: safeJsonParse<string[]>(r.competitions_json, []),
+      })),
+    });
+  }
+
+  const rankedTopics = rankTopicsByHotness(topicEntriesForRanking, nowMs).map(
+    (item) => item.topicKey,
+  );
+
+  // Smooth RPM budget: cap this run's AI summarization budget to min(maxPerIngest, availableRPM)
+  // ONLY when daily quota is healthy and Gemini is not paused.
+  // If paused or daily quota exhausted, keep budget > 0 so fail-closed path reports quota_exhausted.
+  const maxPerIngest = resolveMaxSummariesPerIngest(options.env);
+  let effectiveRemaining = maxPerIngest;
+  if (isNewsAiSummarizerEnabled(options.env)) {
+    const cfgCheck = validateSummarizerConfig(options.env);
+    if (cfgCheck.ok) {
+      const quotaStatus = await getIntelGeminiQuotaStatus(db, options.env, nowMs);
+      if (!quotaStatus.paused && quotaStatus.remaining > 0) {
+        const rpmAvailable = Math.max(
+          0,
+          quotaStatus.rpmLimit - quotaStatus.usedLastMinute,
+        );
+        effectiveRemaining = Math.min(maxPerIngest, rpmAvailable);
+      }
+    }
+  }
+
   const summarizerBudget = {
-    remaining: resolveMaxSummariesPerIngest(options.env),
+    remaining: effectiveRemaining,
     quotaHalted: false,
   };
   let summarizedCount = 0;
@@ -1143,10 +1337,11 @@ export async function ingestMultiSourceObservations(
   const summarizerErrorCodeSet = new Set<SummarizerErrorCode>();
 
   const recalculated = [];
-  for (const topicKey of touchedTopics) {
+  for (const topicKey of rankedTopics) {
     const res = await recomputeTopicIntelligence(db, topicKey, nowMs, {
       env: options.env,
       fetchFn: options.fetchFn,
+      retry5xxDelayMs: options.retry5xxDelayMs,
       summarizerBudget,
     });
     if (res.summaryOutcome === "summarized") summarizedCount += 1;
@@ -1203,6 +1398,7 @@ export async function runMultiSourceProviderCycle(
     env?: Record<string, string | undefined>;
     nowMs?: number;
     fetchFn?: typeof fetch;
+    retry5xxDelayMs?: number;
     /** Strictly false in production Worker & scheduled entrypoints. */
     allowMockPayload?: boolean;
   },
@@ -1315,6 +1511,7 @@ export async function runMultiSourceProviderCycle(
     nowMs,
     env: options.env,
     fetchFn: options.fetchFn,
+    retry5xxDelayMs: options.retry5xxDelayMs,
   });
   return {
     providerResults,

@@ -36,6 +36,7 @@ export type PublicNewsArticle = {
   title: string;
   summary: string;
   bullet_points?: string[];
+  body_paragraphs?: string[];
   body?: string | null;
   stage_label_zh?: string | null;
   ai_summarized?: boolean;
@@ -323,6 +324,13 @@ async function verifiedIntelArticle(
     ...(aiSummary
       ? {
           bullet_points: aiSummary.bulletPointsZh,
+          body_paragraphs:
+            aiSummary.bodyParagraphsZh && aiSummary.bodyParagraphsZh.length > 0
+              ? aiSummary.bodyParagraphsZh
+              : aiSummary.bodyZh
+                  .split(/\n+/)
+                  .map((p) => p.trim())
+                  .filter(Boolean),
           body: aiSummary.bodyZh,
           stage_label_zh: effectiveStageLabelZh,
           ai_summarized: true,
@@ -363,7 +371,7 @@ async function verifiedIntelArticle(
 
   return {
     article,
-    intelligence: articleIntelligenceFromEvent(event),
+    intelligence: articleIntelligenceFromEvent(event, { effectiveCategory }),
   };
 }
 

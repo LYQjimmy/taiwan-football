@@ -8,6 +8,10 @@ import {
   getNewsCategoryLabelZh,
   type ArticleIntelligenceSummary,
 } from "../../lib/news/intelligence/presentation";
+import {
+  assignArticlePhotos,
+  resolveArticlePhoto,
+} from "../../lib/news/photo-catalog";
 
 type RelatedNewsSlotProps = {
   heading: string;
@@ -36,6 +40,7 @@ export function RelatedNewsSlot({
   }
 
   const visible = articles.slice(0, maxItems);
+  const photoMap = assignArticlePhotos(visible);
 
   return (
     <section className="related-news-slot" aria-label={heading}>
@@ -54,47 +59,63 @@ export function RelatedNewsSlot({
             intelligenceByArticleId?.[article.id] ??
             assessPublishedArticleIntelligence(article);
           const verifiedSources = filterVerifiedPublicSources(article.sources);
+          const photo = photoMap.get(article.id) ?? resolveArticlePhoto(article);
           return (
             <article className="news-card related-news-card" key={article.id}>
-              <div className="news-card__meta">
-                <span>{getNewsCategoryLabelZh(article.category)}</span>
-                <span
-                  className={`credibility-badge credibility-badge--${intel.grade}`}
-                  title={`詳細評級：${intel.gradeLabelZh}（${intel.sourceCountBadgeZh}）`}
-                >
-                  {intel.conservativeTierLabelZh}
-                </span>
-                <time dateTime={article.published_at}>
-                  {formatTaipeiDateTime(article.published_at)}
-                </time>
-              </div>
-              <h3>
-                <Link href={`/transfer-news/${article.id}`}>
-                  {article.title}
-                </Link>
-              </h3>
-              <p>{article.summary}</p>
-              <div className="related-news-card__sources">
-                {verifiedSources.length > 0 ? (
-                  <>
-                    <span className="news-card__sources-label">原文出處：</span>
-                    {verifiedSources.slice(0, 3).map((src) => (
-                      <a
-                        key={`${src.name}-${src.permalink}`}
-                        href={src.permalink}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="source-attribution-link"
-                      >
-                        {formatCardSourceLabel(src)}
-                      </a>
-                    ))}
-                  </>
-                ) : (
-                  <span className="source-attribution-fallback">
-                    來源：{article.source}（{intel.sourceCountBadgeZh}）
+              <Link
+                href={`/transfer-news/${article.id}`}
+                className="news-card__media related-news-card__media"
+                aria-label={article.title}
+              >
+                <img
+                  src={photo.path}
+                  alt={photo.altZh}
+                  width={photo.width}
+                  height={photo.height}
+                  loading="lazy"
+                />
+              </Link>
+              <div className="news-card__body">
+                <div className="news-card__meta">
+                  <span>{getNewsCategoryLabelZh(article.category)}</span>
+                  <span
+                    className={`credibility-badge credibility-badge--${intel.grade}`}
+                    title={`詳細評級：${intel.gradeLabelZh}（${intel.sourceCountBadgeZh}）`}
+                  >
+                    {intel.conservativeTierLabelZh}
                   </span>
-                )}
+                  <time dateTime={article.published_at}>
+                    {formatTaipeiDateTime(article.published_at)}
+                  </time>
+                </div>
+                <h3>
+                  <Link href={`/transfer-news/${article.id}`}>
+                    {article.title}
+                  </Link>
+                </h3>
+                <p>{article.summary}</p>
+                <div className="related-news-card__sources">
+                  {verifiedSources.length > 0 ? (
+                    <>
+                      <span className="news-card__sources-label">原文出處：</span>
+                      {verifiedSources.slice(0, 3).map((src) => (
+                        <a
+                          key={`${src.name}-${src.permalink}`}
+                          href={src.permalink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="source-attribution-link"
+                        >
+                          {formatCardSourceLabel(src)}
+                        </a>
+                      ))}
+                    </>
+                  ) : (
+                    <span className="source-attribution-fallback">
+                      來源：{article.source}（{intel.sourceCountBadgeZh}）
+                    </span>
+                  )}
+                </div>
               </div>
             </article>
           );

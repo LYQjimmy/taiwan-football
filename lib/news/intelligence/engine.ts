@@ -13,15 +13,18 @@ import {
 } from "./taiwan-terms";
 import type {
   AggregatedNewsEvent,
+  ClaimStance,
   ContradictionFinding,
   CredibilityAssessment,
   CredibilityGrade,
   IndependentSourceCluster,
+  NewsProviderKind,
   PublicContentQualityCheck,
   PublicationGateDecision,
   RawNewsObservation,
   RejectedObservationRecord,
   SourceRegistryEntry,
+  SourceReliabilityTier,
   TransferTimelineEntry,
   TransferTimelineStage,
   ValidatedPublicObservation,
@@ -628,6 +631,106 @@ export function gradeCredibility(
   };
 }
 
+const INTERVIEW_OR_ANALYSIS_RE =
+  /\b(?:interview|q&a|analysis|opinion|column|review|year in review|tactical|feature|verdict|reacts?|speaks out|opens up|podcast)\b|專訪|訪問|分析|回顧|評論|觀點/i;
+const INJURY_NEWS_RE =
+  /\b(?:injur(?:y|ed|ies)|ruled out|sidelined|hamstring|knee|acl|fitness|surgery|scan|recovery)\b|傷病|受傷|缺陣|復出|手術/i;
+const PERSONNEL_NEWS_RE =
+  /\b(?:manager|head coach|boss|sacked|fired|dismissed|appointed|contract|extension|new deal|resigns?|steps down|disciplinary|ban|suspended)\b|主帥|總教練|續約|下課|上任|解僱|禁賽|人事/i;
+
+/**
+ * Resolves a truthful, non-misleading timeline stage label based on actual news
+ * category, source reliability tier, stance, and headline context.
+ * Prevents non-transfer stories (`major_news` / `personnel`) from ever being
+ * mislabeled as "傳聞".
+ */
+export function resolveTimelineStageLabelZh(options: {
+  category: "transfer" | "personnel" | "major_news";
+  stage: TransferTimelineStage;
+  stance: ClaimStance;
+  reliabilityTier: SourceReliabilityTier;
+  providerKind?: NewsProviderKind;
+  headline?: string;
+  excerpt?: string;
+}): string {
+  const { category, stage, stance, reliabilityTier, headline = "", excerpt = "" } =
+    options;
+
+  if (category === "transfer") {
+    return stage === "official" && reliabilityTier !== "official"
+      ? "來源稱已官宣"
+      : TIMELINE_STAGE_LABELS_ZH[stage];
+  }
+
+  if (reliabilityTier === "official") {
+    return "官方消息";
+  }
+  if (stance === "deny") {
+    return "否認／澄清";
+  }
+  if (INTERVIEW_OR_ANALYSIS_RE.test(headline)) {
+    return "人物專訪／分析";
+  }
+  if (category === "personnel") {
+    if (PERSONNEL_NEWS_RE.test(headline)) return "人事動態";
+    if (INJURY_NEWS_RE.test(headline)) return "傷病動態";
+    if (PERSONNEL_NEWS_RE.test(excerpt)) return "人事動態";
+    if (INJURY_NEWS_RE.test(excerpt)) return "傷病動態";
+    return "媒體報導";
+  }
+  if (INTERVIEW_OR_ANALYSIS_RE.test(excerpt)) {
+    return "人物專訪／分析";
+  }
+  if (reliabilityTier === "aggregator" || reliabilityTier === "ai_discovery") {
+    return "媒體消息";
+  }
+  return "媒體報導";
+}
+
+/**
+ * Normalizes timeline step labels when an event's effective category is refined
+ * (e.g., from default RSS `transfer` to `major_news` or `personnel`), ensuring
+ * non-transfer events never retain transfer-specific "傳聞" labels.
+ */
+export function normalizeTimelineForCategory(
+  timeline: readonly TransferTimelineEntry[],
+  category: "transfer" | "personnel" | "major_news",
+  sources: readonly VerifiedSourceLink[] = [],
+  observations: readonly ValidatedPublicObservation[] = [],
+): TransferTimelineEntry[] {
+  if (category === "transfer") {
+    return [...timeline];
+  }
+  const tierBySourceId = new Map<string, SourceReliabilityTier>();
+  const headlineByUrl = new Map<string, string>();
+  const excerptByUrl = new Map<string, string>();
+  for (const src of sources) {
+    tierBySourceId.set(src.sourceId, src.reliabilityTier);
+    if (src.headline) headlineByUrl.set(src.url, src.headline);
+  }
+  for (const obs of observations) {
+    if (!headlineByUrl.has(obs.canonicalUrl)) {
+      headlineByUrl.set(obs.canonicalUrl, obs.headline);
+    }
+    excerptByUrl.set(obs.canonicalUrl, obs.excerpt);
+  }
+  return timeline.map((step) => {
+    const reliabilityTier = tierBySourceId.get(step.sourceId) ?? "tier_1_media";
+    const nextLabel = resolveTimelineStageLabelZh({
+      category,
+      stage: step.stage,
+      stance: step.stance,
+      reliabilityTier,
+      headline: headlineByUrl.get(step.url) ?? step.noteZh,
+      excerpt: excerptByUrl.get(step.url) ?? "",
+    });
+    return {
+      ...step,
+      stageLabelZh: nextLabel,
+    };
+  });
+}
+
 export function buildTransferTimeline(
   validated: readonly ValidatedObs[],
   clusters: readonly IndependentSourceCluster[],
@@ -657,14 +760,19 @@ export function buildTransferTimeline(
     const isPrimaryOrigin =
       !syndicatedIds.has(obs.observationId) &&
       entry.providerKind !== "ai_search";
-    const stageLabelZh =
-      stage === "official" && entry.reliabilityTier !== "official"
-        ? "來源稱已官宣"
-        : TIMELINE_STAGE_LABELS_ZH[stage];
+    const stageLabelZh = resolveTimelineStageLabelZh({
+      category: obs.category,
+      stage,
+      stance: obs.claim.stance,
+      reliabilityTier: entry.reliabilityTier,
+      providerKind: entry.providerKind,
+      headline: obs.headline,
+      excerpt: obs.excerpt,
+    });
 
     const noteZh =
       obs.claim.summaryFactZh?.trim() ||
-      `${entry.displayNameZh}：${stageLabelZh}${obs.claim.toClub ? `（對象：${obs.claim.toClub}）` : ""}`;
+      `${entry.displayNameZh}：${stageLabelZh}${obs.category === "transfer" && obs.claim.toClub ? `（對象：${obs.claim.toClub}）` : ""}`;
 
     return {
       observedAt: obs.observedAt,
