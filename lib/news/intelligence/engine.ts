@@ -17,12 +17,14 @@ import type {
   CredibilityAssessment,
   CredibilityGrade,
   IndependentSourceCluster,
+  PublicContentQualityCheck,
   PublicationGateDecision,
   RawNewsObservation,
   RejectedObservationRecord,
   SourceRegistryEntry,
   TransferTimelineEntry,
   TransferTimelineStage,
+  ValidatedPublicObservation,
   VerifiedSourceLink,
 } from "./types";
 
@@ -744,6 +746,169 @@ export function evaluatePublicationGate(
   };
 }
 
+const BBC_RANDOM_ID_TOKEN_RE = /\bc[a-z0-9]{10,15}o\b/i;
+const LONG_MIXED_ALNUM_ID_RE =
+  /(?<![A-Za-z0-9])(?=[A-Za-z0-9]{9,24}(?![A-Za-z0-9]))(?=[A-Za-z0-9]*[a-zA-Z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+(?![A-Za-z0-9])/;
+const PURE_RANDOM_ID_RE = /^[a-z0-9]{10,16}$/;
+const URL_SLUG_RE = /\b[a-z0-9]+(?:-[a-z0-9]+){3,}\b/i;
+const WHOLE_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)+$/i;
+const RAW_URL_RE = /https?:\/\/\S+/i;
+const CANNED_TEMPLATE_PATTERNS: readonly RegExp[] = [
+  /目前進度標示為/,
+  /由\s*\d+\s*個可追溯出處之獨立媒體來源報導/,
+  /獲\s*\d+\s*個獨立一線媒體或官方消息交叉印證/,
+  /目前僅見\s*\d+\s*個獨立非一線來源/,
+  /收錄\s*\d+\s*筆觀測/,
+  /（共\s*\d+\s*筆原始觀測）/,
+];
+const LEGACY_BRACKET_PREFIX_RE =
+  /^【(?:官方確認|高可信度|具可信度|尚待證實|存疑)】/;
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+/**
+ * Fail-Closed Anti-Gibberish Public Content Quality Gate.
+ * Rejects BBC random article IDs (e.g. `cmq55wzx0vgyo`), multi-hyphen URL slugs
+ * (e.g. `stoke-rule-out-promotion-womens-team-wsl2-billionaire-owner`),
+ * legacy canned template filler (`目前進度標示為`, `由 1 個可追溯出處...`),
+ * prohibited sources, prompt injections, and non-zh-TW raw placeholders.
+ */
+export function evaluatePublicContentQuality(
+  title: string,
+  summary: string,
+): PublicContentQualityCheck {
+  const reasons: string[] = [];
+  const cleanTitle = typeof title === "string" ? title.trim() : "";
+  const cleanSummary = typeof summary === "string" ? summary.trim() : "";
+
+  if (cleanTitle.length < 4) {
+    reasons.push("title_too_short");
+  }
+  if (cleanSummary.length < 10) {
+    reasons.push("summary_too_short");
+  }
+  if (cleanTitle && !CJK_RE.test(cleanTitle)) {
+    reasons.push("title_missing_zh");
+  }
+  if (cleanSummary && !CJK_RE.test(cleanSummary)) {
+    reasons.push("summary_missing_zh");
+  }
+  if (isProhibitedSource(cleanTitle) || isProhibitedSource(cleanSummary)) {
+    reasons.push("prohibited_source_detected");
+  }
+  if (
+    PROMPT_INJECTION_RE.test(cleanTitle) ||
+    PROMPT_INJECTION_RE.test(cleanSummary)
+  ) {
+    reasons.push("prompt_injection_detected");
+  }
+
+  const strippedTitle = cleanTitle.replace(LEGACY_BRACKET_PREFIX_RE, "").trim();
+  const titleSubject = strippedTitle.split(/[：:（(]/)[0]?.trim() ?? strippedTitle;
+
+  if (
+    PURE_RANDOM_ID_RE.test(strippedTitle) ||
+    PURE_RANDOM_ID_RE.test(titleSubject) ||
+    BBC_RANDOM_ID_TOKEN_RE.test(cleanTitle) ||
+    LONG_MIXED_ALNUM_ID_RE.test(cleanTitle)
+  ) {
+    reasons.push("random_id_in_title");
+  }
+  if (
+    BBC_RANDOM_ID_TOKEN_RE.test(cleanSummary) ||
+    LONG_MIXED_ALNUM_ID_RE.test(cleanSummary)
+  ) {
+    reasons.push("random_id_in_summary");
+  }
+
+  if (
+    WHOLE_SLUG_RE.test(strippedTitle) ||
+    WHOLE_SLUG_RE.test(titleSubject) ||
+    URL_SLUG_RE.test(cleanTitle) ||
+    RAW_URL_RE.test(cleanTitle)
+  ) {
+    reasons.push("url_slug_in_title");
+  }
+  if (URL_SLUG_RE.test(cleanSummary)) {
+    reasons.push("url_slug_in_summary");
+  }
+
+  if (
+    CANNED_TEMPLATE_PATTERNS.some(
+      (pattern) => pattern.test(cleanTitle) || pattern.test(cleanSummary),
+    )
+  ) {
+    reasons.push("canned_template_detected");
+  }
+
+  return {
+    ok: reasons.length === 0,
+    reasons: [...new Set(reasons)],
+  };
+}
+
+const OVERCLAIM_OFFICIAL_STAGE_RE =
+  /官方(?:宣布|確認|公告|簽約|定案)|官宣|正式(?:確認|簽約|加盟|公告|拍板|定案)|已定案|確定加盟|已完成簽約/i;
+const OVERCLAIM_AGREEMENT_STAGE_RE = /達成協議|體檢|已簽約/i;
+
+/**
+ * P2-03: Cross-checks AI-generated `stageLabelZh` against deterministic engine
+ * credibility grade so non-`official_confirmed` events NEVER display exaggerated
+ * official confirmation labels ("官方宣布", "官宣", "正式簽約", etc.).
+ */
+export function enforceConservativeStageLabel(
+  stageLabelZh: string,
+  grade: CredibilityGrade,
+  category: "transfer" | "personnel" | "major_news",
+): string {
+  const clean = stageLabelZh.trim();
+  if (grade === "official_confirmed") {
+    return clean || "官方確認";
+  }
+  if (OVERCLAIM_OFFICIAL_STAGE_RE.test(clean)) {
+    if (grade === "disputed") return "說法不一";
+    if (grade === "unverified") return "市場傳聞";
+    return category === "transfer" ? "進展中" : "媒體報導";
+  }
+  if (grade === "disputed") {
+    return "說法不一";
+  }
+  if (grade === "unverified" && OVERCLAIM_AGREEMENT_STAGE_RE.test(clean)) {
+    return "市場傳聞";
+  }
+  if (!clean) {
+    if (grade === "unverified") return "市場傳聞";
+    return category === "transfer" ? "進展中" : "媒體報導";
+  }
+  return clean;
+}
+
+/**
+ * P1-02 / P1-03: Single deterministic SHA-256 fingerprint computed exclusively
+ * from engine-verified publishable observations. Shared identically across
+ * write-time AI summary persistence and read-time live re-verification.
+ */
+export async function computeSummarySourceFingerprint(
+  observations: readonly ValidatedPublicObservation[],
+): Promise<string> {
+  const canonical = JSON.stringify(
+    observations
+      .map((obs) => ({
+        id: obs.observationId,
+        src: obs.sourceId,
+        url: obs.canonicalUrl,
+        pub: obs.publishedAt,
+        headline: obs.headline,
+        excerpt: obs.excerpt,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  );
+  const bytes = new TextEncoder().encode(canonical);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 function buildGroundedZhSummary(
   topicKey: string,
   players: readonly string[],
@@ -752,10 +917,10 @@ function buildGroundedZhSummary(
   credibility: CredibilityAssessment,
   validated: readonly ValidatedObs[],
 ): { titleZh: string; summaryZh: string } {
-  const subject = players[0] || clubs[0] || topicKey;
   const rawTargetClub =
     validated.find((v) => v.obs.claim.toClub)?.obs.claim.toClub ??
     clubs[1] ??
+    clubs[0] ??
     null;
   const targetClub = rawTargetClub
     ? normalizeTaiwanClubName(rawTargetClub)
@@ -767,10 +932,6 @@ function buildGroundedZhSummary(
       : TIMELINE_STAGE_LABELS_ZH[latestStage]
     : "最新動態";
 
-  const titleZh = targetClub
-    ? `【${credibility.labelZh}】${subject} 轉會動態：${targetClub}（${stageZh}）`
-    : `【${credibility.labelZh}】${subject}：${stageZh}`;
-
   const verifiedFacts = [
     ...new Set(
       validated
@@ -779,13 +940,45 @@ function buildGroundedZhSummary(
     ),
   ];
 
-  const factBody =
-    verifiedFacts.length > 0
-      ? verifiedFacts.slice(0, 2).join(" ")
-      : `${subject}${targetClub ? `與 ${targetClub}` : ""}目前進度標示為「${stageZh}」。`;
+  // 1. Structured event with explicit verified zh-TW facts & real entities
+  const primaryPlayer = players[0] ?? null;
+  const primaryClub = clubs[0] ?? null;
+  const subject = primaryPlayer || primaryClub;
 
-  const summaryZh = `${factBody} ${credibility.explanationZh}`;
-  return { titleZh, summaryZh };
+  if (subject && verifiedFacts.length > 0) {
+    const titleZh =
+      primaryPlayer && targetClub
+        ? `${primaryPlayer}與${targetClub}最新動態：${stageZh}`
+        : `${subject}最新動態：${stageZh}`;
+    const summaryZh = verifiedFacts.slice(0, 2).join(" ");
+    return { titleZh, summaryZh };
+  }
+
+  // 2. Structured transfer observation with explicit player + destination club + concrete non-rumour stage
+  if (
+    primaryPlayer &&
+    targetClub &&
+    latestStage &&
+    latestStage !== "rumour" &&
+    validated.length > 0
+  ) {
+    const sourceLabels = [
+      ...new Set(validated.map((v) => v.entry.displayNameZh || v.entry.displayName)),
+    ].slice(0, 2);
+    const titleZh = `${primaryPlayer}與${targetClub}轉會進展：${stageZh}`;
+    const summaryZh = `${sourceLabels.join("與")}報導，${primaryPlayer}與${targetClub}的轉會進展已更新為「${stageZh}」。`;
+    return { titleZh, summaryZh };
+  }
+
+  // 3. Raw/unstructured RSS or feed item without AI summary:
+  //    NEVER substitute URL slug / BBC random ID or emit canned template sentences.
+  //    Leave summary empty so the fail-closed quality gate keeps this item as draft
+  //    (`pending_ai_summary`) until Gemini summarizes it into concrete Taiwan zh-TW.
+  const rawHeadline = validated[0]?.obs.headline?.trim() || topicKey;
+  return {
+    titleZh: rawHeadline,
+    summaryZh: "",
+  };
 }
 
 /**
@@ -959,6 +1152,7 @@ export function aggregateNewsIntelligence(
       credibility,
       publicGroup,
     );
+    const quality = evaluatePublicContentQuality(titleZh, summaryZh);
 
     const syndicatedIds = new Set(
       publicClusters.flatMap((c) => c.syndicatedObservationIds),
@@ -970,6 +1164,7 @@ export function aggregateNewsIntelligence(
       providerKind: entry.providerKind,
       reliabilityTier: entry.reliabilityTier,
       url: obs.canonicalUrl,
+      headline: obs.headline,
       publishedAt: obs.publishedAt,
       isPrimaryOrigin:
         !syndicatedIds.has(obs.observationId) &&
@@ -977,11 +1172,25 @@ export function aggregateNewsIntelligence(
       attributedToSourceId: obs.originSourceId ?? null,
     }));
 
+    const publicObservations: ValidatedPublicObservation[] = publicGroup.map(
+      ({ obs, entry }) => ({
+        observationId: obs.observationId,
+        sourceId: entry.sourceId,
+        sourceDisplayName: entry.displayName,
+        canonicalUrl: obs.canonicalUrl,
+        publishedAt: obs.publishedAt,
+        headline: obs.headline,
+        excerpt: obs.excerpt,
+      }),
+    );
+
     events.push({
       eventTopicKey: topicKey,
       category: factBase[0].obs.category,
       titleZh,
       summaryZh,
+      qualityGatePassed: quality.ok,
+      qualityReasons: quality.reasons,
       players,
       clubs,
       competitions,
@@ -994,6 +1203,7 @@ export function aggregateNewsIntelligence(
       contradictions,
       timeline,
       originalSources,
+      publicObservations,
       publicationGate,
       rejectedObservations: rejected.filter((r) =>
         group.some((g) => g.obs.sourceId === r.sourceId),

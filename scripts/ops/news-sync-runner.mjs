@@ -17,6 +17,21 @@ const FORBIDDEN_TEST_KEYS = new Set([
  * P2-05: Strict closed allowlist of CI-safe error reason codes.
  * Raw upstream error strings are NEVER written directly to CI logs.
  */
+export const CONTROLLED_SUMMARIZER_ERROR_CODES = Object.freeze([
+  "missing_api_key",
+  "invalid_model",
+  "gemini_429",
+  "gemini_http_5xx",
+  "gemini_http_4xx",
+  "gemini_network_error",
+  "gemini_timeout",
+  "gemini_payload_too_large",
+  "gemini_invalid_output",
+  "quota_exhausted",
+]);
+
+const SUMMARIZER_ERROR_CODE_SET = new Set(CONTROLLED_SUMMARIZER_ERROR_CODES);
+
 export const CONTROLLED_ERROR_CODES = Object.freeze([
   "network_error",
   "http_4xx",
@@ -33,6 +48,8 @@ export const CONTROLLED_ERROR_CODES = Object.freeze([
   "upstream_error",
   "config_error",
   "prohibited_source",
+  "summarizer_failed",
+  ...CONTROLLED_SUMMARIZER_ERROR_CODES,
 ]);
 
 function isStrictHttpsUrl(raw) {
@@ -187,6 +204,25 @@ export function evaluateNewsSyncResponse({
   const quotaHalted = body?.quotaHalted === true;
   const reasons = [];
 
+  const summarizerFailedCount = Math.max(
+    0,
+    Number.isFinite(Number(body?.summarizerFailedCount))
+      ? Number(body.summarizerFailedCount)
+      : 0,
+  );
+  const rawSummarizerCodes = Array.isArray(body?.summarizerErrorCodes)
+    ? body.summarizerErrorCodes
+    : [];
+  const summarizerErrorCodes = [
+    ...new Set(
+      rawSummarizerCodes.map((code) =>
+        typeof code === "string" && SUMMARIZER_ERROR_CODE_SET.has(code)
+          ? code
+          : "upstream_error",
+      ),
+    ),
+  ];
+
   if (status !== 200) reasons.push(classifyHttpStatusCode(status));
   if (invalidJson) reasons.push("invalid_json");
   if (!invalidJson && body?.ok !== true) reasons.push("body_not_ok");
@@ -198,6 +234,12 @@ export function evaluateNewsSyncResponse({
     reasons.push("partial_failure");
   }
   if (quotaHalted) reasons.push("quota_halted");
+  if (summarizerFailedCount > 0 || summarizerErrorCodes.length > 0) {
+    reasons.push("summarizer_failed");
+    for (const code of summarizerErrorCodes) {
+      reasons.push(code);
+    }
+  }
 
   const failedProviderCodes = failed.map((f) => ({
     sourceId:
@@ -217,6 +259,11 @@ export function evaluateNewsSyncResponse({
       failedProviders: failed.length,
       persistedCount: Number(body?.persistedCount ?? 0),
       rejectedCount: Number(body?.rejectedCount ?? 0),
+      summarizedCount: Number(body?.summarizedCount ?? 0),
+      skippedAlreadySummarized: Number(body?.skippedAlreadySummarized ?? 0),
+      pendingSummaryCount: Number(body?.pendingSummaryCount ?? 0),
+      summarizerFailedCount,
+      summarizerErrorCodes,
       quotaHalted,
       reasons: [...new Set(reasons)],
       failedProviderCodes,
@@ -270,6 +317,11 @@ export async function runNewsSync(env = process.env, fetchImpl = fetch) {
         failedProviders: jobs.length,
         persistedCount: 0,
         rejectedCount: 0,
+        summarizedCount: 0,
+        skippedAlreadySummarized: 0,
+        pendingSummaryCount: 0,
+        summarizerFailedCount: 0,
+        summarizerErrorCodes: [],
         quotaHalted: false,
         reasons: ["network_error"],
         failedProviderCodes: [],

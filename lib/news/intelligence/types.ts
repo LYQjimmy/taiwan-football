@@ -206,9 +206,39 @@ export type VerifiedSourceLink = {
   providerKind: NewsProviderKind;
   reliabilityTier: SourceReliabilityTier;
   url: string;
+  headline?: string;
   publishedAt: string;
   isPrimaryOrigin: boolean;
   attributedToSourceId: string | null;
+};
+
+export type AiNewsSummary = {
+  titleZh: string;
+  summaryZh: string;
+  bulletPointsZh: string[];
+  bodyZh: string;
+  category: "transfer" | "personnel" | "major_news";
+  stageLabelZh: string;
+  involvedClubsZh: string[];
+  involvedPlayersZh: string[];
+  sourceFingerprint: string;
+  model: string;
+  generatedAt: string;
+};
+
+export type ValidatedPublicObservation = {
+  observationId: string;
+  sourceId: string;
+  sourceDisplayName: string;
+  canonicalUrl: string;
+  publishedAt: string;
+  headline: string;
+  excerpt: string;
+};
+
+export type PublicContentQualityCheck = {
+  ok: boolean;
+  reasons: string[];
 };
 
 export type IndependentSourceCluster = {
@@ -288,6 +318,12 @@ export type AggregatedNewsEvent = {
   category: "transfer" | "personnel" | "major_news";
   titleZh: string;
   summaryZh: string;
+  bulletPointsZh?: string[];
+  bodyZh?: string | null;
+  stageLabelZh?: string | null;
+  aiSummarized?: boolean;
+  qualityGatePassed?: boolean;
+  qualityReasons?: string[];
   players: string[];
   clubs: string[];
   competitions: string[];
@@ -300,6 +336,8 @@ export type AggregatedNewsEvent = {
   contradictions: ContradictionFinding[];
   timeline: TransferTimelineEntry[];
   originalSources: VerifiedSourceLink[];
+  /** Engine-verified publishable observations (single source of truth for AI input & sourceFingerprint). */
+  publicObservations: ValidatedPublicObservation[];
   publicationGate: PublicationGateDecision;
   rejectedObservations: RejectedObservationRecord[];
 };

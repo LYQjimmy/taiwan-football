@@ -7,6 +7,7 @@ import type { AdminEnv } from "../lib/admin/identity.server";
 
 import { news433, type ScheduleEnv } from "../lib/news/schedule.server";
 import { runScheduledNewsIntelCycle } from "../lib/news/intelligence/pipeline.server";
+import { getPublishedNewsArticleWithIntelligence } from "../lib/news/public.server";
 import type { ProviderFetchRequest } from "../lib/news/intelligence/types";
 import { resolveDeployedReadsFromEnv, type DeployedReadsEnv } from "../db";
 import {
@@ -33,6 +34,9 @@ interface Env extends AdminEnv, ScheduleEnv {
   MATCHES_SIDECAR_TOKEN?: string;
   EDITORIAL_ADMIN_TOKEN?: string;
   MVP_NEWS_INTEL_INGEST?: string;
+  MVP_NEWS_AI_SUMMARIZER?: string;
+  MVP_NEWS_AI_MODEL?: string;
+  MVP_NEWS_AI_MAX_PER_INGEST?: string;
   MVP_EDITORIAL_ADMIN_INGEST?: string;
   MVP_RELEASE_MODE?: string;
   MVP_GUIDES_ENABLED?: string;
@@ -273,6 +277,11 @@ const worker = {
             rejectedCount: result.ingested.rejected.length,
             rejectedReasons: result.ingested.rejected.map((r) => r.reason),
             recalculated: result.ingested.recalculated,
+            summarizedCount: result.ingested.summarizedCount,
+            skippedAlreadySummarized: result.ingested.skippedAlreadySummarized,
+            pendingSummaryCount: result.ingested.pendingSummaryCount,
+            summarizerFailedCount: result.ingested.summarizerFailedCount,
+            summarizerErrorCodes: result.ingested.summarizerErrorCodes,
             quotaHalted: result.quotaHalted,
           },
           { status: 200, headers: privHeaders },
@@ -410,6 +419,25 @@ const worker = {
         db: env.DB,
       });
       if (!guide) {
+        return new Response(null, {
+          status: 404,
+          headers: {
+            "Cache-Control": "private, no-store",
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
+          },
+        });
+      }
+    }
+
+    const newsDetailMatch = url.pathname.match(
+      /^\/transfer-news\/([^/]+?)(?:\.rsc)?\/?$/,
+    );
+    if (newsDetailMatch) {
+      const article = await getPublishedNewsArticleWithIntelligence(
+        newsDetailMatch[1],
+        env.DB,
+      ).catch(() => null);
+      if (!article) {
         return new Response(null, {
           status: 404,
           headers: {
