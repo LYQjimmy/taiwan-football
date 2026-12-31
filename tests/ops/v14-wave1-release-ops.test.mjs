@@ -10,13 +10,16 @@ import {
   validateAndResolveReleaseVars,
 } from "../../scripts/mvp/prepare-release.mjs";
 import {
+  CONTROLLED_ERROR_CODES,
   evaluateNewsSyncResponse,
   parseAndValidateNewsSyncJobs,
   runNewsSync,
 } from "../../scripts/ops/news-sync-runner.mjs";
 import {
+  expectedRouteMatrixForMode,
   findCrestUrlLeaks,
   findUntranslatedMajorSixTeams,
+  parseVerifyArgs,
   verifyLiveRelease,
 } from "../../scripts/ops/verify-live-release.mjs";
 
@@ -196,7 +199,7 @@ test("Wave 1 (news-sync.yml & runner): kill switch, least privilege, anti-false-
     assert.throws(() => parseAndValidateNewsSyncJobs(badJobs));
   }
 
-  // 4. Anti-false-green evaluation (HTTP 200 with partial failure or quotaHalted MUST fail!)
+  // 4. Anti-false-green evaluation + P2-05 controlled error reason codes (never leak raw upstream error strings)
   const partialFail = evaluateNewsSyncResponse({
     status: 200,
     requestedCount: 2,
@@ -204,7 +207,13 @@ test("Wave 1 (news-sync.yml & runner): kill switch, least privilege, anti-false-
       ok: true,
       providerResults: [
         { sourceId: "bbc-sport-rss", ok: true, discovered: 3 },
-        { sourceId: "club-official-sites", ok: false, discovered: 0, error: "upstream_502" },
+        {
+          sourceId: "club-official-sites",
+          ok: false,
+          discovered: 0,
+          httpStatus: 502,
+          error: "RAW_SECRET_TOKEN=leaked_upstream_stack_trace_502",
+        },
       ],
       persistedCount: 3,
       rejectedCount: 0,
@@ -212,6 +221,36 @@ test("Wave 1 (news-sync.yml & runner): kill switch, least privilege, anti-false-
     },
   });
   assert.equal(partialFail.passed, false);
+  const partialSummaryJson = JSON.stringify(partialFail.summary);
+  assert.doesNotMatch(
+    partialSummaryJson,
+    /RAW_SECRET_TOKEN|leaked_upstream_stack_trace/,
+    "P2-05: CI summary must never leak raw upstream error strings",
+  );
+  assert.ok(partialFail.summary.reasons.includes("partial_failure"));
+  for (const reason of partialFail.summary.reasons) {
+    assert.ok(CONTROLLED_ERROR_CODES.includes(reason), `uncontrolled reason: ${reason}`);
+  }
+  assert.deepEqual(partialFail.summary.failedProviderCodes, [
+    { sourceId: "club-official-sites", code: "http_5xx" },
+  ]);
+
+  const netErrRun = await runNewsSync(
+    {
+      NEWS_SYNC_ENABLED: "true",
+      SITES_INTERNAL_BASE_URL: "https://example.workers.dev",
+      NEWS_SIDECAR_TOKEN: "synthetic-token-1234567890",
+      NEWS_SYNC_JOBS_JSON: JSON.stringify([
+        { sourceId: "bbc-sport-rss", request: { feedUrl: "https://feeds.bbci.co.uk/sport/football/rss.xml" } },
+      ]),
+    },
+    async () => {
+      throw new Error("ECONNREFUSED secret_host_details_must_not_leak");
+    },
+  );
+  assert.equal(netErrRun.passed, false);
+  assert.deepEqual(netErrRun.summary.reasons, ["network_error"]);
+  assert.doesNotMatch(JSON.stringify(netErrRun.summary), /secret_host_details/);
 
   const quotaFail = evaluateNewsSyncResponse({
     status: 200,
@@ -335,8 +374,117 @@ test("Wave 1 (verify-live-release): validates route gating, no-store, zero crest
       fetchImpl: (url, init) => v13App.dispatch(url, init),
     });
     assert.equal(report.ok, true, JSON.stringify(report.failures));
+    // P2-04: Sampled single match detail page + RSC check ran and passed
+    const detailSampleCheck = report.checks.find(
+      (c) => c.name === "single_match_detail_sample",
+    );
+    assert.ok(detailSampleCheck, "must include single_match_detail_sample check");
+    assert.equal(detailSampleCheck.status, "passed");
+    assert.equal(detailSampleCheck.skipped, false);
+    const zhCheck = report.checks.find(
+      (c) => c.name === "major_six_leagues_zh_tw_complete",
+    );
+    assert.equal(zhCheck?.status, "passed");
   } finally {
     await v13App.close();
+  }
+
+  // P2-03: v1.3-full with guidesEnabled="off" & newsRead="off" legal override combination passes cleanly
+  assert.deepEqual(
+    parseVerifyArgs([
+      "--base-url",
+      "https://example.com",
+      "--mode",
+      "v1.3-full",
+      "--matches-read",
+      "enabled",
+      "--news-read",
+      "off",
+      "--guides-enabled",
+      "off",
+    ]),
+    {
+      baseUrl: "https://example.com",
+      mode: "v1.3-full",
+      matchesRead: "enabled",
+      newsRead: "off",
+      guidesEnabled: "off",
+    },
+  );
+  assert.throws(() =>
+    expectedRouteMatrixForMode("v1.2-news", { guidesEnabled: "enabled" }),
+  );
+  assert.throws(() =>
+    expectedRouteMatrixForMode("v1.1-matches", { newsRead: "multi-source" }),
+  );
+
+  const v13GuidesOffApp = await site(
+    {
+      MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
+      MVP_RELEASE_MODE: "v1.3-full",
+      MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "football-data",
+      MVP_MATCHES_GRANT_REF: "wave1_verify_grant",
+      MVP_MATCHES_GRANT_UNTIL: "2099-06-01T00:00:00.000Z",
+      MVP_NEWS_READ: "off",
+      MVP_NEWS_INTEL_INGEST: "off",
+      MVP_GUIDES_ENABLED: "off",
+    },
+    pkgDir,
+    persistDir,
+  );
+  try {
+    const report = await verifyLiveRelease({
+      baseUrl: v13GuidesOffApp.url.toString(),
+      mode: "v1.3-full",
+      newsRead: "off",
+      guidesEnabled: "off",
+      fetchImpl: (url, init) => v13GuidesOffApp.dispatch(url, init),
+    });
+    assert.equal(report.ok, true, JSON.stringify(report.failures));
+  } finally {
+    await v13GuidesOffApp.close();
+  }
+
+  // P2-04: 0 fixtures across major 6 leagues MUST mark zh-TW coverage as skipped/not_verified (never verified passed)
+  const emptyPersistDir = await mkdtemp(
+    path.resolve(root, ".test-results/wave1-verify-empty-db-"),
+  );
+  t.after(() => rm(emptyPersistDir, { recursive: true, force: true }));
+  const emptyV11App = await site(
+    {
+      MVP_STAGE: "production",
+      P0_PUBLIC: "enabled",
+      MVP_RELEASE_MODE: "v1.1-matches",
+      MVP_MATCHES_READ: "enabled",
+      MVP_MATCHES_SYNC: "football-data",
+      MVP_MATCHES_GRANT_REF: "wave1_verify_grant",
+      MVP_MATCHES_GRANT_UNTIL: "2099-06-01T00:00:00.000Z",
+      MVP_NEWS_READ: "off",
+      MVP_NEWS_INTEL_INGEST: "off",
+    },
+    pkgDir,
+    emptyPersistDir,
+  );
+  try {
+    const { migrate } = await import("../../scripts/mvp/local.mjs");
+    await migrate(emptyV11App.db);
+    const emptyReport = await verifyLiveRelease({
+      baseUrl: emptyV11App.url.toString(),
+      mode: "v1.1-matches",
+      fetchImpl: (url, init) => emptyV11App.dispatch(url, init),
+    });
+    assert.equal(emptyReport.ok, true, JSON.stringify(emptyReport.failures));
+    const emptyZhCheck = emptyReport.checks.find(
+      (c) => c.name === "major_six_leagues_zh_tw_complete",
+    );
+    assert.equal(emptyZhCheck?.status, "skipped");
+    assert.equal(emptyZhCheck?.skipped, true);
+    assert.match(emptyZhCheck?.detail ?? "", /not_verified/);
+    assert.ok(emptyReport.skippedChecks >= 1);
+  } finally {
+    await emptyV11App.close();
   }
 
   const v11App = await site(

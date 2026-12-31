@@ -4,7 +4,8 @@ export type BroadcastVerificationLevel =
   | "primary_rights"
   | "unverified_override"
   | "unverified"
-  | "announcement_pending";
+  | "announcement_pending"
+  | "temporarily_unavailable";
 
 export type TaiwanBroadcastRule = {
   competitionSlug: string;
@@ -33,7 +34,66 @@ export type BroadcastOverrideEntry = {
 export type BroadcastOverrideTable = {
   byFixtureId?: Record<string, BroadcastOverrideEntry>;
   byCompetitionSlug?: Record<string, BroadcastOverrideEntry>;
+  /** True when D1 broadcast_overrides failed with a non-missing-table read error (P1-02). */
+  unavailable?: boolean;
 };
+
+const RESERVED_PROTOTYPE_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "tostring",
+  "valueof",
+  "hasownproperty",
+]);
+
+export function isReservedPrototypeKey(key: unknown): boolean {
+  if (typeof key !== "string") return true;
+  const trimmed = key.trim();
+  if (!trimmed) return true;
+  return (
+    RESERVED_PROTOTYPE_KEYS.has(trimmed) ||
+    RESERVED_PROTOTYPE_KEYS.has(trimmed.toLowerCase())
+  );
+}
+
+export function createNullProtoRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+/**
+ * Converts a null-prototype `BroadcastOverrideTable` into a React 19 RSC
+ * Flight-serializable plain-object copy while strictly stripping any reserved
+ * prototype keys. Callers on the server->client boundary pass this to Client
+ * Components; `resolveTaiwanBroadcast` still checks `isReservedPrototypeKey`
+ * and `Object.hasOwn` on every lookup.
+ */
+export function toSerializableBroadcastOverrides(
+  overrides: BroadcastOverrideTable | undefined,
+): BroadcastOverrideTable | undefined {
+  if (!overrides) return undefined;
+  const byFixtureId: Record<string, BroadcastOverrideEntry> = {};
+  if (overrides.byFixtureId) {
+    for (const [k, v] of Object.entries(overrides.byFixtureId)) {
+      if (!isReservedPrototypeKey(k)) {
+        byFixtureId[k] = v;
+      }
+    }
+  }
+  const byCompetitionSlug: Record<string, BroadcastOverrideEntry> = {};
+  if (overrides.byCompetitionSlug) {
+    for (const [k, v] of Object.entries(overrides.byCompetitionSlug)) {
+      if (!isReservedPrototypeKey(k)) {
+        byCompetitionSlug[k] = v;
+      }
+    }
+  }
+  return {
+    byFixtureId,
+    byCompetitionSlug,
+    ...(overrides.unavailable === true ? { unavailable: true } : {}),
+  };
+}
 
 export type ResolvedTaiwanBroadcast = {
   season: string;
@@ -273,6 +333,22 @@ const FALLBACK_BROADCAST: TaiwanBroadcastRule = {
   verifiedAt: null,
 };
 
+export const TEMPORARILY_UNAVAILABLE_BROADCAST: Readonly<ResolvedTaiwanBroadcast> =
+  Object.freeze({
+    season: "待確認",
+    rightsHolderZh: "轉播資訊暫時無法確認",
+    coverageScopeZh: "台灣轉播資訊暫時無法確認，請以官方賽前節目表為準",
+    platformsZh: ["台灣轉播資訊暫時無法確認，請以官方賽前節目表為準"],
+    shortLabelZh: "轉播待確認",
+    fullLabelZh: "台灣轉播資訊暫時無法確認，請以官方賽前節目表為準",
+    disclaimerZh:
+      "因轉播覆寫資料暫時無法讀取，請直接以各合法平台官方賽前節目表為準",
+    verifiedLevel: "temporarily_unavailable",
+    sourceUrl: null,
+    verifiedAt: null,
+    isOverride: false,
+  });
+
 const STRICT_HTTPS_RAW_RE = /^https:\/\/[^/?#@\\]+(?:[/?#]|$)/;
 
 export function isValidStrictHttpsUrl(raw: unknown): raw is string {
@@ -376,21 +452,35 @@ export function parseBroadcastOverridesJson(
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const record = parsed as Record<string, unknown>;
-    const byFixtureId: Record<string, BroadcastOverrideEntry> = {};
-    const byCompetitionSlug: Record<string, BroadcastOverrideEntry> = {};
+    const byFixtureId = createNullProtoRecord<BroadcastOverrideEntry>();
+    const byCompetitionSlug = createNullProtoRecord<BroadcastOverrideEntry>();
 
-    if (record.byFixtureId && typeof record.byFixtureId === "object") {
+    if (
+      Object.hasOwn(record, "byFixtureId") &&
+      record.byFixtureId &&
+      typeof record.byFixtureId === "object" &&
+      !Array.isArray(record.byFixtureId)
+    ) {
       for (const [k, v] of Object.entries(record.byFixtureId as Record<string, unknown>)) {
+        const key = k.trim();
+        if (!key || isReservedPrototypeKey(key)) continue;
         const clean = sanitizeOverrideEntry(v);
-        if (clean && k.trim()) byFixtureId[k.trim()] = clean;
+        if (clean) byFixtureId[key] = clean;
       }
     }
-    if (record.byCompetitionSlug && typeof record.byCompetitionSlug === "object") {
+    if (
+      Object.hasOwn(record, "byCompetitionSlug") &&
+      record.byCompetitionSlug &&
+      typeof record.byCompetitionSlug === "object" &&
+      !Array.isArray(record.byCompetitionSlug)
+    ) {
       for (const [k, v] of Object.entries(
         record.byCompetitionSlug as Record<string, unknown>,
       )) {
+        const key = k.trim();
+        if (!key || isReservedPrototypeKey(key)) continue;
         const clean = sanitizeOverrideEntry(v);
-        if (clean && k.trim()) byCompetitionSlug[k.trim()] = clean;
+        if (clean) byCompetitionSlug[key] = clean;
       }
     }
     return { byFixtureId, byCompetitionSlug };
@@ -435,17 +525,35 @@ export function resolveTaiwanBroadcast(
   input: { competitionSlug: string; fixtureId?: string },
   overrides?: BroadcastOverrideTable,
 ): ResolvedTaiwanBroadcast {
-  const baseRule = LEAGUE_BROADCAST_RULES[input.competitionSlug] ?? FALLBACK_BROADCAST;
+  // P1-02: Non-missing-table D1 read error degrades to temporarily_unavailable
+  // instead of silently reviving potentially outdated primary_rights rules.
+  if (overrides?.unavailable === true) {
+    return { ...TEMPORARILY_UNAVAILABLE_BROADCAST };
+  }
+
+  const baseRule =
+    !isReservedPrototypeKey(input.competitionSlug) &&
+    Object.hasOwn(LEAGUE_BROADCAST_RULES, input.competitionSlug)
+      ? LEAGUE_BROADCAST_RULES[input.competitionSlug]
+      : FALLBACK_BROADCAST;
 
   const fixtureOverride =
-    input.fixtureId && overrides?.byFixtureId?.[input.fixtureId]
+    input.fixtureId &&
+    !isReservedPrototypeKey(input.fixtureId) &&
+    overrides?.byFixtureId &&
+    Object.hasOwn(overrides.byFixtureId, input.fixtureId)
       ? overrides.byFixtureId[input.fixtureId]
       : null;
   if (fixtureOverride) {
     return applyBroadcastOverride(fixtureOverride, baseRule);
   }
 
-  const compOverride = overrides?.byCompetitionSlug?.[input.competitionSlug] ?? null;
+  const compOverride =
+    !isReservedPrototypeKey(input.competitionSlug) &&
+    overrides?.byCompetitionSlug &&
+    Object.hasOwn(overrides.byCompetitionSlug, input.competitionSlug)
+      ? overrides.byCompetitionSlug[input.competitionSlug]
+      : null;
   if (compOverride) {
     return applyBroadcastOverride(compOverride, baseRule);
   }

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { toSerializableBroadcastOverrides } from "../../lib/matches/broadcast";
 import { loadBroadcastOverridesFromD1 } from "../../lib/matches/broadcast.server";
 import { taipeiDateKey } from "../../lib/matches/normalize";
 import {
@@ -38,7 +39,7 @@ export const metadata: Metadata = {
 };
 
 export default async function MyFootballPage() {
-  const [fixturesResult, newsResult, broadcastOverrides] = await Promise.all([
+  const [fixturesResult, newsResult, broadcastLoad] = await Promise.all([
     listAllUpcomingFixtures(500),
     listPublishedNewsWithIntelligence({ limit: 18 })
       .then((data) => ({
@@ -53,6 +54,9 @@ export default async function MyFootballPage() {
       })),
     loadBroadcastOverridesFromD1(),
   ]);
+  const broadcastOverrides = toSerializableBroadcastOverrides(
+    broadcastLoad.overrides,
+  );
 
   const syncedTeamsResult =
     fixturesResult.unavailable || fixturesResult.readState === "disabled"

@@ -11,6 +11,7 @@ import {
   taipeiDateKey,
 } from "../../lib/matches/normalize";
 import { evaluateMatchFreshness } from "../../lib/matches/freshness";
+import { toSerializableBroadcastOverrides } from "../../lib/matches/broadcast";
 import { loadBroadcastOverridesFromD1 } from "../../lib/matches/broadcast.server";
 import { listAllUpcomingFixtures } from "../../lib/matches/public.server";
 import { displayTeamName } from "../../lib/matches/team-names";
@@ -84,11 +85,14 @@ export default async function MatchesPage({
   const validCompetition = getCompetitionBySlug(rawCompetition)?.slug ?? "";
   const validDate = isValidDateKey(rawDate) ? rawDate : todayKey;
 
-  const [result, newsNavEnabled, broadcastOverrides] = await Promise.all([
+  const [result, newsNavEnabled, broadcastLoad] = await Promise.all([
     listAllUpcomingFixtures(500),
     isPublicNewsNavEnabled(),
     loadBroadcastOverridesFromD1(),
   ]);
+  const broadcastOverrides = toSerializableBroadcastOverrides(
+    broadcastLoad.overrides,
+  );
   let publishedNews: PublicNewsArticle[] = [];
   let newsIntelligence: Record<string, ArticleIntelligenceSummary> = {};
   if (newsNavEnabled) {

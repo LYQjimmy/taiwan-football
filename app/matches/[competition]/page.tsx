@@ -204,11 +204,12 @@ export default async function CompetitionMatchesPage({
   const competition = getCompetitionBySlug(slug);
   if (!competition) notFound();
 
-  const [result, newsNavEnabled, broadcastOverrides] = await Promise.all([
+  const [result, newsNavEnabled, broadcastLoad] = await Promise.all([
     listUpcomingFixtures(competition.slug),
     isPublicNewsNavEnabled(),
     loadBroadcastOverridesFromD1(),
   ]);
+  const broadcastOverrides = broadcastLoad.overrides;
   let relatedNews: PublicNewsArticle[] = [];
   let relatedNewsIntel: Record<string, ArticleIntelligenceSummary> = {};
   if (newsNavEnabled) {

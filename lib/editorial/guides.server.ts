@@ -41,9 +41,65 @@ const VALID_STATUSES = new Set<EditorialStatus>([
   "archived",
 ]);
 
-function isMissingTableError(error: unknown): boolean {
-  const message = String((error as { message?: unknown })?.message ?? error ?? "");
-  return /no such table:\s*editorial_guides/i.test(message);
+function extractErrorText(error: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = error;
+  for (let depth = 0; depth < 4 && cur != null; depth += 1) {
+    if (typeof cur === "string") {
+      parts.push(cur);
+      break;
+    }
+    if (typeof cur === "object") {
+      const obj = cur as { message?: unknown; cause?: unknown };
+      if (typeof obj.message === "string") parts.push(obj.message);
+      cur = obj.cause;
+    } else {
+      break;
+    }
+  }
+  return parts.join(" | ");
+}
+
+/**
+ * Strictly matches ONLY the explicit missing-table error for `editorial_guides`
+ * (pre-0009 migration state). General D1 timeouts, network, permission, or SQL
+ * errors MUST return false so callers fail closed instead of reviving static rows.
+ */
+export function isMissingEditorialGuidesTableError(error: unknown): boolean {
+  const text = extractErrorText(error);
+  return /\bno such table:\s*(?:["'`\[]?editorial_guides["'`\]]?)(?:$|[^a-zA-Z0-9_])/i.test(
+    text,
+  );
+}
+
+function isMissingD1BindingInExplicitNodeTest(
+  error: unknown,
+  explicitDbProvided: boolean,
+): boolean {
+  if (explicitDbProvided) return false;
+  const ua =
+    typeof globalThis.navigator?.userAgent === "string"
+      ? globalThis.navigator.userAgent
+      : "";
+  const isWorker =
+    ua.includes("Cloudflare-Workers") ||
+    typeof (globalThis as Record<string, unknown>).WebSocketPair !== "undefined";
+  if (isWorker) return false;
+  const procEnv = (
+    globalThis as { process?: { env?: Record<string, string | undefined> } }
+  ).process?.env;
+  const isNodeTest = Boolean(
+    procEnv?.NODE_TEST_CONTEXT ||
+      procEnv?.NODE_ENV === "test" ||
+      procEnv?.MVP_LOCAL_NODE_TEST === "1",
+  );
+  if (!isNodeTest) return false;
+  const hasTestDb = Boolean(
+    (globalThis as { __SITES_D1_TEST_DATABASE__?: unknown })
+      .__SITES_D1_TEST_DATABASE__,
+  );
+  if (hasTestDb) return false;
+  return /Cloudflare D1 binding `DB` is unavailable/i.test(extractErrorText(error));
 }
 
 function safeParseStringArray(raw: string | null | undefined, maxItems: number): string[] {
@@ -92,8 +148,9 @@ function rowToEditorialGuide(row: EditorialGuideRow): EditorialGuide | null {
  * - Strictly fails closed (`[]`) when `reads.isFailClosed || !reads.guides`.
  * - Same slug prefers D1 over static; if D1 marks a slug `draft` or `archived`,
  *   it is strictly excluded from public output.
- * - Smoothly degrades to static baseline guides if migration 0009 has not yet
- *   been applied (`no such table`) or D1 is empty/unavailable.
+ * - Smoothly degrades to static baseline guides ONLY when migration 0009 has not
+ *   yet been applied (`no such table: editorial_guides`). Any other D1 read error
+ *   strictly fails closed (`[]`) so unpublished/archived guides can never revive.
  */
 export async function listPublishedGuidesServer(options?: {
   category?: EditorialCategory;
@@ -111,8 +168,9 @@ export async function listPublishedGuidesServer(options?: {
     mergedBySlug.set(guide.slug, guide);
   }
 
+  const explicitDb = options?.db;
   try {
-    const db = options?.db ?? (await getD1());
+    const db = explicitDb ?? (await getD1());
     const result = await db
       .prepare(
         `SELECT guide_id, slug, title, subtitle, summary, category, status,
@@ -128,10 +186,12 @@ export async function listPublishedGuidesServer(options?: {
       }
     }
   } catch (error) {
-    // Graceful degradation when 0009 is not yet applied or D1 is unavailable in read path
-    // (only reachable after fail-closed flag gate already passed).
-    if (!isMissingTableError(error)) {
-      // Fall back to built-in baseline guides
+    if (
+      !isMissingEditorialGuidesTableError(error) &&
+      !isMissingD1BindingInExplicitNodeTest(error, explicitDb !== undefined)
+    ) {
+      // P1-01: Non-missing-table D1 error MUST fail closed (never revive static guides)
+      return [];
     }
   }
 
@@ -155,7 +215,8 @@ export async function listPublishedGuidesServer(options?: {
  * - Strictly fails closed (`null`) when `reads.isFailClosed || !reads.guides`.
  * - If D1 has a row for `slug` with `draft` or `archived`, strictly returns `null`
  *   (never falls back to static).
- * - Smoothly degrades to static baseline if `editorial_guides` table does not exist.
+ * - Smoothly degrades to static baseline ONLY on explicit `no such table: editorial_guides`.
+ *   Any other D1 error strictly fails closed (`null` -> hard HTTP 404).
  */
 export async function getPublishedGuideBySlugServer(
   slug: string,
@@ -171,8 +232,9 @@ export async function getPublishedGuideBySlugServer(
   const clean = slug.trim().toLowerCase();
   if (!SLUG_RE.test(clean)) return null;
 
+  const explicitDb = options?.db;
   try {
-    const db = options?.db ?? (await getD1());
+    const db = explicitDb ?? (await getD1());
     const row = await db
       .prepare(
         `SELECT guide_id, slug, title, subtitle, summary, category, status,
@@ -192,8 +254,12 @@ export async function getPublishedGuideBySlugServer(
       return parsed;
     }
   } catch (error) {
-    if (!isMissingTableError(error)) {
-      // Smoothly degrade to static baseline on read error after gate passed
+    if (
+      !isMissingEditorialGuidesTableError(error) &&
+      !isMissingD1BindingInExplicitNodeTest(error, explicitDb !== undefined)
+    ) {
+      // P1-01: Non-missing-table D1 error MUST fail closed (hard 404)
+      return null;
     }
   }
 

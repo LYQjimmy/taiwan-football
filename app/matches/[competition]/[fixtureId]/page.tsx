@@ -98,10 +98,10 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const homeDisplay = displayTeamName(fixture.homeTeam);
   const awayDisplay = displayTeamName(fixture.awayTeam);
   const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
-  const broadcastOverrides = await loadBroadcastOverridesFromD1();
+  const broadcastLoad = await loadBroadcastOverridesFromD1();
   const broadcast = resolveTaiwanBroadcast(
     { competitionSlug: competition.slug, fixtureId: fixture.id },
-    broadcastOverrides,
+    broadcastLoad.overrides,
   );
   const title = `${homeDisplay} vs ${awayDisplay}｜${competition.shortName}`;
   const description = `${competition.nameZh}：${homeDisplay} 對 ${awayDisplay}，台灣時間 ${kickoff.date} ${kickoff.time} 開踢，台灣合法轉播參考：${broadcast.shortLabelZh}。`;
@@ -182,11 +182,12 @@ export default async function SingleMatchDetailPage({ params }: Props) {
   const competition = getCompetitionBySlug(slug);
   if (!competition) notFound();
 
-  const [detail, reads, broadcastOverrides] = await Promise.all([
+  const [detail, reads, broadcastLoad] = await Promise.all([
     getPublicFixtureDetail(competition.slug, fixtureId),
     deployedReads(),
     loadBroadcastOverridesFromD1(),
   ]);
+  const broadcastOverrides = broadcastLoad.overrides;
 
   if (!detail) notFound();
 
@@ -389,7 +390,9 @@ export default async function SingleMatchDetailPage({ params }: Props) {
                     ? `官方轉播公告查證（${broadcast.verifiedAt}）`
                     : broadcast.verifiedLevel === "unverified_override"
                       ? "自訂覆寫（待查證）"
-                      : "依當屆台灣官方轉播公告為準"}
+                      : broadcast.verifiedLevel === "temporarily_unavailable"
+                        ? "轉播資訊暫時無法確認，請以官方節目表為準"
+                        : "依當屆台灣官方轉播公告為準"}
                   {broadcast.sourceUrl ? (
                     <>
                       {" · "}
