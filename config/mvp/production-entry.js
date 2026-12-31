@@ -7,6 +7,7 @@ const v11Pages = /^\/(?:leagues|matches(?:\/[a-z0-9-]+(?:\/[a-zA-Z0-9_-]+)?)?|se
 const v11Api = /^\/api\/(?:matches|search)\/?$/;
 const guidePages = /^\/guides(?:\/[a-z0-9-]+)?(?:\/|\.rsc)?$/;
 const asset = /^\/(?:_next\/static\/|assets\/)[a-zA-Z0-9_./-]+$|^\/[a-zA-Z0-9_-]+\.(?:svg|png|ico|webp|jpg|jpeg|avif|woff2?)$|^\/manifest\.webmanifest$/;
+const newsAiModelRe = /^gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*$/i;
 
 function grantedMatchProvider(env, now = Date.now()) {
   if (env.MVP_STAGE !== "production" ||
@@ -20,6 +21,14 @@ function grantedMatchProvider(env, now = Date.now()) {
 export default {
   async fetch(request,env,ctx) {
     if (env.MVP_STAGE !== "production" || env.P0_PUBLIC !== "enabled") return deny();
+    if (
+      env.MVP_NEWS_AI_MODEL !== undefined &&
+      (typeof env.MVP_NEWS_AI_MODEL !== "string" ||
+        env.MVP_NEWS_AI_MODEL.length > 64 ||
+        !newsAiModelRe.test(env.MVP_NEWS_AI_MODEL))
+    ) {
+      return deny();
+    }
     const isP0 = (!env.MVP_RELEASE_MODE || env.MVP_RELEASE_MODE === "p0") &&
       env.MVP_MATCHES_READ === "off" && env.MVP_MATCHES_SYNC === "off" &&
       env.MVP_NEWS_READ === "off" && env.MVP_NEWS_INTEL_INGEST === "off" &&

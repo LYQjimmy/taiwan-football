@@ -1,35 +1,49 @@
 import "server-only";
-import { evaluatePublicContentQuality } from "./intelligence/engine";
+import {
+  computeSummarySourceFingerprint,
+  enforceConservativeStageLabel,
+  evaluatePublicContentQuality,
+} from "./intelligence/engine";
 import { isProhibitedSource } from "./intelligence/registry";
 import {
   normalizeTaiwanEntities,
   normalizeTaiwanTermsInText,
 } from "./intelligence/taiwan-terms";
-import type { AiNewsSummary } from "./intelligence/types";
+import type {
+  AiNewsSummary,
+  CredibilityGrade,
+  ValidatedPublicObservation,
+} from "./intelligence/types";
 
 const GEMINI_API_ORIGIN = "https://generativelanguage.googleapis.com";
 const DEFAULT_NEWS_AI_MODEL = "gemini-2.5-flash";
-const MODEL_NAME_RE = /^gemini-[a-z0-9.-]{2,64}$/i;
+export const NEWS_AI_MODEL_RE = /^gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*$/i;
 const DEFAULT_MAX_SUMMARIES_PER_INGEST = 10;
 const DEFAULT_SUMMARIZER_TIMEOUT_MS = 12_000;
-const MAX_HTTP_BODY_BYTES = 256 * 1024;
+export const MAX_SUMMARIZER_RESPONSE_BYTES = 256 * 1024;
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-export type SummarizerObservationInput = {
-  observationId: string;
-  sourceId: string;
-  sourceDisplayName: string;
-  canonicalUrl: string;
-  publishedAt: string;
-  headline: string;
-  excerpt: string;
-  revisionNumber: number;
-  contentHash: string;
-};
+export const SUMMARIZER_ERROR_CODES = [
+  "missing_api_key",
+  "invalid_model",
+  "gemini_429",
+  "gemini_http_5xx",
+  "gemini_http_4xx",
+  "gemini_network_error",
+  "gemini_timeout",
+  "gemini_payload_too_large",
+  "gemini_invalid_output",
+  "quota_exhausted",
+] as const;
+
+export type SummarizerErrorCode = (typeof SUMMARIZER_ERROR_CODES)[number];
+
+export type SummarizerObservationInput = ValidatedPublicObservation;
 
 export type SummarizeNewsEventInput = {
   eventTopicKey: string;
-  observations: readonly SummarizerObservationInput[];
+  observations: readonly ValidatedPublicObservation[];
+  credibilityGrade?: CredibilityGrade;
   existingClubs?: readonly string[];
   existingPlayers?: readonly string[];
 };
@@ -43,6 +57,7 @@ export type SummarizeNewsEventResult =
   | {
       ok: false;
       error: string;
+      errorCode: SummarizerErrorCode;
       httpStatus?: number;
       shouldPauseGemini?: boolean;
     };
@@ -57,14 +72,52 @@ export function isNewsAiSummarizerEnabled(
   return env?.MVP_NEWS_AI_SUMMARIZER === "enabled";
 }
 
+/**
+ * P1-01: Strict fail-closed model resolver (NO `.trim()`, NO silent fallback on invalid input).
+ * Only falls back to `"gemini-2.5-flash"` when `MVP_NEWS_AI_MODEL === undefined`.
+ */
 export function resolveNewsAiModel(
   env: Record<string, string | undefined> | undefined,
-): string {
-  const raw = env?.MVP_NEWS_AI_MODEL?.trim();
-  if (raw && MODEL_NAME_RE.test(raw)) {
-    return raw;
+): { ok: true; model: string } | { ok: false; errorCode: "invalid_model" } {
+  const raw = env?.MVP_NEWS_AI_MODEL;
+  if (raw === undefined) {
+    return { ok: true, model: DEFAULT_NEWS_AI_MODEL };
   }
-  return DEFAULT_NEWS_AI_MODEL;
+  if (
+    typeof raw === "string" &&
+    raw.length <= 64 &&
+    NEWS_AI_MODEL_RE.test(raw)
+  ) {
+    return { ok: true, model: raw };
+  }
+  return { ok: false, errorCode: "invalid_model" };
+}
+
+/**
+ * P1-04: Pre-quota configuration validator run strictly BEFORE reserving any D1 Gemini quota slot.
+ */
+export function validateSummarizerConfig(
+  env: Record<string, string | undefined> | undefined,
+):
+  | { ok: true; model: string; apiKey: string }
+  | { ok: false; disabled: true }
+  | {
+      ok: false;
+      disabled: false;
+      errorCode: "invalid_model" | "missing_api_key";
+    } {
+  if (!isNewsAiSummarizerEnabled(env)) {
+    return { ok: false, disabled: true };
+  }
+  const modelRes = resolveNewsAiModel(env);
+  if (!modelRes.ok) {
+    return { ok: false, disabled: false, errorCode: "invalid_model" };
+  }
+  const apiKey = env?.GEMINI_API_KEY?.trim() ?? "";
+  if (apiKey.length < 20) {
+    return { ok: false, disabled: false, errorCode: "missing_api_key" };
+  }
+  return { ok: true, model: modelRes.model, apiKey };
 }
 
 export function resolveMaxSummariesPerIngest(
@@ -81,27 +134,7 @@ export function resolveMaxSummariesPerIngest(
   return parsed;
 }
 
-export async function computeObservationsSummaryFingerprint(
-  observations: readonly SummarizerObservationInput[],
-): Promise<string> {
-  const canonical = JSON.stringify(
-    observations
-      .map((obs) => ({
-        id: obs.observationId,
-        src: obs.sourceId,
-        rev: obs.revisionNumber,
-        hash: obs.contentHash,
-        headline: obs.headline,
-        excerpt: obs.excerpt,
-      }))
-      .sort((a, b) => a.id.localeCompare(b.id)),
-  );
-  const bytes = new TextEncoder().encode(canonical);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
-}
+export { computeSummarySourceFingerprint };
 
 function cleanPlainText(value: unknown, maxLen: number): string {
   if (typeof value !== "string") return "";
@@ -139,8 +172,7 @@ function defaultStageLabelForCategory(
 
 /**
  * Strictly validates, sanitizes, and Taiwan-normalizes Gemini JSON output.
- * Fails closed on any schema violation, gibberish, slug, BBC ID, canned phrase,
- * or prohibited source mention.
+ * Applies P2-03 conservative stage-label cross-check when `credibilityGrade` is supplied.
  */
 export function validateAndNormalizeAiSummary(
   raw: unknown,
@@ -148,6 +180,7 @@ export function validateAndNormalizeAiSummary(
     sourceFingerprint: string;
     model: string;
     generatedAt: string;
+    credibilityGrade?: CredibilityGrade;
   },
 ): { ok: true; summary: AiNewsSummary } | { ok: false; reason: string } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -220,12 +253,19 @@ export function validateAndNormalizeAiSummary(
   }
 
   const rawStage = cleanSingleLine(obj.stageLabelZh, 24);
-  const stageLabelZh =
+  const baseStageLabelZh =
     rawStage.length >= 2 &&
     !isProhibitedSource(rawStage) &&
     /[\u4e00-\u9fff]/.test(rawStage)
       ? rawStage
       : defaultStageLabelForCategory(category);
+  const stageLabelZh = meta.credibilityGrade
+    ? enforceConservativeStageLabel(
+        baseStageLabelZh,
+        meta.credibilityGrade,
+        category,
+      )
+    : baseStageLabelZh;
 
   const rawClubs = Array.isArray(obj.involvedClubsZh)
     ? obj.involvedClubsZh.filter((v): v is string => typeof v === "string")
@@ -290,7 +330,7 @@ const SYSTEM_PROMPT = [
   "- bulletPointsZh：2–4 點結構化繁中重點整理（每點簡明交代一項具體事實）。",
   "- bodyZh：完整繁中事件概述（100–350 字，說明背景與最新進展，不捏造原文無記載資訊）。",
   '- category：依新聞實際主題判斷，必須是 "transfer"（球員轉會／租借／續約／報價）、"personnel"（傷病／教練／管理層／紀律人事）、或 "major_news"（比賽戰況／女足／聯賽／球團營運／足總公告等焦點新聞）三者之一。',
-  "- stageLabelZh：簡短中文狀態標籤（如「官方宣布」「達成協議」「談判中」「轉會傳聞」「傷病快訊」「教練異動」「足壇焦點」「女足焦點」）。",
+  "- stageLabelZh：簡短中文狀態標籤（非球會第一方官網確認不可使用「官方宣布」「官宣」「正式確認」「正式簽約」）。",
   "- involvedClubsZh：涉及球隊之台灣繁中名稱陣列（若無則空陣列）。",
   "- involvedPlayersZh：涉及球員之台灣繁中名稱陣列（若無則空陣列）。",
 ].join("\n");
@@ -344,19 +384,66 @@ function buildUserPrompt(input: SummarizeNewsEventInput): string {
   return lines.join("\n");
 }
 
-async function readBoundedText(
+/**
+ * P2-02: Streaming byte-bounded response reader.
+ * Cancels the stream immediately when accumulated bytes exceed `maxBytes`
+ * instead of buffering the entire payload in memory via `arrayBuffer()`.
+ */
+export async function readBoundedResponseText(
   response: Response,
-  maxBytes: number = MAX_HTTP_BODY_BYTES,
-): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  maxBytes: number = MAX_SUMMARIZER_RESPONSE_BYTES,
+): Promise<
+  | { ok: true; text: string }
+  | { ok: false; errorCode: "gemini_payload_too_large" | "gemini_network_error" }
+> {
   const lenHeader = response.headers.get("content-length");
-  if (lenHeader && Number(lenHeader) > maxBytes) {
-    return { ok: false, error: "summarizer_response_too_large" };
+  if (lenHeader !== null) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      return { ok: false, errorCode: "gemini_payload_too_large" };
+    }
   }
-  const buf = await response.arrayBuffer();
-  if (buf.byteLength > maxBytes) {
-    return { ok: false, error: "summarizer_response_too_large" };
+
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return { ok: false, errorCode: "gemini_payload_too_large" };
+          }
+          chunks.push(value);
+        }
+      }
+    } catch {
+      await reader.cancel().catch(() => {});
+      return { ok: false, errorCode: "gemini_network_error" };
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: true, text: new TextDecoder("utf-8").decode(merged) };
   }
-  return { ok: true, text: new TextDecoder("utf-8").decode(buf) };
+
+  try {
+    const buf = await response.arrayBuffer();
+    if (buf.byteLength > maxBytes) {
+      return { ok: false, errorCode: "gemini_payload_too_large" };
+    }
+    return { ok: true, text: new TextDecoder("utf-8").decode(buf) };
+  } catch {
+    return { ok: false, errorCode: "gemini_network_error" };
+  }
 }
 
 type GeminiGenerateContentResponse = {
@@ -369,12 +456,12 @@ type GeminiGenerateContentResponse = {
 
 /**
  * Calls Gemini `generateContent` with structured JSON output (`responseMimeType: "application/json"`)
- * to generate a grounded Taiwan zh-TW news summary from verified RSS/official observations.
+ * to generate a grounded Taiwan zh-TW news summary from engine-verified publishable observations.
  *
  * Security & cost guarantees:
- * - Fail-closed unless `MVP_NEWS_AI_SUMMARIZER === "enabled"` and valid `GEMINI_API_KEY` is provided.
+ * - Fail-closed unless `MVP_NEWS_AI_SUMMARIZER === "enabled"`, model is valid, and `GEMINI_API_KEY` >= 20 chars.
  * - API key is sent strictly via `x-goog-api-key` header (never URL query or logs).
- * - Uses `redirect: "manual"` and bounded timeout (default 12s) + bounded response size.
+ * - Uses `redirect: "manual"`, bounded timeout (default 12s), and streaming byte-bounded response reading.
  */
 export async function summarizeNewsEventWithGemini(
   input: SummarizeNewsEventInput,
@@ -382,27 +469,44 @@ export async function summarizeNewsEventWithGemini(
     env?: Record<string, string | undefined>;
     fetchFn?: typeof fetch;
     timeoutMs?: number;
+    maxResponseBytes?: number;
     nowMs?: number;
   } = {},
 ): Promise<SummarizeNewsEventResult> {
-  if (!isNewsAiSummarizerEnabled(options.env)) {
-    return { ok: false, error: "summarizer_disabled" };
-  }
-  const apiKey = options.env?.GEMINI_API_KEY?.trim() ?? "";
-  if (apiKey.length < 20) {
-    return { ok: false, error: "missing_gemini_api_key" };
+  const cfg = validateSummarizerConfig(options.env);
+  if (!cfg.ok) {
+    if (cfg.disabled) {
+      return {
+        ok: false,
+        error: "summarizer_disabled",
+        errorCode: "missing_api_key",
+      };
+    }
+    return {
+      ok: false,
+      error: cfg.errorCode,
+      errorCode: cfg.errorCode,
+    };
   }
   if (!input.observations || input.observations.length === 0) {
-    return { ok: false, error: "no_observations" };
+    return {
+      ok: false,
+      error: "no_observations",
+      errorCode: "gemini_invalid_output",
+    };
   }
 
   const fetchImpl = options.fetchFn ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
-    return { ok: false, error: "fetch_unavailable" };
+    return {
+      ok: false,
+      error: "fetch_unavailable",
+      errorCode: "gemini_network_error",
+    };
   }
 
-  const model = resolveNewsAiModel(options.env);
-  const sourceFingerprint = await computeObservationsSummaryFingerprint(
+  const { model, apiKey } = cfg;
+  const sourceFingerprint = await computeSummarySourceFingerprint(
     input.observations,
   );
   const endpoint = `${GEMINI_API_ORIGIN}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
@@ -442,41 +546,55 @@ export async function summarizeNewsEventWithGemini(
       signal: controller.signal,
     });
     if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => {});
       return {
         ok: false,
         error: "summarizer_redirect_blocked",
+        errorCode: "gemini_network_error",
         httpStatus: response.status,
       };
     }
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       const shouldPauseGemini =
         response.status === 429 ||
         response.status === 401 ||
         response.status === 403;
+      const errorCode: SummarizerErrorCode =
+        response.status === 429
+          ? "gemini_429"
+          : response.status >= 500
+            ? "gemini_http_5xx"
+            : "gemini_http_4xx";
       return {
         ok: false,
-        error:
-          response.status === 429
-            ? "model_quota_429"
-            : response.status === 401 || response.status === 403
-              ? "model_permission"
-              : response.status >= 500
-                ? "summarizer_5xx"
-                : `summarizer_http_${response.status}`,
+        error: errorCode,
+        errorCode,
         httpStatus: response.status,
         shouldPauseGemini,
       };
     }
-    const read = await readBoundedText(response);
+    const read = await readBoundedResponseText(
+      response,
+      options.maxResponseBytes ?? MAX_SUMMARIZER_RESPONSE_BYTES,
+    );
     if (!read.ok) {
-      return { ok: false, error: read.error, httpStatus: response.status };
+      return {
+        ok: false,
+        error: read.errorCode,
+        errorCode: read.errorCode,
+        httpStatus: response.status,
+      };
     }
     bodyText = read.text;
   } catch (err) {
     const name = err instanceof Error ? err.name : "";
+    const errorCode: SummarizerErrorCode =
+      name === "AbortError" ? "gemini_timeout" : "gemini_network_error";
     return {
       ok: false,
-      error: name === "AbortError" ? "summarizer_timeout" : "summarizer_network_error",
+      error: errorCode,
+      errorCode,
     };
   } finally {
     clearTimeout(timer);
@@ -489,6 +607,7 @@ export async function summarizeNewsEventWithGemini(
     return {
       ok: false,
       error: "summarizer_invalid_envelope_json",
+      errorCode: "gemini_invalid_output",
       httpStatus: response.status,
     };
   }
@@ -501,6 +620,7 @@ export async function summarizeNewsEventWithGemini(
     return {
       ok: false,
       error: "summarizer_empty_output",
+      errorCode: "gemini_invalid_output",
       httpStatus: response.status,
     };
   }
@@ -512,6 +632,7 @@ export async function summarizeNewsEventWithGemini(
     return {
       ok: false,
       error: "summarizer_invalid_payload_json",
+      errorCode: "gemini_invalid_output",
       httpStatus: response.status,
     };
   }
@@ -520,11 +641,13 @@ export async function summarizeNewsEventWithGemini(
     sourceFingerprint,
     model,
     generatedAt: new Date(options.nowMs ?? Date.now()).toISOString(),
+    credibilityGrade: input.credibilityGrade,
   });
   if (!validated.ok) {
     return {
       ok: false,
       error: validated.reason,
+      errorCode: "gemini_invalid_output",
       httpStatus: response.status,
     };
   }
@@ -537,11 +660,34 @@ export async function summarizeNewsEventWithGemini(
 }
 
 /**
+ * Returns true when `article_revisions.public_snapshot_json` carries a persisted
+ * `aiSummary` block (used at read time to detect stale/revoked-source AI summaries).
+ */
+export function hasAiSummaryInSnapshot(
+  snapshotJson: string | null | undefined,
+): boolean {
+  if (!snapshotJson) return false;
+  try {
+    const parsed = JSON.parse(snapshotJson) as unknown;
+    return Boolean(
+      parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Object.hasOwn(parsed, "aiSummary") &&
+        (parsed as Record<string, unknown>).aiSummary != null,
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Extracts and re-validates a persisted `AiNewsSummary` from `article_revisions.public_snapshot_json`.
  * Returns `null` if absent, malformed, or failing the anti-gibberish quality gate.
  */
 export function extractValidAiSummaryFromSnapshot(
   snapshotJson: string | null | undefined,
+  credibilityGrade?: CredibilityGrade,
 ): AiNewsSummary | null {
   if (!snapshotJson) return null;
   let parsed: unknown;
@@ -570,6 +716,7 @@ export function extractValidAiSummaryFromSnapshot(
     sourceFingerprint,
     model,
     generatedAt,
+    credibilityGrade,
   });
   return validated.ok ? validated.summary : null;
 }

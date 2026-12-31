@@ -7,6 +7,7 @@ import type { AdminEnv } from "../lib/admin/identity.server";
 
 import { news433, type ScheduleEnv } from "../lib/news/schedule.server";
 import { runScheduledNewsIntelCycle } from "../lib/news/intelligence/pipeline.server";
+import { getPublishedNewsArticleWithIntelligence } from "../lib/news/public.server";
 import type { ProviderFetchRequest } from "../lib/news/intelligence/types";
 import { resolveDeployedReadsFromEnv, type DeployedReadsEnv } from "../db";
 import {
@@ -279,6 +280,8 @@ const worker = {
             summarizedCount: result.ingested.summarizedCount,
             skippedAlreadySummarized: result.ingested.skippedAlreadySummarized,
             pendingSummaryCount: result.ingested.pendingSummaryCount,
+            summarizerFailedCount: result.ingested.summarizerFailedCount,
+            summarizerErrorCodes: result.ingested.summarizerErrorCodes,
             quotaHalted: result.quotaHalted,
           },
           { status: 200, headers: privHeaders },
@@ -416,6 +419,25 @@ const worker = {
         db: env.DB,
       });
       if (!guide) {
+        return new Response(null, {
+          status: 404,
+          headers: {
+            "Cache-Control": "private, no-store",
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
+          },
+        });
+      }
+    }
+
+    const newsDetailMatch = url.pathname.match(
+      /^\/transfer-news\/([^/]+?)(?:\.rsc)?\/?$/,
+    );
+    if (newsDetailMatch) {
+      const article = await getPublishedNewsArticleWithIntelligence(
+        newsDetailMatch[1],
+        env.DB,
+      ).catch(() => null);
+      if (!article) {
         return new Response(null, {
           status: 404,
           headers: {

@@ -18,6 +18,7 @@ const VALID_MATCHES_SYNC = new Set(["football-data", "api-football", "off"]);
 const VALID_ENABLED_OFF = new Set(["enabled", "off"]);
 const VALID_PROD_NEWS_READ = new Set(["multi-source", "off"]);
 const GRANT_REF_RE = /^[A-Za-z0-9_-]{6,80}$/;
+const NEWS_AI_MODEL_RE = /^gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*$/i;
 
 function isExact(value, set) {
   return typeof value === "string" && set.has(value);
@@ -33,6 +34,7 @@ export function parseReleaseArgs(argv) {
     newsRead: undefined,
     newsIntelIngest: "off",
     newsAiSummarizer: undefined,
+    newsAiModel: undefined,
     guides: undefined,
     editorialAdminIngest: undefined,
     buildFolder: "",
@@ -57,6 +59,8 @@ export function parseReleaseArgs(argv) {
       args.newsIntelIngest = argv[++i] ?? "";
     } else if (token === "--news-ai-summarizer") {
       args.newsAiSummarizer = argv[++i] ?? "";
+    } else if (token === "--news-ai-model") {
+      args.newsAiModel = argv[++i] ?? "";
     } else if (token === "--guides") {
       args.guides = argv[++i] ?? "";
     } else if (token === "--editorial-admin-ingest") {
@@ -129,6 +133,16 @@ export function validateAndResolveReleaseVars(options, nowMs = Date.now()) {
 
   let newsRead = options.newsRead;
   let newsAiSummarizer = options.newsAiSummarizer;
+  const newsAiModel = options.newsAiModel;
+  if (newsAiModel !== undefined) {
+    if (
+      typeof newsAiModel !== "string" ||
+      newsAiModel.length > 64 ||
+      !NEWS_AI_MODEL_RE.test(newsAiModel)
+    ) {
+      throw new Error(`invalid_news_ai_model:${JSON.stringify(newsAiModel)}`);
+    }
+  }
   if (mode === "v1.1-matches") {
     if (newsRead === undefined) newsRead = "off";
     if (newsAiSummarizer === undefined) newsAiSummarizer = "off";
@@ -140,6 +154,9 @@ export function validateAndResolveReleaseVars(options, nowMs = Date.now()) {
     }
     if (newsAiSummarizer !== "off") {
       throw new Error(`forbidden_news_ai_summarizer_in_v11:${JSON.stringify(newsAiSummarizer)}`);
+    }
+    if (newsAiModel !== undefined) {
+      throw new Error(`forbidden_news_ai_model_in_v11:${JSON.stringify(newsAiModel)}`);
     }
   } else {
     if (newsRead === undefined) newsRead = "multi-source";
@@ -198,7 +215,10 @@ export function validateAndResolveReleaseVars(options, nowMs = Date.now()) {
     MVP_MATCHES_SYNC: matchesSync,
     MVP_NEWS_INTEL_INGEST: newsIntelIngest,
     ...(mode !== "v1.1-matches"
-      ? { MVP_NEWS_AI_SUMMARIZER: newsAiSummarizer }
+      ? {
+          MVP_NEWS_AI_SUMMARIZER: newsAiSummarizer,
+          ...(newsAiModel !== undefined ? { MVP_NEWS_AI_MODEL: newsAiModel } : {}),
+        }
       : {}),
     MVP_GUIDES_ENABLED: guides,
     ...(mode === "v1.3-full"
@@ -250,6 +270,9 @@ export function buildReleaseWranglerConfig({
   }
   if (releaseVars.MVP_RELEASE_MODE === "v1.1-matches") {
     delete nextVars.MVP_NEWS_AI_SUMMARIZER;
+    delete nextVars.MVP_NEWS_AI_MODEL;
+  } else if (releaseVars.MVP_NEWS_AI_MODEL === undefined) {
+    delete nextVars.MVP_NEWS_AI_MODEL;
   }
   if (releaseVars.MVP_RELEASE_MODE !== "v1.3-full") {
     delete nextVars.MVP_EDITORIAL_ADMIN_INGEST;

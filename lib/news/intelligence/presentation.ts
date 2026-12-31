@@ -44,14 +44,6 @@ export function isPublishablePublicArticleContent(
   return evaluatePublicContentQuality(title, summary);
 }
 
-const AUTHORIZED_PUBLIC_DOMAINS: readonly string[] = [
-  ...new Set(
-    DEFAULT_SOURCE_REGISTRY.filter((entry) => !entry.prohibited).flatMap(
-      (entry) => entry.allowedDomains.map((d) => d.toLowerCase().replace(/^\.+/, "")),
-    ),
-  ),
-];
-
 export function isAuthorizedPublicSourceUrl(rawUrl: string): boolean {
   if (!isValidStrictHttpsUrl(rawUrl) || isProhibitedSource(rawUrl)) {
     return false;
@@ -67,9 +59,7 @@ export function isAuthorizedPublicSourceUrl(rawUrl: string): boolean {
     ) {
       return false;
     }
-    return AUTHORIZED_PUBLIC_DOMAINS.some(
-      (domain) => host === domain || host.endsWith("." + domain),
-    );
+    return true;
   } catch {
     return false;
   }

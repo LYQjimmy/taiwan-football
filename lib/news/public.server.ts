@@ -6,6 +6,7 @@ import { citedFacts, claimBinding, supportedClaim, eligibleEvidence, evidenceRel
 import { READABLE_EVENT, PENDING_ARTICLE } from "./publication";
 import { deployedReads, getD1, type DeployedReads } from "../../db";
 import { allowedEdition } from "../mvp-release";
+import { enforceConservativeStageLabel } from "./intelligence/engine";
 import {
   INTEL_ARTICLE_SCHEMA_VERSION,
   reverifyIntelEventForPublicRead,
@@ -18,7 +19,10 @@ import {
   type ArticleIntelligenceSummary,
 } from "./intelligence/presentation";
 import { normalizeTaiwanEntities } from "./intelligence/taiwan-terms";
-import { extractValidAiSummaryFromSnapshot } from "./summarizer.server";
+import {
+  extractValidAiSummaryFromSnapshot,
+  hasAiSummaryInSnapshot,
+} from "./summarizer.server";
 
 export type PublicNewsSource = {
   name: string;
@@ -225,12 +229,36 @@ async function verifiedIntelArticle(
     nowMs,
   );
   if (!verified) return null;
-  const { event } = verified;
+  const { event, sourceFingerprint } = verified;
 
-  const aiSummary = extractValidAiSummaryFromSnapshot(row.public_snapshot_json);
+  const hasStoredAiSummary = hasAiSummaryInSnapshot(row.public_snapshot_json);
+  const parsedAiSummary = extractValidAiSummaryFromSnapshot(
+    row.public_snapshot_json,
+    event.credibility.grade,
+  );
+  // P1-02: Strict read-time source fingerprint verification.
+  // If any contributing source expired, was revoked, or changed since AI generation,
+  // discard the stale AI summary immediately (never leak revoked source content!).
+  const aiSummary =
+    parsedAiSummary &&
+    sourceFingerprint.length > 0 &&
+    parsedAiSummary.sourceFingerprint === sourceFingerprint
+      ? parsedAiSummary
+      : null;
+  if (hasStoredAiSummary && !aiSummary) {
+    return null;
+  }
+
   const effectiveCategory = aiSummary ? aiSummary.category : event.category;
   const effectiveTitle = aiSummary ? aiSummary.titleZh : event.titleZh;
   const effectiveSummary = aiSummary ? aiSummary.summaryZh : event.summaryZh;
+  const effectiveStageLabelZh = aiSummary
+    ? enforceConservativeStageLabel(
+        aiSummary.stageLabelZh,
+        event.credibility.grade,
+        effectiveCategory,
+      )
+    : undefined;
 
   // Read-time Fail-Closed Anti-Gibberish Gate:
   // Even if legacy gibberish/slug/canned rows exist in D1, never render them publicly.
@@ -296,7 +324,7 @@ async function verifiedIntelArticle(
       ? {
           bullet_points: aiSummary.bulletPointsZh,
           body: aiSummary.bodyZh,
-          stage_label_zh: aiSummary.stageLabelZh,
+          stage_label_zh: effectiveStageLabelZh,
           ai_summarized: true,
         }
       : {

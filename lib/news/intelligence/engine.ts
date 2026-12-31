@@ -24,6 +24,7 @@ import type {
   SourceRegistryEntry,
   TransferTimelineEntry,
   TransferTimelineStage,
+  ValidatedPublicObservation,
   VerifiedSourceLink,
 } from "./types";
 
@@ -845,6 +846,69 @@ export function evaluatePublicContentQuality(
   };
 }
 
+const OVERCLAIM_OFFICIAL_STAGE_RE =
+  /官方(?:宣布|確認|公告|簽約|定案)|官宣|正式(?:確認|簽約|加盟|公告|拍板|定案)|已定案|確定加盟|已完成簽約/i;
+const OVERCLAIM_AGREEMENT_STAGE_RE = /達成協議|體檢|已簽約/i;
+
+/**
+ * P2-03: Cross-checks AI-generated `stageLabelZh` against deterministic engine
+ * credibility grade so non-`official_confirmed` events NEVER display exaggerated
+ * official confirmation labels ("官方宣布", "官宣", "正式簽約", etc.).
+ */
+export function enforceConservativeStageLabel(
+  stageLabelZh: string,
+  grade: CredibilityGrade,
+  category: "transfer" | "personnel" | "major_news",
+): string {
+  const clean = stageLabelZh.trim();
+  if (grade === "official_confirmed") {
+    return clean || "官方確認";
+  }
+  if (OVERCLAIM_OFFICIAL_STAGE_RE.test(clean)) {
+    if (grade === "disputed") return "說法不一";
+    if (grade === "unverified") return "市場傳聞";
+    return category === "transfer" ? "進展中" : "媒體報導";
+  }
+  if (grade === "disputed") {
+    return "說法不一";
+  }
+  if (grade === "unverified" && OVERCLAIM_AGREEMENT_STAGE_RE.test(clean)) {
+    return "市場傳聞";
+  }
+  if (!clean) {
+    if (grade === "unverified") return "市場傳聞";
+    return category === "transfer" ? "進展中" : "媒體報導";
+  }
+  return clean;
+}
+
+/**
+ * P1-02 / P1-03: Single deterministic SHA-256 fingerprint computed exclusively
+ * from engine-verified publishable observations. Shared identically across
+ * write-time AI summary persistence and read-time live re-verification.
+ */
+export async function computeSummarySourceFingerprint(
+  observations: readonly ValidatedPublicObservation[],
+): Promise<string> {
+  const canonical = JSON.stringify(
+    observations
+      .map((obs) => ({
+        id: obs.observationId,
+        src: obs.sourceId,
+        url: obs.canonicalUrl,
+        pub: obs.publishedAt,
+        headline: obs.headline,
+        excerpt: obs.excerpt,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  );
+  const bytes = new TextEncoder().encode(canonical);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 function buildGroundedZhSummary(
   topicKey: string,
   players: readonly string[],
@@ -1108,6 +1172,18 @@ export function aggregateNewsIntelligence(
       attributedToSourceId: obs.originSourceId ?? null,
     }));
 
+    const publicObservations: ValidatedPublicObservation[] = publicGroup.map(
+      ({ obs, entry }) => ({
+        observationId: obs.observationId,
+        sourceId: entry.sourceId,
+        sourceDisplayName: entry.displayName,
+        canonicalUrl: obs.canonicalUrl,
+        publishedAt: obs.publishedAt,
+        headline: obs.headline,
+        excerpt: obs.excerpt,
+      }),
+    );
+
     events.push({
       eventTopicKey: topicKey,
       category: factBase[0].obs.category,
@@ -1127,6 +1203,7 @@ export function aggregateNewsIntelligence(
       contradictions,
       timeline,
       originalSources,
+      publicObservations,
       publicationGate,
       rejectedObservations: rejected.filter((r) =>
         group.some((g) => g.obs.sourceId === r.sourceId),

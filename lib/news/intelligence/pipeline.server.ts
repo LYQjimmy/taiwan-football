@@ -11,6 +11,8 @@ import {
 import type { Lease } from "../write-fence.server";
 import {
   aggregateNewsIntelligence,
+  computeSummarySourceFingerprint,
+  enforceConservativeStageLabel,
   evaluatePublicContentQuality,
 } from "./engine";
 import { NewsProviderRouter } from "./providers";
@@ -24,12 +26,12 @@ import {
 } from "./registry";
 import { normalizeTaiwanEntities } from "./taiwan-terms";
 import {
-  computeObservationsSummaryFingerprint,
   extractValidAiSummaryFromSnapshot,
   isNewsAiSummarizerEnabled,
   resolveMaxSummariesPerIngest,
   summarizeNewsEventWithGemini,
-  type SummarizerObservationInput,
+  validateSummarizerConfig,
+  type SummarizerErrorCode,
 } from "../summarizer.server";
 import type {
   AggregatedNewsEvent,
@@ -405,6 +407,7 @@ export type TopicSummaryOutcome =
   | "summarized"
   | "skipped_already_summarized"
   | "pending_summary"
+  | "failed"
   | "none";
 
 export type RecomputeTopicOptions = {
@@ -436,6 +439,7 @@ export async function recomputeTopicIntelligence(
   articleStatus: "published" | "draft" | "withdrawn" | "none";
   evidenceHash: string | null;
   summaryOutcome: TopicSummaryOutcome;
+  summaryErrorCode: SummarizerErrorCode | null;
 }> {
   const topicKey = normalizeTopicKey(rawTopicKey);
   const nowIso = new Date(nowMs).toISOString();
@@ -492,6 +496,7 @@ export async function recomputeTopicIntelligence(
         articleStatus: "none",
         evidenceHash: null,
         summaryOutcome: "none",
+        summaryErrorCode: null,
       };
     }
     const emptyHash = await sha256Hex(`empty:${topicKey}:${nowIso}`);
@@ -569,6 +574,7 @@ export async function recomputeTopicIntelligence(
       articleStatus: "withdrawn",
       evidenceHash: emptyHash,
       summaryOutcome: "none",
+      summaryErrorCode: null,
     };
   }
 
@@ -585,37 +591,22 @@ export async function recomputeTopicIntelligence(
     !aggregated.publicationGate.blocked;
   const operatorDeniedExact = existingIntel?.review_state === expectedDeniedState;
 
-  // Build publishable-only inputs for AI summarization (strictly isolating metadata_only & ai_search!)
-  const publishableInputs: SummarizerObservationInput[] = [];
-  for (const row of rows) {
-    const entry = registry.get(row.source_id);
-    const auth = validateSourceAuthorization(entry, nowMs);
-    if (!entry || !auth.allowed || !auth.canAutoPublish) continue;
-    if (row.grant_ref && row.grant_ref !== entry.grantRef) continue;
-    if (!isAllowedSourceUrl(entry, row.canonical_url)) continue;
-    publishableInputs.push({
-      observationId: row.observation_id,
-      sourceId: entry.sourceId,
-      sourceDisplayName: entry.displayName,
-      canonicalUrl: row.canonical_url,
-      publishedAt: row.published_at,
-      headline: row.headline,
-      excerpt: row.excerpt,
-      revisionNumber: row.revision_number,
-      contentHash: row.content_hash,
-    });
-  }
-
+  // P1-03: Single source of truth — use ONLY engine-verified publishable observations
+  // (already filtered for authorization, canAutoPublish, domain allowlist, Romano block,
+  // prompt injection rejection, and cited URL checks).
+  const publishableInputs = aggregated.publicObservations;
   const sourceFingerprint =
     publishableInputs.length > 0
-      ? await computeObservationsSummaryFingerprint(publishableInputs)
+      ? await computeSummarySourceFingerprint(publishableInputs)
       : "";
   const cachedAiSummary = extractValidAiSummaryFromSnapshot(
     existingIntel?.public_snapshot_json,
+    aggregated.credibility.grade,
   );
 
   let aiSummary: AiNewsSummary | null = null;
   let summaryOutcome: TopicSummaryOutcome = "none";
+  let summaryErrorCode: SummarizerErrorCode | null = null;
 
   if (
     cachedAiSummary &&
@@ -632,47 +623,63 @@ export async function recomputeTopicIntelligence(
     (aggregated.publicationGate.canAutoPublish || operatorApprovedExact) &&
     isNewsAiSummarizerEnabled(options.env)
   ) {
-    const budget = options.summarizerBudget;
-    const canSpendBudget = !budget || (budget.remaining > 0 && !budget.quotaHalted);
-    if (canSpendBudget) {
-      const slot = await reserveIntelGeminiQuota(db, options.env, nowMs);
-      if (slot.ok) {
-        if (budget) budget.remaining -= 1;
-        const sumRes = await summarizeNewsEventWithGemini(
-          {
-            eventTopicKey: topicKey,
-            observations: publishableInputs,
-            existingClubs: aggregated.clubs,
-            existingPlayers: aggregated.players,
-          },
-          {
-            env: options.env,
-            fetchFn: options.fetchFn,
-            nowMs,
-          },
-        );
-        if (sumRes.ok) {
-          aiSummary = sumRes.summary;
-          summaryOutcome = "summarized";
-        } else {
-          if (sumRes.shouldPauseGemini) {
-            await pauseIntelGemini(db, sumRes.error, nowMs);
-            if (budget) budget.quotaHalted = true;
-          }
-          summaryOutcome = "pending_summary";
-        }
+    // P1-04: Validate model & API key STRICTLY BEFORE reserving any D1 Gemini quota slot!
+    const cfgCheck = validateSummarizerConfig(options.env);
+    if (!cfgCheck.ok) {
+      if (!cfgCheck.disabled) {
+        summaryOutcome = "failed";
+        summaryErrorCode = cfgCheck.errorCode;
       } else {
-        if (
-          budget &&
-          (slot.reason.startsWith("paused:") ||
-            slot.reason === "model_quota_exhausted")
-        ) {
-          budget.quotaHalted = true;
-        }
         summaryOutcome = "pending_summary";
       }
     } else {
-      summaryOutcome = "pending_summary";
+      const budget = options.summarizerBudget;
+      if (budget && budget.quotaHalted) {
+        summaryOutcome = "pending_summary";
+      } else if (budget && budget.remaining <= 0) {
+        // Expected batch queuing beyond per-ingest cap (NOT a failure)
+        summaryOutcome = "pending_summary";
+      } else {
+        const slot = await reserveIntelGeminiQuota(db, options.env, nowMs);
+        if (slot.ok) {
+          if (budget) budget.remaining -= 1;
+          const sumRes = await summarizeNewsEventWithGemini(
+            {
+              eventTopicKey: topicKey,
+              observations: publishableInputs,
+              credibilityGrade: aggregated.credibility.grade,
+              existingClubs: aggregated.clubs,
+              existingPlayers: aggregated.players,
+            },
+            {
+              env: options.env,
+              fetchFn: options.fetchFn,
+              nowMs,
+            },
+          );
+          if (sumRes.ok) {
+            aiSummary = sumRes.summary;
+            summaryOutcome = "summarized";
+          } else {
+            if (sumRes.shouldPauseGemini) {
+              await pauseIntelGemini(db, sumRes.errorCode, nowMs);
+              if (budget) budget.quotaHalted = true;
+            }
+            summaryOutcome = "failed";
+            summaryErrorCode = sumRes.errorCode;
+          }
+        } else {
+          if (
+            budget &&
+            (slot.reason.startsWith("paused:") ||
+              slot.reason === "model_quota_exhausted")
+          ) {
+            budget.quotaHalted = true;
+          }
+          summaryOutcome = "failed";
+          summaryErrorCode = "quota_exhausted";
+        }
+      }
     }
   }
 
@@ -681,7 +688,11 @@ export async function recomputeTopicIntelligence(
   const finalBody = aiSummary ? aiSummary.bodyZh : null;
   const finalCategory = aiSummary ? aiSummary.category : aggregated.category;
   const finalStageLabelZh = aiSummary
-    ? aiSummary.stageLabelZh
+    ? enforceConservativeStageLabel(
+        aiSummary.stageLabelZh,
+        aggregated.credibility.grade,
+        finalCategory,
+      )
     : aggregated.latestStageLabelZh;
   const finalPlayers = aiSummary
     ? normalizeTaiwanEntities(
@@ -751,6 +762,7 @@ export async function recomputeTopicIntelligence(
       articleStatus: nextArticleStatus,
       evidenceHash,
       summaryOutcome,
+      summaryErrorCode,
     };
   }
 
@@ -959,6 +971,7 @@ export async function recomputeTopicIntelligence(
     articleStatus: nextArticleStatus,
     evidenceHash,
     summaryOutcome,
+    summaryErrorCode,
   };
 }
 
@@ -988,6 +1001,8 @@ export async function ingestMultiSourceObservations(
   summarizedCount: number;
   skippedAlreadySummarized: number;
   pendingSummaryCount: number;
+  summarizerFailedCount: number;
+  summarizerErrorCodes: SummarizerErrorCode[];
   summarizerQuotaHalted: boolean;
 }> {
   const nowMs = options.nowMs ?? Date.now();
@@ -1124,6 +1139,8 @@ export async function ingestMultiSourceObservations(
   let summarizedCount = 0;
   let skippedAlreadySummarized = 0;
   let pendingSummaryCount = 0;
+  let summarizerFailedCount = 0;
+  const summarizerErrorCodeSet = new Set<SummarizerErrorCode>();
 
   const recalculated = [];
   for (const topicKey of touchedTopics) {
@@ -1135,6 +1152,12 @@ export async function ingestMultiSourceObservations(
     if (res.summaryOutcome === "summarized") summarizedCount += 1;
     else if (res.summaryOutcome === "skipped_already_summarized") {
       skippedAlreadySummarized += 1;
+    } else if (res.summaryOutcome === "failed") {
+      summarizerFailedCount += 1;
+      pendingSummaryCount += 1;
+      if (res.summaryErrorCode) {
+        summarizerErrorCodeSet.add(res.summaryErrorCode);
+      }
     } else if (res.summaryOutcome === "pending_summary") {
       pendingSummaryCount += 1;
     }
@@ -1155,6 +1178,8 @@ export async function ingestMultiSourceObservations(
     summarizedCount,
     skippedAlreadySummarized,
     pendingSummaryCount,
+    summarizerFailedCount,
+    summarizerErrorCodes: [...summarizerErrorCodeSet],
     summarizerQuotaHalted: summarizerBudget.quotaHalted,
   };
 }
@@ -1503,6 +1528,7 @@ export async function reverifyIntelEventForPublicRead(
 ): Promise<{
   event: AggregatedNewsEvent;
   evidenceHash: string;
+  sourceFingerprint: string;
 } | null> {
   const [registry, obsRes] = await Promise.all([
     loadSourceRegistryFromD1(db),
@@ -1529,13 +1555,18 @@ export async function reverifyIntelEventForPublicRead(
   if (aggregated.publicationGate.blocked) return null;
   if (aggregated.credibility.hasContradiction) return null;
 
-  const evidenceHash = await computeEventEvidenceHash(aggregated, rows);
+  const [evidenceHash, sourceFingerprint] = await Promise.all([
+    computeEventEvidenceHash(aggregated, rows),
+    aggregated.publicObservations.length > 0
+      ? computeSummarySourceFingerprint(aggregated.publicObservations)
+      : Promise.resolve(""),
+  ]);
   if (aggregated.publicationGate.canAutoPublish) {
-    return { event: aggregated, evidenceHash };
+    return { event: aggregated, evidenceHash, sourceFingerprint };
   }
   // Requires explicit operator approval bound to THIS exact live evidenceHash
   if (reviewState === `reviewed:intel:${evidenceHash}`) {
-    return { event: aggregated, evidenceHash };
+    return { event: aggregated, evidenceHash, sourceFingerprint };
   }
   return null;
 }

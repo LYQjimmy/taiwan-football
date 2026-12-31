@@ -550,16 +550,92 @@ function decodeXmlEntities(input: string): string {
     });
 }
 
-function stripXmlTags(input: string): string {
-  // Unwrap CDATA first, decode entity-encoded HTML (e.g. Guardian `&lt;p&gt;`),
-  // strip scripts/styles/tags, then decode any residual entities cleanly.
-  const unwrapped = input.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
-  const decodedFirst = decodeXmlEntities(unwrapped);
-  const stripped = decodedFirst
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ");
-  return decodeXmlEntities(stripped)
+const MAX_RSS_FIELD_CHARS = 32_768;
+
+function stripTagBlockLinear(text: string, tagName: string): string {
+  const lower = text.toLowerCase();
+  const openPrefix = `<${tagName}`;
+  const closeToken = `</${tagName}>`;
+  const parts: string[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const start = lower.indexOf(openPrefix, pos);
+    if (start === -1) {
+      parts.push(text.slice(pos));
+      break;
+    }
+    const nextChar = lower[start + openPrefix.length];
+    const isBoundary =
+      nextChar === undefined ||
+      nextChar === ">" ||
+      nextChar === "/" ||
+      nextChar === " " ||
+      nextChar === "\t" ||
+      nextChar === "\n" ||
+      nextChar === "\r";
+    if (!isBoundary) {
+      parts.push(text.slice(pos, start + openPrefix.length));
+      pos = start + openPrefix.length;
+      continue;
+    }
+    if (start > pos) parts.push(text.slice(pos, start));
+    parts.push(" ");
+    const end = lower.indexOf(closeToken, start + openPrefix.length);
+    if (end === -1) {
+      break;
+    }
+    pos = end + closeToken.length;
+  }
+  return parts.join("");
+}
+
+function stripAngleBracketTagsLinear(text: string): string {
+  const parts: string[] = [];
+  let inTag = false;
+  let segmentStart = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (!inTag) {
+      if (code === 60 /* '<' */) {
+        if (i > segmentStart) parts.push(text.slice(segmentStart, i));
+        parts.push(" ");
+        inTag = true;
+      }
+    } else if (code === 62 /* '>' */) {
+      inTag = false;
+      segmentStart = i + 1;
+    }
+  }
+  if (!inTag && segmentStart < text.length) {
+    parts.push(text.slice(segmentStart));
+  }
+  return parts.join("");
+}
+
+/**
+ * Strict O(n) linear-time XML/HTML tag stripper with per-field size cap (32,768 chars)
+ * and bounded multi-layer entity decode loop (max 3 passes) to prevent ReDoS
+ * backtracking on malformed inputs (e.g. 16,000+ unclosed `&lt;`) while removing
+ * double/triple-encoded script/HTML tags cleanly.
+ */
+export function stripXmlTags(input: string): string {
+  if (!input) return "";
+  let current =
+    input.length > MAX_RSS_FIELD_CHARS
+      ? input.slice(0, MAX_RSS_FIELD_CHARS)
+      : input;
+  current = current.replaceAll("<![CDATA[", "").replaceAll("]]>", "");
+
+  for (let round = 0; round < 3; round += 1) {
+    const prev = current;
+    const decoded = decodeXmlEntities(current);
+    const noScript = stripTagBlockLinear(decoded, "script");
+    const noStyle = stripTagBlockLinear(noScript, "style");
+    current = stripAngleBracketTagsLinear(noStyle);
+    if (current === prev) break;
+  }
+
+  return decodeXmlEntities(current)
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();

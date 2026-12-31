@@ -226,6 +226,16 @@ export type AiNewsSummary = {
   generatedAt: string;
 };
 
+export type ValidatedPublicObservation = {
+  observationId: string;
+  sourceId: string;
+  sourceDisplayName: string;
+  canonicalUrl: string;
+  publishedAt: string;
+  headline: string;
+  excerpt: string;
+};
+
 export type PublicContentQualityCheck = {
   ok: boolean;
   reasons: string[];
@@ -326,6 +336,8 @@ export type AggregatedNewsEvent = {
   contradictions: ContradictionFinding[];
   timeline: TransferTimelineEntry[];
   originalSources: VerifiedSourceLink[];
+  /** Engine-verified publishable observations (single source of truth for AI input & sourceFingerprint). */
+  publicObservations: ValidatedPublicObservation[];
   publicationGate: PublicationGateDecision;
   rejectedObservations: RejectedObservationRecord[];
 };

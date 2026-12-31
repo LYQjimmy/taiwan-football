@@ -18,6 +18,7 @@ export type DeployedReadsEnv = MatchRelease & {
   MVP_MATCHES_READ?: string;
   MVP_NEWS_INTEL_INGEST?: string;
   MVP_NEWS_AI_SUMMARIZER?: string;
+  MVP_NEWS_AI_MODEL?: string;
   MVP_GUIDES_ENABLED?: string;
   MVP_EDITORIAL_ADMIN_INGEST?: string;
   MVP_RELEASE_MODE?: string;
@@ -109,6 +110,17 @@ function isExactNewsReadProd(value: unknown): boolean {
   return value === "multi-source" || value === "off";
 }
 
+const NEWS_AI_MODEL_RE = /^gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*$/i;
+
+function isValidOptionalNewsAiModel(value: unknown): boolean {
+  return (
+    value === undefined ||
+    (typeof value === "string" &&
+      value.length <= 64 &&
+      NEWS_AI_MODEL_RE.test(value))
+  );
+}
+
 function isKnownReleaseMode(value: unknown): boolean {
   return (
     value === "p0" ||
@@ -134,6 +146,10 @@ export function resolveDeployedReadsFromEnv(
   env: DeployedReadsEnv | null | undefined,
 ): DeployedReads {
   if (!env || typeof env !== "object") {
+    return CLOSED_DEPLOYED_READS;
+  }
+
+  if (!isValidOptionalNewsAiModel(env.MVP_NEWS_AI_MODEL)) {
     return CLOSED_DEPLOYED_READS;
   }
 
