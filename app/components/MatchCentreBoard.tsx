@@ -15,13 +15,21 @@ import {
   shiftTaipeiDateKey,
   taipeiDateKey,
 } from "../../lib/matches/normalize";
-import { controlledChineseTeamName, displayTeamName } from "../../lib/matches/team-names";
+import { KNOWN_TEAMS, controlledChineseTeamName, displayTeamName } from "../../lib/matches/team-names";
 import type {
   MatchReadState,
   PublicOverviewFixture,
 } from "../../lib/matches/types";
 import type { MatchFreshnessAssessment } from "../../lib/matches/freshness";
+import type { BroadcastOverrideTable } from "../../lib/matches/broadcast";
+import type { IcsFixtureInput } from "../../lib/matches/ics";
+import type { PublicNewsArticle } from "../../lib/news/public.server";
+import type { ArticleIntelligenceSummary } from "../../lib/news/intelligence/presentation";
+import { normalizeTaiwanClubName } from "../../lib/news/intelligence/taiwan-terms";
+import { normalizeSearchText } from "../../lib/search-utils";
 import { OverviewMatchCard } from "./OverviewMatchCard";
+import { RelatedNewsSlot } from "./RelatedNewsSlot";
+import { TeamCalendarExportButton } from "./TeamCalendarExportButton";
 
 export type ScheduleViewMode = "today" | "week" | "upcoming" | "date";
 
@@ -38,6 +46,10 @@ type MatchCentreBoardProps = {
   initialDate: string;
   initialCompetition: string;
   initialTeam: string;
+  relatedNews?: PublicNewsArticle[];
+  relatedNewsIntel?: Record<string, ArticleIntelligenceSummary>;
+  newsNavEnabled?: boolean;
+  broadcastOverrides?: BroadcastOverrideTable;
 };
 
 export function MatchCentreBoard({
@@ -53,6 +65,10 @@ export function MatchCentreBoard({
   initialDate,
   initialCompetition,
   initialTeam,
+  relatedNews = [],
+  relatedNewsIntel = {},
+  newsNavEnabled = false,
+  broadcastOverrides,
 }: MatchCentreBoardProps) {
   const effectiveReadState: MatchReadState =
     readState ?? (unavailable ? "error" : "ready");
@@ -157,6 +173,72 @@ export function MatchCentreBoard({
     }
     return controlledChineseTeamName(selectedTeam) ?? selectedTeam;
   }, [fixtures, selectedTeam]);
+
+  const activeTeamIcsFixtures = useMemo<IcsFixtureInput[]>(() => {
+    if (!selectedTeam) return [];
+    return baseFiltered.map((fixture) => ({
+      id: fixture.id,
+      kickoffAt: fixture.kickoffAt,
+      status: fixture.status,
+      round: fixture.round,
+      competitionNameZh: fixture.competition.nameZh,
+      competitionShortName: fixture.competition.shortName,
+      competitionSlug: fixture.competition.slug,
+      homeTeamName: displayTeamName(fixture.homeTeam),
+      awayTeamName: displayTeamName(fixture.awayTeam),
+    }));
+  }, [baseFiltered, selectedTeam]);
+
+  const matchedRelatedNews = useMemo(() => {
+    if (!newsNavEnabled || relatedNews.length === 0) return [];
+    if (!selectedTeam && !selectedCompetition) return [];
+    const tokens: string[] = [];
+    if (selectedTeam) {
+      tokens.push(normalizeSearchText(selectedTeam));
+      if (activeTeamLabel) {
+        tokens.push(normalizeSearchText(activeTeamLabel));
+        tokens.push(normalizeSearchText(normalizeTaiwanClubName(activeTeamLabel)));
+      }
+      const known = KNOWN_TEAMS.find((t) => t.canonicalKey === selectedTeam);
+      if (known) {
+        tokens.push(
+          normalizeSearchText(known.name),
+          normalizeSearchText(known.nameZh),
+          ...known.aliases.map(normalizeSearchText),
+        );
+      }
+    }
+    if (selectedCompetition) {
+      const comp = COMPETITIONS.find((c) => c.slug === selectedCompetition);
+      if (comp) {
+        tokens.push(
+          normalizeSearchText(comp.shortName),
+          normalizeSearchText(comp.name),
+          normalizeSearchText(comp.nameZh),
+        );
+      }
+    }
+    const cleanTokens = [...new Set(tokens)].filter((t) => t.length >= 2);
+    if (cleanTokens.length === 0) return [];
+    return relatedNews.filter((article) => {
+      const hay = normalizeSearchText(
+        [
+          article.title,
+          article.summary,
+          ...article.clubs,
+          ...article.players,
+          ...article.competitions,
+        ].join(" "),
+      );
+      return cleanTokens.some((tok) => hay.includes(tok));
+    });
+  }, [
+    newsNavEnabled,
+    relatedNews,
+    selectedTeam,
+    selectedCompetition,
+    activeTeamLabel,
+  ]);
 
   function selectDate(nextKey: string) {
     if (!isValidDateKey(nextKey)) return;
@@ -355,9 +437,20 @@ export function MatchCentreBoard({
             <span>
               目前篩選球隊：<strong>{activeTeamLabel}</strong>
             </span>
-            <button type="button" onClick={() => setSelectedTeam("")}>
-              清除球隊篩選
-            </button>
+            <div className="active-filter-banner__actions">
+              {activeTeamIcsFixtures.length > 0 ? (
+                <TeamCalendarExportButton
+                  teamName={activeTeamLabel}
+                  teamKey={selectedTeam}
+                  fixtures={activeTeamIcsFixtures}
+                  todayKey={todayKey}
+                  compact
+                />
+              ) : null}
+              <button type="button" onClick={() => setSelectedTeam("")}>
+                清除球隊篩選
+              </button>
+            </div>
           </div>
         ) : null}
       </div>
@@ -459,7 +552,11 @@ export function MatchCentreBoard({
                 </div>
                 <div className="match-grid">
                   {group.fixtures.map((fixture) => (
-                    <OverviewMatchCard key={fixture.id} fixture={fixture} />
+                    <OverviewMatchCard
+                      key={fixture.id}
+                      fixture={fixture}
+                      broadcastOverrides={broadcastOverrides}
+                    />
                   ))}
                 </div>
               </div>
@@ -467,6 +564,20 @@ export function MatchCentreBoard({
           })}
         </div>
       )}
+
+      {newsNavEnabled && matchedRelatedNews.length > 0 ? (
+        <RelatedNewsSlot
+          heading={
+            activeTeamLabel
+              ? `${activeTeamLabel}相關轉會與動態`
+              : `${COMPETITIONS.find((c) => c.slug === selectedCompetition)?.shortName ?? "賽事"}相關轉會與動態`
+          }
+          articles={matchedRelatedNews}
+          intelligenceByArticleId={relatedNewsIntel}
+          newsEnabled={newsNavEnabled}
+          maxItems={3}
+        />
+      ) : null}
     </section>
   );
 }

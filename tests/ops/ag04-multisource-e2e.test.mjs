@@ -16,8 +16,11 @@ function multiSourceBindings(extra = {}) {
   return {
     ...admin,
     MVP_STAGE: "production",
+    P0_PUBLIC: "enabled",
+    MVP_RELEASE_MODE: "v1.2-news",
     MVP_NEWS_READ: "multi-source",
     MVP_MATCHES_READ: "enabled",
+    MVP_MATCHES_SYNC: "off",
     MVP_NEWS_INTEL_INGEST: "enabled",
     NEWS_SIDECAR_TOKEN: SIDECAR_TOKEN,
     REL_NEWS_SYNC: "433",

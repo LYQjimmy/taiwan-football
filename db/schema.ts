@@ -812,3 +812,82 @@ export const newsEventIntelligence = sqliteTable(
     ),
   ],
 );
+
+// Additive editorial guides & broadcast overrides (migration 0009).
+// Enables zero-redeploy D1 editorial updates and evidence-checked broadcast overrides
+// with graceful degradation back to built-in baseline data when 0009 is not yet applied.
+export const editorialGuides = sqliteTable(
+  "editorial_guides",
+  {
+    guideId: text("guide_id").primaryKey(),
+    slug: text("slug").notNull(),
+    title: text("title").notNull(),
+    subtitle: text("subtitle").notNull(),
+    summary: text("summary").notNull(),
+    category: text("category").notNull(),
+    status: text("status").notNull().default("draft"),
+    competitionSlugsJson: text("competition_slugs_json").notNull().default("[]"),
+    teamKeysJson: text("team_keys_json").notNull().default("[]"),
+    tagsJson: text("tags_json").notNull().default("[]"),
+    keyTakeawaysJson: text("key_takeaways_json").notNull().default("[]"),
+    markdownBody: text("markdown_body").notNull(),
+    readingMinutes: integer("reading_minutes").notNull().default(3),
+    publishedAt: text("published_at"),
+    createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+    updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+  },
+  (table) => [
+    uniqueIndex("editorial_guides_slug_unique").on(table.slug),
+    index("editorial_guides_public_idx").on(
+      table.status,
+      table.category,
+      table.publishedAt,
+    ),
+    check(
+      "editorial_guides_category_check",
+      sql`${table.category} IN ('match_preview', 'late_night_guide', 'column')`,
+    ),
+    check(
+      "editorial_guides_status_check",
+      sql`${table.status} IN ('draft', 'published', 'archived')`,
+    ),
+    check(
+      "editorial_guides_published_at_check",
+      sql`${table.status} <> 'published' OR ${table.publishedAt} IS NOT NULL`,
+    ),
+  ],
+);
+
+export const broadcastOverrides = sqliteTable(
+  "broadcast_overrides",
+  {
+    overrideId: text("override_id").primaryKey(),
+    scopeKind: text("scope_kind").notNull(),
+    targetKey: text("target_key").notNull(),
+    platformsJson: text("platforms_json").notNull(),
+    shortLabelZh: text("short_label_zh").notNull(),
+    disclaimerZh: text("disclaimer_zh"),
+    season: text("season"),
+    rightsHolderZh: text("rights_holder_zh"),
+    coverageScopeZh: text("coverage_scope_zh"),
+    sourceUrl: text("source_url"),
+    verifiedAt: text("verified_at"),
+    active: integer("active").notNull().default(1),
+    updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+  },
+  (table) => [
+    uniqueIndex("broadcast_overrides_scope_target_unique").on(
+      table.scopeKind,
+      table.targetKey,
+    ),
+    index("broadcast_overrides_active_idx").on(table.active, table.scopeKind),
+    check(
+      "broadcast_overrides_scope_check",
+      sql`${table.scopeKind} IN ('competition', 'fixture')`,
+    ),
+    check(
+      "broadcast_overrides_active_check",
+      sql`${table.active} IN (0, 1)`,
+    ),
+  ],
+);

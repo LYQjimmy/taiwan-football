@@ -1,0 +1,42 @@
+{
+  "name": "台灣足球人｜FOOTBALL 101",
+  "short_name": "台灣足球人",
+  "description": "繁體中文職業足球賽制導讀、歐洲五大聯賽與歐戰台灣時間賽程、My Football 本機收藏與行事曆匯出。",
+  "lang": "zh-Hant-TW",
+  "dir": "ltr",
+  "start_url": "/matches",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0b2019",
+  "theme_color": "#0b2019",
+  "categories": ["sports", "news", "education"],
+  "icons": [
+    {
+      "src": "/pwa-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "比賽中心",
+      "short_name": "賽程",
+      "url": "/matches",
+      "description": "查看今日與近期台灣時間足球賽程"
+    },
+    {
+      "name": "My Football",
+      "short_name": "我的收藏",
+      "url": "/my-football",
+      "description": "查看已收藏球隊與聯賽的賽程"
+    }
+  ]
+}

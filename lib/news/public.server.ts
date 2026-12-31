@@ -4,7 +4,7 @@ import { ARTICLE_SCHEMA_VERSION, citationOrigin, encodeSnapshot, publicArticle, 
 import type { AssertionForArticle, TransferStatus } from "./types";
 import { citedFacts, claimBinding, supportedClaim, eligibleEvidence, evidenceRelations } from "./article-evidence";
 import { READABLE_EVENT, PENDING_ARTICLE } from "./publication";
-import { deployedReads, getD1 } from "../../db";
+import { deployedReads, getD1, type DeployedReads } from "../../db";
 import { allowedEdition } from "../mvp-release";
 import {
   INTEL_ARTICLE_SCHEMA_VERSION,
@@ -291,6 +291,7 @@ export type NewsQuery = {
   limit?: number;
   cursor?: string | null;
   nowMs?: number;
+  readsOverride?: DeployedReads;
 };
 
 export async function listPublishedNewsWithIntelligence(
@@ -301,11 +302,12 @@ export async function listPublishedNewsWithIntelligence(
   intelligenceByArticleId: Record<string, ArticleIntelligenceSummary>;
   next_cursor: string | null;
 }> {
-  const reads = await deployedReads();
-  if (reads && !reads.news) {
+  const reads = query.readsOverride ?? (await deployedReads());
+  if (reads.isFailClosed || !reads.news) {
     return { articles: [], intelligenceByArticleId: {}, next_cursor: null };
   }
-  const newsMode = reads?.newsMode === "multi-source" ? "multi-source" : "433";
+  const newsMode = reads.newsMode === "multi-source" ? "multi-source" : "433";
+  const enforceEditionPolicy = !reads.isLocalNodeTestContext;
   const db = database ?? (await getD1());
   const limit = Math.max(1, Math.min(query.limit ?? 12, 24));
   const cursor = decodeCursor(query.cursor ?? null);
@@ -346,7 +348,7 @@ export async function listPublishedNewsWithIntelligence(
         .results ?? [];
     for (const row of batch) {
       const verified = verifiedRow(row);
-      if (verified && (!reads || allowedEdition(verified, newsMode))) {
+      if (verified && (!enforceEditionPolicy || allowedEdition(verified, newsMode))) {
         combined.push({
           article: verified,
           intelligence: assessPublishedArticleIntelligence(verified),
@@ -359,7 +361,7 @@ export async function listPublishedNewsWithIntelligence(
   }
 
   // 2. Unified multi-source `news-intel-v1` editions in the SAME `news_articles` table
-  if (!reads || newsMode === "multi-source") {
+  if (newsMode === "multi-source") {
     const intelFilters: string[] = [
       "r.schema_version = ?",
       "a.article_status = 'published'",
@@ -403,7 +405,7 @@ export async function listPublishedNewsWithIntelligence(
       ) {
         continue;
       }
-      if (!reads || allowedEdition(verified.article, newsMode)) {
+      if (!enforceEditionPolicy || allowedEdition(verified.article, newsMode)) {
         combined.push(verified);
       }
     }
@@ -445,13 +447,15 @@ export async function getPublishedNewsArticleWithIntelligence(
   id: string,
   database?: D1Database,
   nowMs: number = Date.now(),
+  readsOverride?: DeployedReads,
 ): Promise<{
   article: PublicNewsArticle;
   intelligence: ArticleIntelligenceSummary;
 } | null> {
-  const reads = await deployedReads();
-  if (reads && !reads.news) return null;
-  const newsMode = reads?.newsMode === "multi-source" ? "multi-source" : "433";
+  const reads = readsOverride ?? (await deployedReads());
+  if (reads.isFailClosed || !reads.news) return null;
+  const newsMode = reads.newsMode === "multi-source" ? "multi-source" : "433";
+  const enforceEditionPolicy = !reads.isLocalNodeTestContext;
   if (!/^[0-9a-f-]{20,64}$/i.test(id)) return null;
   const db = database ?? (await getD1());
 
@@ -461,7 +465,7 @@ export async function getPublishedNewsArticleWithIntelligence(
     .bind(id)
     .first<PublicRow>();
   const article = row && verifiedRow(row);
-  if (article && (!reads || allowedEdition(article, newsMode))) {
+  if (article && (!enforceEditionPolicy || allowedEdition(article, newsMode))) {
     return {
       article,
       intelligence: assessPublishedArticleIntelligence(article),
@@ -469,7 +473,7 @@ export async function getPublishedNewsArticleWithIntelligence(
   }
 
   // 2. Try unified multi-source `news-intel-v1` edition
-  if (!reads || newsMode === "multi-source") {
+  if (newsMode === "multi-source") {
     const intelRow = await db
       .prepare(
         `SELECT a.article_id, a.event_id, e.review_state, a.published_at, a.updated_at, e.category
@@ -485,7 +489,7 @@ export async function getPublishedNewsArticleWithIntelligence(
       .first<IntelPublicRow>();
     if (intelRow) {
       const verified = await verifiedIntelArticle(db, intelRow, nowMs);
-      if (verified && (!reads || allowedEdition(verified.article, newsMode))) {
+      if (verified && (!enforceEditionPolicy || allowedEdition(verified.article, newsMode))) {
         return verified;
       }
     }

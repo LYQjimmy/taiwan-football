@@ -8,6 +8,19 @@ import type { AdminEnv } from "../lib/admin/identity.server";
 import { news433, type ScheduleEnv } from "../lib/news/schedule.server";
 import { runScheduledNewsIntelCycle } from "../lib/news/intelligence/pipeline.server";
 import type { ProviderFetchRequest } from "../lib/news/intelligence/types";
+import { resolveDeployedReadsFromEnv, type DeployedReadsEnv } from "../db";
+import {
+  getPublishedGuideBySlugServer,
+  upsertEditorialGuideInD1,
+  validateEditorialUpsertPayload,
+} from "../lib/editorial/guides.server";
+import {
+  upsertBroadcastOverrideInD1,
+  validateBroadcastOverrideUpsertPayload,
+} from "../lib/matches/broadcast.server";
+import { getCompetitionBySlug } from "../lib/matches/catalog";
+import { getPublicFixtureDetail } from "../lib/matches/public.server";
+import { serveServiceWorkerResponse } from "../lib/pwa/service-worker";
 
 interface Env extends AdminEnv, ScheduleEnv {
   ASSETS: Fetcher;
@@ -18,7 +31,15 @@ interface Env extends AdminEnv, ScheduleEnv {
   META_GRAPH_API_VERSION?: string;
   NEWS_SIDECAR_TOKEN?: string;
   MATCHES_SIDECAR_TOKEN?: string;
+  EDITORIAL_ADMIN_TOKEN?: string;
   MVP_NEWS_INTEL_INGEST?: string;
+  MVP_EDITORIAL_ADMIN_INGEST?: string;
+  MVP_RELEASE_MODE?: string;
+  MVP_GUIDES_ENABLED?: string;
+  P0_PUBLIC?: string;
+  MVP_MATCHES_READ?: string;
+  MVP_MATCHES_SYNC?: string;
+  MVP_NEWS_READ?: string;
   GEMINI_SEARCH_GROUNDING_ENABLED?: string;
   GEMINI_SEARCH_PRICING_CONFIRMED?: string;
   GEMINI_SEARCH_QUOTA_CONFIRMED?: string;
@@ -52,6 +73,70 @@ function timingSafeEqualString(a: string, b: string): boolean {
     diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
+}
+
+const MAX_INTERNAL_UPSERT_BODY_BYTES = 65_536;
+
+async function readBoundedJsonBody(
+  request: Request,
+  maxBytes: number,
+): Promise<
+  | { ok: true; payload: unknown }
+  | { ok: false; status: 400 | 413; error: string }
+> {
+  const rawContentLength = request.headers.get("content-length");
+  if (rawContentLength !== null) {
+    const parsedLen = Number(rawContentLength);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      return { ok: false, status: 413, error: "payload_too_large" };
+    }
+  }
+
+  let text = "";
+  if (request.body && typeof request.body.getReader === "function") {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return { ok: false, status: 413, error: "payload_too_large" };
+          }
+          chunks.push(value);
+        }
+      }
+    } catch {
+      return { ok: false, status: 400, error: "invalid_json" };
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    text = new TextDecoder().decode(merged);
+  } else {
+    try {
+      const buf = await request.arrayBuffer();
+      if (buf.byteLength > maxBytes) {
+        return { ok: false, status: 413, error: "payload_too_large" };
+      }
+      text = new TextDecoder().decode(buf);
+    } catch {
+      return { ok: false, status: 400, error: "invalid_json" };
+    }
+  }
+
+  try {
+    return { ok: true, payload: JSON.parse(text) as unknown };
+  } catch {
+    return { ok: false, status: 400, error: "invalid_json" };
+  }
 }
 
 const FORBIDDEN_PROD_KEYS = new Set([
@@ -200,6 +285,108 @@ const worker = {
       }
     }
 
+    if (
+      url.pathname === "/api/internal/editorial/upsert" ||
+      url.pathname === "/api/internal/broadcast-overrides/upsert"
+    ) {
+      const privHeaders = {
+        "Cache-Control": "private, no-store",
+        "X-Robots-Tag": "noindex, nofollow, noarchive",
+      };
+      const expectedToken = env.EDITORIAL_ADMIN_TOKEN ?? "";
+      const providedAuth = request.headers.get("authorization") ?? "";
+      const providedToken = providedAuth.startsWith("Bearer ")
+        ? providedAuth.slice(7)
+        : "";
+      // P1-03: Strictly validate complete fail-closed stage/mode/flag matrix via resolveDeployedReadsFromEnv
+      const reads = resolveDeployedReadsFromEnv(env as DeployedReadsEnv);
+      const modePermitted =
+        !reads.isFailClosed &&
+        (reads.stage === "staging" ||
+          (reads.stage === "production" && reads.releaseMode === "v1.3-full"));
+      if (
+        request.method !== "POST" ||
+        !modePermitted ||
+        env.MVP_EDITORIAL_ADMIN_INGEST !== "enabled" ||
+        expectedToken.length < 16 ||
+        !timingSafeEqualString(providedToken, expectedToken)
+      ) {
+        return new Response(null, { status: 404, headers: privHeaders });
+      }
+      // P2-02: Enforce 64 KB bounded body read before JSON parsing
+      const bodyResult = await readBoundedJsonBody(
+        request,
+        MAX_INTERNAL_UPSERT_BODY_BYTES,
+      );
+      if (!bodyResult.ok) {
+        return Response.json(
+          { ok: false, error: bodyResult.error },
+          { status: bodyResult.status, headers: privHeaders },
+        );
+      }
+      const payload = bodyResult.payload;
+      if (containsForbiddenTestField(payload)) {
+        return Response.json(
+          { ok: false, error: "test_overrides_forbidden_in_production" },
+          { status: 400, headers: privHeaders },
+        );
+      }
+
+      if (url.pathname === "/api/internal/editorial/upsert") {
+        const validated = validateEditorialUpsertPayload(payload);
+        if (!validated.ok) {
+          return Response.json(
+            { ok: false, error: validated.error },
+            { status: 400, headers: privHeaders },
+          );
+        }
+        if (!env.DB) {
+          return Response.json(
+            { ok: false, error: "db_binding_missing" },
+            { status: 500, headers: privHeaders },
+          );
+        }
+        try {
+          const saved = await upsertEditorialGuideInD1(env.DB, validated.data);
+          return Response.json(
+            { ok: true, ...saved },
+            { status: 200, headers: privHeaders },
+          );
+        } catch {
+          return Response.json(
+            { ok: false, error: "editorial_upsert_failed" },
+            { status: 500, headers: privHeaders },
+          );
+        }
+      }
+
+      const validated = validateBroadcastOverrideUpsertPayload(payload);
+      if (!validated.ok) {
+        return Response.json(
+          { ok: false, error: validated.error },
+          { status: 400, headers: privHeaders },
+        );
+      }
+      if (!env.DB) {
+        return Response.json(
+          { ok: false, error: "db_binding_missing" },
+          { status: 500, headers: privHeaders },
+        );
+      }
+      try {
+        const saved = await upsertBroadcastOverrideInD1(env.DB, validated.data);
+        return Response.json(
+          { ok: true, ...saved },
+          { status: 200, headers: privHeaders },
+        );
+      } catch {
+        return Response.json(
+          { ok: false, error: "broadcast_override_upsert_failed" },
+          { status: 500, headers: privHeaders },
+        );
+      }
+    }
+
     if (url.pathname === "/_vinext/image") {
       const allowedWidths = [...DEFAULT_DEVICE_SIZES, ...DEFAULT_IMAGE_SIZES];
       return handleImageOptimization(request, {
@@ -211,10 +398,56 @@ const worker = {
       }, allowedWidths);
     }
 
+    if (url.pathname === "/sw.js" && (request.method === "GET" || request.method === "HEAD")) {
+      return serveServiceWorkerResponse(request.method);
+    }
+
+    const guideSlugMatch = url.pathname.match(/^\/guides\/([^/]+?)(?:\.rsc)?\/?$/);
+    if (guideSlugMatch) {
+      const reads = resolveDeployedReadsFromEnv(env as DeployedReadsEnv);
+      const guide = await getPublishedGuideBySlugServer(guideSlugMatch[1], {
+        readsOverride: reads,
+        db: env.DB,
+      });
+      if (!guide) {
+        return new Response(null, {
+          status: 404,
+          headers: {
+            "Cache-Control": "private, no-store",
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
+          },
+        });
+      }
+    }
+
+    const matchDetailMatch = url.pathname.match(
+      /^\/matches\/([a-z0-9-]+)\/([^/]+?)(?:\.rsc)?\/?$/,
+    );
+    if (matchDetailMatch) {
+      const [, compSlug, fixtureId] = matchDetailMatch;
+      const competition = getCompetitionBySlug(compSlug);
+      const reads = resolveDeployedReadsFromEnv(env as DeployedReadsEnv);
+      const detail = competition
+        ? await getPublicFixtureDetail(competition.slug, fixtureId, {
+            readsOverride: reads,
+            db: env.DB,
+          })
+        : null;
+      if (!detail) {
+        return new Response(null, {
+          status: 404,
+          headers: {
+            "Cache-Control": "private, no-store",
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
+          },
+        });
+      }
+    }
+
     const response = await handler.fetch(request, env, ctx);
     // Include framework-generated not-found pages and RSC responses.
     if (url.pathname === "/" || url.pathname === "/index.rsc" || url.pathname === "/.rsc" ||
-        /^\/(?:matches|transfer-news|search|my-football|api\/news|api\/search)(?:\/|\.rsc$|$)/.test(url.pathname)) {
+        /^\/(?:matches|transfer-news|search|my-football|guides|api\/news|api\/search)(?:\/|\.rsc$|$)/.test(url.pathname)) {
       const headers = new Headers(response.headers);
       headers.set("Cache-Control", "private, no-store");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });

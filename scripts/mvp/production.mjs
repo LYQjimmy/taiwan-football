@@ -78,7 +78,7 @@ if(action==="build"){
   assert.equal(built.compatibility_date,"2026-05-15");
   await cp(resolve(src,"config/mvp/production-entry.js"),resolve(dir,"server/production.js"));
   await mkdir(resolve(dir,"migrations"));
-  assert.deepEqual(migrations.map(s=>s.slice(0,4)),["0000","0001","0002","0003","0004","0005","0006","0007","0008"]);
+  assert.deepEqual(migrations.map(s=>s.slice(0,4)),["0000","0001","0002","0003","0004","0005","0006","0007","0008","0009"]);
   for(const tag of migrations) await cp(resolve(src,"drizzle",tag+".sql"),resolve(dir,"migrations",tag+".sql"));
   const config={
     name:"tw-football-production",account_id:account,main:"production.js",

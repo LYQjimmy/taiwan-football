@@ -1,0 +1,59 @@
+name: Multi-Source News Sync (Governed Intel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobs_json:
+        description: "Optional JSON array of authorized news-intel discovery jobs (Fabrizio Romano permanently prohibited)"
+        required: false
+        default: ""
+        type: string
+  schedule:
+    # Twice daily: 02:30 and 14:30 UTC (10:30 and 22:30 Asia/Taipei)
+    - cron: "30 2,14 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: news-sync-multi-source
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Run governed multi-source news intel sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check kill switch / enable flag
+        id: gate
+        env:
+          NEWS_SYNC_ENABLED: ${{ vars.NEWS_SYNC_ENABLED }}
+        run: |
+          if [ "${NEWS_SYNC_ENABLED:-}" != "true" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "News sync skipped safely: repository variable NEWS_SYNC_ENABLED is not 'true'."
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Check out source
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Run governed multi-source news sync
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          NEWS_SYNC_ENABLED: ${{ vars.NEWS_SYNC_ENABLED }}
+          NEWS_SIDECAR_TOKEN: ${{ secrets.NEWS_SIDECAR_TOKEN }}
+          SITES_INTERNAL_BASE_URL: ${{ vars.SITES_INTERNAL_BASE_URL }}
+          NEWS_SYNC_JOBS_JSON: ${{ github.event.inputs.jobs_json || vars.NEWS_SYNC_JOBS_JSON }}
+        run: node scripts/ops/news-sync-runner.mjs

@@ -5,6 +5,12 @@ import {
   normalizeSourceId,
   validateSourceAuthorization,
 } from "./registry";
+import {
+  canonicalTaiwanEntityKey,
+  isLikelyRehash,
+  normalizeTaiwanClubName,
+  normalizeTaiwanEntities,
+} from "./taiwan-terms";
 import type {
   AggregatedNewsEvent,
   ContradictionFinding,
@@ -116,6 +122,29 @@ function normalizeUrl(url: string): string {
     return parsed.toString().replace(/\/$/, "");
   } catch {
     return url.trim();
+  }
+}
+
+function isSafeExternalHttpsUrl(raw: string): boolean {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  if (isProhibitedSource(raw)) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0|\[::1\]|::1|.*\.local$|.*\.internal$)/i.test(
+        host,
+      ) ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -285,6 +314,43 @@ function buildIndependentClusters(
       }
     }
 
+    // 4b. Anti-rehash (洗稿) detection: when a secondary/aggregator observation closely
+    // mirrors an earlier higher-trust primary report on the same event without
+    // independent reporting, collapse it into that primary cluster rather than
+    // inflating the independent source count.
+    if (
+      entry.isSyndicationRisk ||
+      entry.reliabilityTier === "aggregator" ||
+      entry.reliabilityTier === "tier_2_media"
+    ) {
+      const candidateSnippet = `${obs.headline} ${obs.excerpt}`;
+      const earlierPrimary = validated.find((other) => {
+        if (other.obs.observationId === obs.observationId) return false;
+        if (other.entry.sourceId === entry.sourceId) return false;
+        if (
+          other.entry.reliabilityTier !== "official" &&
+          other.entry.reliabilityTier !== "tier_1_media"
+        ) {
+          return false;
+        }
+        if (other.obs.publishedAt > obs.publishedAt) return false;
+        return isLikelyRehash(
+          candidateSnippet,
+          `${other.obs.headline} ${other.obs.excerpt}`,
+        );
+      });
+      if (earlierPrimary) {
+        return {
+          clusterKey: `origin:${earlierPrimary.entry.sourceId}`,
+          originEntry: earlierPrimary.entry,
+          primaryUrl: earlierPrimary.normalizedUrl,
+          isPrimary: false,
+          originVerified: false,
+          citedReporter: null,
+        };
+      }
+    }
+
     // 5. Fallback: own source cluster (still deduplicated by sourceId within the same event!)
     const unverifiedOrigin = hasUnverifiableOrigin(obs, entry, false);
     return {
@@ -395,7 +461,7 @@ export function detectContradictions(
   const clubSources = new Map<string, IndependentSourceCluster[]>();
   for (const cluster of clusters) {
     for (const club of cluster.toClubs) {
-      const key = normalizeText(club);
+      const key = canonicalTaiwanEntityKey(club, "club") || normalizeText(club);
       const list = clubSources.get(key) ?? [];
       list.push(cluster);
       clubSources.set(key, list);
@@ -687,10 +753,13 @@ function buildGroundedZhSummary(
   validated: readonly ValidatedObs[],
 ): { titleZh: string; summaryZh: string } {
   const subject = players[0] || clubs[0] || topicKey;
-  const targetClub =
+  const rawTargetClub =
     validated.find((v) => v.obs.claim.toClub)?.obs.claim.toClub ??
     clubs[1] ??
     null;
+  const targetClub = rawTargetClub
+    ? normalizeTaiwanClubName(rawTargetClub)
+    : null;
 
   const stageZh = latestStage
     ? latestStage === "official" && !credibility.hasOfficialConfirmation
@@ -798,13 +867,16 @@ export function aggregateNewsIntelligence(
       continue;
     }
 
-    // URL check: AI search validates against grounded HTTPS URLs; all other providers enforce entry.allowedDomains
+    // Mandatory external HTTPS attribution URL check:
+    // AI search validates against safe external HTTPS URLs; all other providers enforce entry.allowedDomains.
+    // Also reject non-HTTPS or prohibited citedPrimaryUrl when present.
     const urlAllowed =
       entry.providerKind === "ai_search"
-        ? obs.canonicalUrl.startsWith("https://") &&
-          !isProhibitedSource(obs.canonicalUrl)
+        ? isSafeExternalHttpsUrl(obs.canonicalUrl)
         : isAllowedSourceUrl(entry, obs.canonicalUrl);
-    if (!urlAllowed) {
+    const citedUrlValid =
+      !obs.citedPrimaryUrl || isSafeExternalHttpsUrl(obs.citedPrimaryUrl);
+    if (!urlAllowed || !citedUrlValid) {
       rejected.push({
         observationId: obs.observationId,
         sourceId: obs.sourceId,
@@ -863,8 +935,14 @@ export function aggregateNewsIntelligence(
     const publicationGate = evaluatePublicationGate(publicClusters, credibility);
 
     const factBase = publicGroup.length > 0 ? publicGroup : group;
-    const players = [...new Set(factBase.flatMap((g) => g.obs.players))];
-    const clubs = [...new Set(factBase.flatMap((g) => g.obs.clubs))];
+    const players = normalizeTaiwanEntities(
+      factBase.flatMap((g) => g.obs.players),
+      "player",
+    );
+    const clubs = normalizeTaiwanEntities(
+      factBase.flatMap((g) => g.obs.clubs),
+      "club",
+    );
     const competitions = [...new Set(factBase.flatMap((g) => g.obs.competitions))];
     const publishedDates = factBase.map((g) => g.obs.publishedAt).sort();
     const publishedAt = publishedDates[0];

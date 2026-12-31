@@ -2,6 +2,11 @@
 
 import Link from "next/link";
 import {
+  classifyTaipeiViewingSlot,
+  resolveTaiwanBroadcast,
+  type BroadcastOverrideTable,
+} from "../../lib/matches/broadcast";
+import {
   FIXTURE_STATUS_LABELS,
   formatTaipeiKickoff,
 } from "../../lib/matches/normalize";
@@ -15,17 +20,27 @@ type OverviewMatchCardProps = {
   fixture: PublicOverviewFixture;
   showCompetition?: boolean;
   highlightBadge?: string | null;
+  broadcastOverrides?: BroadcastOverrideTable;
 };
 
 export function OverviewMatchCard({
   fixture,
   showCompetition = true,
   highlightBadge = null,
+  broadcastOverrides,
 }: OverviewMatchCardProps) {
   const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
   const status = FIXTURE_STATUS_LABELS[fixture.status];
   const homeDisplay = displayTeamName(fixture.homeTeam);
   const awayDisplay = displayTeamName(fixture.awayTeam);
+  const broadcast = resolveTaiwanBroadcast(
+    {
+      competitionSlug: fixture.competition.slug,
+      fixtureId: fixture.id,
+    },
+    broadcastOverrides,
+  );
+  const viewingSlot = classifyTaipeiViewingSlot(fixture.kickoffAt);
 
   return (
     <article className="match-card match-card--enhanced">
@@ -79,6 +94,20 @@ export function OverviewMatchCard({
             />
           </div>
         </div>
+        <div className="match-card__viewing" aria-label="台灣轉播與觀賽時段參考">
+          <span
+            className="match-broadcast-pill"
+            title={`${broadcast.fullLabelZh}（${broadcast.disclaimerZh}）`}
+          >
+            轉播：{broadcast.shortLabelZh}
+          </span>
+          <span
+            className={`match-slot-pill match-slot-pill--${viewingSlot.kind}`}
+            title={viewingSlot.hintZh}
+          >
+            {viewingSlot.labelZh}
+          </span>
+        </div>
       </div>
       <div className="match-card__schedule">
         <time dateTime={fixture.kickoffAt}>{kickoff.date}</time>
@@ -99,8 +128,15 @@ export function OverviewMatchCard({
             competitionSlug: fixture.competition.slug,
             homeTeamName: homeDisplay,
             awayTeamName: awayDisplay,
+            broadcastNote: `${broadcast.fullLabelZh}（${broadcast.disclaimerZh}）`,
           }}
         />
+        <Link
+          className="match-detail-link"
+          href={`/matches/${fixture.competition.slug}/${fixture.id}`}
+        >
+          詳情 →
+        </Link>
       </div>
     </article>
   );

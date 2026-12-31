@@ -1,6 +1,13 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { isPublicNewsNavEnabled } from "../../../db";
+import {
+  classifyTaipeiViewingSlot,
+  resolveTaiwanBroadcast,
+  type BroadcastOverrideTable,
+} from "../../../lib/matches/broadcast";
+import { loadBroadcastOverridesFromD1 } from "../../../lib/matches/broadcast.server";
 import { COMPETITIONS, getCompetitionBySlug } from "../../../lib/matches/catalog";
 import {
   formatTaipeiDateHeading,
@@ -12,12 +19,26 @@ import {
 import { listUpcomingFixtures } from "../../../lib/matches/public.server";
 import { displayTeamName } from "../../../lib/matches/team-names";
 import type { PublicFixture } from "../../../lib/matches/types";
-import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../../lib/seo";
+import {
+  listPublishedNewsWithIntelligence,
+  type PublicNewsArticle,
+} from "../../../lib/news/public.server";
+import type { ArticleIntelligenceSummary } from "../../../lib/news/intelligence/presentation";
+import { normalizeSearchText } from "../../../lib/search-utils";
+import {
+  absoluteUrl,
+  buildSportsEventListJsonLd,
+  defaultOgImage,
+  getRobotsMetadata,
+  SITE_NAME,
+} from "../../../lib/seo";
+import JsonLd from "../../JsonLd";
 import { CalendarExportButton } from "../../components/CalendarExportButton";
 import {
   FavoriteCompetitionButton,
   FavoriteTeamButton,
 } from "../../components/FavoriteButtons";
+import { RelatedNewsSlot } from "../../components/RelatedNewsSlot";
 import { TeamBadge } from "../../components/TeamBadge";
 import SiteNav from "../../SiteNav";
 
@@ -44,7 +65,18 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   const competition = getCompetitionBySlug(slug);
   if (!competition) return {};
   const title = `${competition.shortName}比賽`;
-  const description = `查看${competition.nameZh}即將進行的比賽日期、星期與台灣開賽時間。`;
+  const broadcastLoad = await loadBroadcastOverridesFromD1();
+  const broadcast = resolveTaiwanBroadcast(
+    { competitionSlug: competition.slug },
+    broadcastLoad.status === "read_error"
+      ? { ...broadcastLoad.overrides, unavailable: true }
+      : broadcastLoad.overrides,
+  );
+  const description =
+    broadcastLoad.status === "read_error" ||
+    broadcast.verifiedLevel === "temporarily_unavailable"
+      ? `查看${competition.nameZh}即將進行的比賽日期與台灣開賽時間（台灣轉播資訊暫時無法確認，請以官方賽前節目表為準）。`
+      : `查看${competition.nameZh}即將進行的比賽日期、台灣開賽時間與轉播參考（${broadcast.shortLabelZh}）。`;
   const url = absoluteUrl(`/matches/${competition.slug}`);
   return {
     title,
@@ -58,13 +90,13 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
       siteName: SITE_NAME,
       title: `${title}｜${SITE_NAME}`,
       description,
-      images: [],
+      images: [defaultOgImage(`${title}｜${SITE_NAME}`)],
     },
     twitter: {
-      card: "summary",
+      card: "summary_large_image",
       title: `${title}｜${SITE_NAME}`,
       description,
-      images: [],
+      images: [absoluteUrl("/og.png")],
     },
   };
 }
@@ -94,19 +126,45 @@ function Team({ team }: { team: PublicFixture["homeTeam"] }) {
 function MatchCard({
   fixture,
   competition,
+  broadcastOverrides,
 }: {
   fixture: PublicFixture;
   competition: { slug: string; shortName: string; nameZh: string };
+  broadcastOverrides?: BroadcastOverrideTable;
 }) {
   const kickoff = formatTaipeiKickoff(fixture.kickoffAt);
   const status = statusLabels[fixture.status];
   const homeDisplay = displayTeamName(fixture.homeTeam);
   const awayDisplay = displayTeamName(fixture.awayTeam);
+  const broadcast = resolveTaiwanBroadcast(
+    {
+      competitionSlug: competition.slug,
+      fixtureId: fixture.id,
+    },
+    broadcastOverrides,
+  );
+  const viewingSlot = classifyTaipeiViewingSlot(fixture.kickoffAt);
   return (
     <article className="match-card">
-      <div className="match-card__teams">
-        <Team team={fixture.homeTeam} />
-        <Team team={fixture.awayTeam} />
+      <div className="match-card__body">
+        <div className="match-card__teams">
+          <Team team={fixture.homeTeam} />
+          <Team team={fixture.awayTeam} />
+        </div>
+        <div className="match-card__viewing" aria-label="台灣轉播與觀賽時段參考">
+          <span
+            className="match-broadcast-pill"
+            title={`${broadcast.fullLabelZh}（${broadcast.disclaimerZh}）`}
+          >
+            轉播：{broadcast.shortLabelZh}
+          </span>
+          <span
+            className={`match-slot-pill match-slot-pill--${viewingSlot.kind}`}
+            title={viewingSlot.hintZh}
+          >
+            {viewingSlot.labelZh}
+          </span>
+        </div>
       </div>
       <div className="match-card__schedule">
         <time dateTime={fixture.kickoffAt}>{kickoff.date}</time>
@@ -123,8 +181,15 @@ function MatchCard({
             competitionSlug: competition.slug,
             homeTeamName: homeDisplay,
             awayTeamName: awayDisplay,
+            broadcastNote: `${broadcast.fullLabelZh}（${broadcast.disclaimerZh}）`,
           }}
         />
+        <Link
+          className="match-detail-link"
+          href={`/matches/${competition.slug}/${fixture.id}`}
+        >
+          詳情 →
+        </Link>
       </div>
     </article>
   );
@@ -149,7 +214,53 @@ export default async function CompetitionMatchesPage({
   const competition = getCompetitionBySlug(slug);
   if (!competition) notFound();
 
-  const result = await listUpcomingFixtures(competition.slug);
+  const [result, newsNavEnabled, broadcastLoad] = await Promise.all([
+    listUpcomingFixtures(competition.slug),
+    isPublicNewsNavEnabled(),
+    loadBroadcastOverridesFromD1(),
+  ]);
+  const broadcastOverrides = broadcastLoad.overrides;
+  let relatedNews: PublicNewsArticle[] = [];
+  let relatedNewsIntel: Record<string, ArticleIntelligenceSummary> = {};
+  if (newsNavEnabled) {
+    try {
+      const loadedNews = await listPublishedNewsWithIntelligence({ limit: 12 });
+      const compTokens = [
+        competition.shortName,
+        competition.name,
+        competition.nameZh,
+        competition.slug,
+      ]
+        .map(normalizeSearchText)
+        .filter((token) => token.length >= 2);
+      const fixtureTeamTokens = [
+        ...new Set(
+          result.fixtures.flatMap((f) => [
+            normalizeSearchText(f.homeTeam.name),
+            normalizeSearchText(displayTeamName(f.homeTeam)),
+            normalizeSearchText(f.awayTeam.name),
+            normalizeSearchText(displayTeamName(f.awayTeam)),
+          ]),
+        ),
+      ].filter((token) => token.length >= 2);
+      const matchTokens = [...compTokens, ...fixtureTeamTokens];
+      relatedNews = loadedNews.articles.filter((article) => {
+        const hay = normalizeSearchText(
+          [
+            article.title,
+            article.summary,
+            ...article.competitions,
+            ...article.clubs,
+            ...article.players,
+          ].join(" "),
+        );
+        return matchTokens.some((token) => hay.includes(token));
+      });
+      relatedNewsIntel = loadedNews.intelligenceByArticleId;
+    } catch {
+      relatedNews = [];
+    }
+  }
   const todayKey = taipeiDateKey(new Date());
   const weekEndKey = shiftTaipeiDateKey(todayKey, 6);
   const rawRange = typeof query.range === "string" ? query.range.trim() : "";
@@ -207,14 +318,41 @@ export default async function CompetitionMatchesPage({
               ? "此賽事尚未完成首次完整同步，請先查看主辦單位的公告。"
               : "上次同步未取得未來場次，請以主辦單位公布的賽程為準。";
 
+  const compBroadcast = resolveTaiwanBroadcast(
+    { competitionSlug: competition.slug },
+    broadcastOverrides,
+  );
+  const sportsEventsJsonLd =
+    !result.unavailable && result.readState === "ready" && filteredFixtures.length > 0
+      ? buildSportsEventListJsonLd(
+          filteredFixtures.map((fixture) => ({
+            id: fixture.id,
+            kickoffAt: fixture.kickoffAt,
+            status: fixture.status,
+            homeTeamName: displayTeamName(fixture.homeTeam),
+            awayTeamName: displayTeamName(fixture.awayTeam),
+            competitionNameZh: competition.nameZh,
+            competitionShortName: competition.shortName,
+            competitionSlug: competition.slug,
+          })),
+          `/matches/${competition.slug}`,
+          `${competition.nameZh}近期賽程`,
+        )
+      : null;
+
   return (
-    <main>
+    <>
+      {sportsEventsJsonLd ? <JsonLd data={sportsEventsJsonLd} /> : null}
+      <main>
       <SiteNav active="matches" />
       <header className="hero hero--match-list">
         <div className="hero__inner">
           <p className="eyebrow">MATCH CENTRE · {competition.name.toUpperCase()}</p>
           <h1>{competition.shortName}比賽</h1>
           <p className="matches-hero__intro">{competition.nameZh}未來賽程，時間已換算為台灣時間。賽程非即時更新。</p>
+          <p className="matches-broadcast-banner">
+            台灣合法轉播參考：<strong>{compBroadcast.fullLabelZh}</strong>（{compBroadcast.disclaimerZh}）
+          </p>
           <div className="hero-actions">
             <FavoriteCompetitionButton
               slug={competition.slug}
@@ -306,6 +444,7 @@ export default async function CompetitionMatchesPage({
                   shortName: competition.shortName,
                   nameZh: competition.nameZh,
                 }}
+                broadcastOverrides={broadcastOverrides}
                 key={fixture.id}
               />
             ))}
@@ -323,7 +462,16 @@ export default async function CompetitionMatchesPage({
             ) : null}
           </div>
         )}
+
+        <RelatedNewsSlot
+          heading={`${competition.shortName}相關轉會與動態`}
+          articles={relatedNews}
+          intelligenceByArticleId={relatedNewsIntel}
+          newsEnabled={newsNavEnabled}
+          maxItems={3}
+        />
       </div>
     </main>
+    </>
   );
 }
