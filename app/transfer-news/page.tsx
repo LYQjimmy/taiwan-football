@@ -6,6 +6,9 @@ import {
 } from "../../lib/news/public.server";
 import {
   assessPublishedArticleIntelligence,
+  filterVerifiedPublicSources,
+  formatCardSourceLabel,
+  getNewsCategoryLabelZh,
   type ArticleIntelligenceSummary,
 } from "../../lib/news/intelligence/presentation";
 import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
@@ -14,7 +17,7 @@ import SiteNav from "../SiteNav";
 export const dynamic = "force-dynamic";
 
 const transferNewsUrl = absoluteUrl("/transfer-news");
-const description = "整理轉會動態及重大足球新聞，保留來源、區分消息進度。";
+const description = "整理轉會動態、傷病與人事及重大足壇新聞，提供台灣繁中摘要與可點擊原始媒體出處。";
 
 export const metadata: Metadata = {
   title: "轉會＆重大新聞",
@@ -46,20 +49,58 @@ function NewsCard({
   intelligence?: ArticleIntelligenceSummary;
 }) {
   const outcome = article.transfer?.outcome;
-  const status = outcome && outcome !== "pending" ? outcome : article.transfer?.status;
+  const status =
+    article.category === "transfer"
+      ? outcome && outcome !== "pending"
+        ? outcome
+        : article.transfer?.status
+      : null;
+  const stageBadge =
+    article.stage_label_zh?.trim() ||
+    (status ? (statusLabels[status] ?? status) : null);
   const intel = intelligence ?? assessPublishedArticleIntelligence(article);
+  const verifiedSources = filterVerifiedPublicSources(article.sources);
   return (
     <article className="news-card">
       <div className="news-card__meta">
-        <span>{article.category === "transfer" ? "轉會" : article.category === "personnel" ? "人事" : "重大新聞"}</span>
-        <span className={`credibility-badge credibility-badge--${intel.grade}`}>{intel.gradeLabelZh}</span>
+        <span>{getNewsCategoryLabelZh(article.category)}</span>
+        <span
+          className={`credibility-badge credibility-badge--${intel.grade}`}
+          title={`詳細評級：${intel.gradeLabelZh}（${intel.sourceCountBadgeZh}）`}
+        >
+          {intel.conservativeTierLabelZh}
+        </span>
         <time dateTime={article.published_at}>{date(article.published_at)}</time>
       </div>
       <h2><Link href={`/transfer-news/${article.id}`}>{article.title}</Link></h2>
       <p>{article.summary}</p>
       <div className="news-card__footer">
-        <span>來源：{article.sources.map((source) => source.name).join("、") || article.source}（{intel.sourceCountBadgeZh}）</span>
-        {status ? <strong className={`status status--${status}`}>{statusLabels[status] ?? status}</strong> : null}
+        <div className="news-card__sources">
+          <span className="news-card__sources-label">原文出處：</span>
+          {verifiedSources.length > 0 ? (
+            verifiedSources.map((src) => (
+              <a
+                key={`${src.name}-${src.permalink}`}
+                href={src.permalink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="source-attribution-link"
+              >
+                {formatCardSourceLabel(src)}
+              </a>
+            ))
+          ) : (
+            <span className="source-attribution-fallback">
+              {article.source}
+            </span>
+          )}
+          <span className="news-card__source-count">（{intel.sourceCountBadgeZh}）</span>
+        </div>
+        {stageBadge ? (
+          <strong className={`status${status ? ` status--${status}` : ""}`}>
+            {stageBadge}
+          </strong>
+        ) : null}
       </div>
     </article>
   );
@@ -118,9 +159,9 @@ export default async function TransferNewsPage({ searchParams }: { searchParams:
             <label>關鍵字<input type="search" name="q" maxLength={80} defaultValue={q} placeholder="標題、摘要、球隊或球員" /></label>
             <label>分類<select name="category" defaultValue={category}>
               <option value="">全部分類</option>
-              <option value="transfer">轉會</option>
-              <option value="personnel">人事</option>
-              <option value="major_news">重大新聞</option>
+              <option value="transfer">轉會動態</option>
+              <option value="personnel">傷病與人事</option>
+              <option value="major_news">足壇焦點</option>
             </select></label>
             <label>發布日（台灣時間）<input name="day" type="date" defaultValue={day} /></label>
             <label>聯賽／賽事<select name="league" defaultValue={league}>

@@ -398,3 +398,83 @@ export function isLikelyRehash(
 ): boolean {
   return computeTextOverlapRatio(candidateText, primaryText) >= threshold;
 }
+
+/**
+ * Unambiguous Mainland/HK football club & player variants replaced inside
+ * Traditional Chinese prose to ensure consistent Taiwan zh-TW conventions.
+ */
+const PROSE_VARIANT_REPLACEMENTS: ReadonlyArray<readonly [string, string]> = [
+  ["阿森納", "兵工廠"],
+  ["阿仙奴", "兵工廠"],
+  ["巴塞羅那", "巴塞隆納"],
+  ["馬德里體育會", "馬德里競技"],
+  ["車路士", "切爾西"],
+  ["紐卡斯爾聯", "紐卡索聯"],
+  ["紐卡素", "紐卡索聯"],
+  ["阿士東維拉", "阿斯頓維拉"],
+  ["白禮頓", "布萊頓"],
+  ["埃弗頓", "艾佛頓"],
+  ["愛華頓", "艾佛頓"],
+  ["利茲聯", "里茲聯"],
+  ["列斯聯", "里茲聯"],
+  ["李斯特城", "萊斯特城"],
+  ["南安普敦", "南安普頓"],
+  ["修咸頓", "南安普頓"],
+  ["韋斯咸", "西漢姆聯"],
+  ["祖雲達斯", "尤文圖斯"],
+  ["那不勒斯", "拿坡里"],
+  ["拿玻里", "拿坡里"],
+  ["佛羅倫薩", "佛倫提那"],
+  ["費倫天拿", "佛倫提那"],
+  ["拉齊奧", "拉齊歐"],
+  ["阿特蘭大", "亞特蘭大"],
+  ["多蒙特", "多特蒙德"],
+  ["利華古遜", "勒沃庫森"],
+  ["巴黎聖日耳門", "巴黎聖日耳曼"],
+  ["里斯本競技", "葡萄牙體育"],
+  ["士砵亭", "葡萄牙體育"],
+  ["阿積士", "阿賈克斯"],
+  ["賓菲加", "本菲卡"],
+  ["國際邁阿密", "邁阿密國際"],
+  ["麥巴比", "姆巴佩"],
+  ["基利安姆巴佩", "姆巴佩"],
+  ["夏蘭特", "哈蘭德"],
+  ["貝林厄姆", "貝林漢姆"],
+  ["比寧咸", "貝林漢姆"],
+  ["威尼修斯", "維尼修斯"],
+  ["雲尼斯奧斯", "維尼修斯"],
+  ["美斯", "梅西"],
+  ["沙拿", "薩拉赫"],
+  ["哈里簡尼", "凱恩"],
+  ["高爾彭馬", "帕爾默"],
+  ["奧迪加特", "厄德高"],
+  ["迪格蘭懷斯", "賴斯"],
+  ["迪布尼", "德布勞內"],
+  ["利雲度夫斯基", "萊萬多夫斯基"],
+  ["雲迪克", "范戴克"],
+  ["范迪克", "范戴克"],
+  ["三笘薫", "三笘薰"],
+  ["華迪斯", "維爾茨"],
+  ["梅斯亞拿", "穆西亞拉"],
+  ["拿達路馬天尼斯", "勞塔羅"],
+  ["基沙文", "格里茲曼"],
+  ["格列茲曼", "格里茲曼"],
+  ["般奴費南迪斯", "布魯諾費南德斯"],
+  ["奧森漢", "奧斯梅恩"],
+  ["哲凱賴什", "約克雷斯"],
+];
+
+/**
+ * Normalizes unambiguous Mainland/HK club and player terminology inside
+ * Traditional Chinese news titles, summaries, bullet points, and body text.
+ */
+export function normalizeTaiwanTermsInText(text: string): string {
+  // Use NFC (not NFKC) to preserve Traditional Chinese fullwidth punctuation (，：（）！？).
+  let out = text.normalize("NFC");
+  for (const [variant, tw] of PROSE_VARIANT_REPLACEMENTS) {
+    if (out.includes(variant)) {
+      out = out.replaceAll(variant, tw);
+    }
+  }
+  return out;
+}
