@@ -7,7 +7,14 @@ import {
 } from "../../../lib/news/public.server";
 import { formatSourceLinkLabel } from "../../../lib/news/intelligence/presentation";
 import { formatTaipeiDateTime } from "../../../lib/matches/normalize";
-import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../../lib/seo";
+import {
+  absoluteUrl,
+  buildNewsArticleJsonLd,
+  defaultOgImage,
+  getRobotsMetadata,
+  SITE_NAME,
+} from "../../../lib/seo";
+import JsonLd from "../../JsonLd";
 import SiteNav from "../../SiteNav";
 
 export const dynamic = "force-dynamic";
@@ -24,7 +31,23 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     description: article.summary,
     alternates: { canonical: url },
     robots: getRobotsMetadata(),
-    openGraph: { type: "article", locale: "zh_TW", url, siteName: SITE_NAME, title: article.title, description: article.summary, publishedTime: article.published_at, modifiedTime: article.updated_at },
+    openGraph: {
+      type: "article",
+      locale: "zh_TW",
+      url,
+      siteName: SITE_NAME,
+      title: article.title,
+      description: article.summary,
+      publishedTime: article.published_at,
+      modifiedTime: article.updated_at,
+      images: [defaultOgImage(article.title)],
+    },
+    twitter: {
+      card: "summary_large_image",
+      title: article.title,
+      description: article.summary,
+      images: [absoluteUrl("/og.png")],
+    },
   };
 }
 
@@ -33,8 +56,18 @@ export default async function NewsDetailPage({ params }: Props) {
   const loaded = await getPublishedNewsArticleWithIntelligence(id).catch(() => null);
   if (!loaded) notFound();
   const { article, intelligence: intel } = loaded;
+  const articleJsonLd = buildNewsArticleJsonLd({
+    id: article.id,
+    title: article.title,
+    summary: article.summary,
+    publishedAt: article.published_at,
+    updatedAt: article.updated_at,
+    sourceNames: article.sources.map((s) => s.name),
+  });
   return (
-    <main>
+    <>
+      <JsonLd data={articleJsonLd} />
+      <main>
       <SiteNav active="transfer-news" />
       <header className="hero hero--news-detail"><div className="hero__inner">
         <p className="eyebrow">{article.category === "transfer" ? "TRANSFER" : "MAJOR NEWS"} · {intel.gradeLabelZh}</p>
@@ -81,5 +114,6 @@ export default async function NewsDetailPage({ params }: Props) {
         <p className="news-disclaimer">本文僅依已驗證且獲授權之原始消息整理繁體中文摘要，可信度由獨立來源與證據規則自動判定，不包含 AI 推測或虛構來源；消息狀態可能隨後續來源更新。</p>
       </article>
     </main>
+    </>
   );
 }

@@ -22,7 +22,9 @@ const catalog = apiFootballLeagues(ids.map(leagueId=>apiFootballLeagueEntry({lea
 
 async function setup(t, cap="60") {
   const bindings = {
-    MVP_STAGE:"production", MVP_MATCHES_READ:"enabled", MVP_MATCHES_SYNC:"api-football",
+    MVP_STAGE:"production", P0_PUBLIC:"enabled", MVP_RELEASE_MODE:"v1.1-matches",
+    MVP_MATCHES_READ:"enabled", MVP_MATCHES_SYNC:"api-football",
+    MVP_NEWS_READ:"off", MVP_NEWS_INTEL_INGEST:"off",
     MVP_MATCHES_GRANT_REF:"mock-release", MVP_MATCHES_GRANT_UNTIL:new Date(Date.now()+300000).toISOString(),
     MVP_FREE_PLAN:"hard-stop", MVP_FREE_DAILY_REQUESTS:"80", MVP_INTERVAL_HOURS:"24",
     MATCHES_QUOTA_GOVERNANCE:"enabled", MATCHES_QUOTA_LIMIT:"80", MATCHES_QUOTA_CAP_SCHEDULE:cap,

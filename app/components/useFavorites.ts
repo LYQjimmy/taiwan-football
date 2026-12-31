@@ -79,11 +79,19 @@ export function useFavorites() {
     });
   }, []);
 
+  const replaceFavorites = useCallback((next: FavoritesState) => {
+    writeFavoritesToStorage({
+      ...next,
+      updatedAt: new Date().toISOString(),
+    });
+  }, []);
+
   return {
     favorites,
     toggleCompetition,
     toggleTeam,
     clearAll,
+    replaceFavorites,
     totalCount: favorites.competitions.length + favorites.teams.length,
   };
 }

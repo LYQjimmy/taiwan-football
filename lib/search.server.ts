@@ -1,5 +1,10 @@
 import "server-only";
 
+import { deployedReads } from "../db";
+import type { EditorialGuide } from "./editorial/guides";
+import { listPublishedGuidesServer } from "./editorial/guides.server";
+import type { BroadcastOverrideTable } from "./matches/broadcast";
+import { loadBroadcastOverridesFromD1 } from "./matches/broadcast.server";
 import { COMPETITIONS, type Competition } from "./matches/catalog";
 import { listAllUpcomingFixtures, listSyncedTeams } from "./matches/public.server";
 import type {
@@ -13,10 +18,14 @@ import {
 } from "./news/public.server";
 import type { ArticleIntelligenceSummary } from "./news/intelligence/presentation";
 import {
+  filterFixturesByBroadcastPlatform,
+  sanitizeBroadcastFilter,
   searchCompetitions,
+  searchEditorialGuides,
   searchFixtures,
   searchNewsArticles,
   searchTeams,
+  type BroadcastPlatformFilter,
   type SearchResultType,
 } from "./search-utils";
 
@@ -25,6 +34,8 @@ export type SiteSearchScope = {
   fixturesScanned: number;
   teamsScanned: number;
   newsScanned: number;
+  guidesScanned: number;
+  guidesEnabled: boolean;
   matchesReadState: MatchReadState;
   matchesAttribution: string | null;
   matchesLastUpdatedAt: string | null;
@@ -35,16 +46,20 @@ export type SiteSearchScope = {
 export type SiteSearchResponse = {
   query: string;
   type: SearchResultType;
+  broadcast: BroadcastPlatformFilter;
+  broadcastOverrides: BroadcastOverrideTable;
   competitions: Competition[];
   teams: PublicTeamSummary[];
   fixtures: PublicOverviewFixture[];
   news: PublicNewsArticle[];
   newsIntelligence: Record<string, ArticleIntelligenceSummary>;
+  guides: EditorialGuide[];
   counts: {
     competitions: number;
     teams: number;
     fixtures: number;
     news: number;
+    guides: number;
     total: number;
   };
   visibleCount: number;
@@ -61,7 +76,8 @@ export function sanitizeSearchType(raw: string | null | undefined): SearchResult
     raw === "competitions" ||
     raw === "teams" ||
     raw === "fixtures" ||
-    raw === "news"
+    raw === "news" ||
+    raw === "guides"
   ) {
     return raw;
   }
@@ -71,24 +87,35 @@ export function sanitizeSearchType(raw: string | null | undefined): SearchResult
 export async function runSiteSearch(
   rawQuery: string,
   rawType: string = "all",
+  rawBroadcast: string = "all",
 ): Promise<SiteSearchResponse> {
   const query = sanitizeSearchQuery(rawQuery);
   const type = sanitizeSearchType(rawType);
+  const broadcast = sanitizeBroadcastFilter(rawBroadcast);
 
-  const [fixturesResult, newsResult] = await Promise.all([
-    listAllUpcomingFixtures(500),
-    listPublishedNewsWithIntelligence({ limit: 24 })
-      .then((data) => ({
-        articles: data.articles,
-        intelligenceByArticleId: data.intelligenceByArticleId,
-        unavailable: false,
-      }))
-      .catch(() => ({
-        articles: [] as PublicNewsArticle[],
-        intelligenceByArticleId: {} as Record<string, ArticleIntelligenceSummary>,
-        unavailable: true,
-      })),
-  ]);
+  const reads = await deployedReads();
+  const guidesEnabled = !reads.isFailClosed && reads.guides;
+
+  const [fixturesResult, newsResult, broadcastOverrides, publishedGuides] =
+    await Promise.all([
+      listAllUpcomingFixtures(500),
+      listPublishedNewsWithIntelligence({ limit: 24 })
+        .then((data) => ({
+          articles: data.articles,
+          intelligenceByArticleId: data.intelligenceByArticleId,
+          unavailable: false,
+        }))
+        .catch(() => ({
+          articles: [] as PublicNewsArticle[],
+          intelligenceByArticleId: {} as Record<string, ArticleIntelligenceSummary>,
+          unavailable: true,
+        })),
+      loadBroadcastOverridesFromD1({ readsOverride: reads }),
+      // Strictly skip D1 guide query when guides flag is off or fail-closed
+      guidesEnabled
+        ? listPublishedGuidesServer({ readsOverride: reads })
+        : Promise.resolve([] as EditorialGuide[]),
+    ]);
 
   const syncedTeamsResult =
     fixturesResult.unavailable || fixturesResult.readState === "disabled"
@@ -100,6 +127,8 @@ export async function runSiteSearch(
     fixturesScanned: fixturesResult.fixtures.length,
     teamsScanned: syncedTeamsResult.teams.length,
     newsScanned: newsResult.articles.length,
+    guidesScanned: publishedGuides.length,
+    guidesEnabled,
     matchesReadState: fixturesResult.readState,
     matchesAttribution: fixturesResult.attribution,
     matchesLastUpdatedAt:
@@ -108,31 +137,54 @@ export async function runSiteSearch(
     newsUnavailable: newsResult.unavailable,
   };
 
-  if (!query) {
+  if (!query && broadcast === "all") {
     return {
       query,
       type,
+      broadcast,
+      broadcastOverrides,
       competitions: [],
       teams: [],
       fixtures: [],
       news: [],
       newsIntelligence: {},
-      counts: { competitions: 0, teams: 0, fixtures: 0, news: 0, total: 0 },
+      guides: [],
+      counts: {
+        competitions: 0,
+        teams: 0,
+        fixtures: 0,
+        news: 0,
+        guides: 0,
+        total: 0,
+      },
       visibleCount: 0,
       scope,
     };
   }
 
-  const competitions = searchCompetitions(query);
-  const teams = searchTeams(query, syncedTeamsResult.teams);
-  const fixtures = searchFixtures(query, fixturesResult.fixtures);
-  const news = searchNewsArticles(query, newsResult.articles);
+  const competitions = query ? searchCompetitions(query) : [];
+  const teams = query ? searchTeams(query, syncedTeamsResult.teams) : [];
+  const baseFixtures = query
+    ? searchFixtures(query, fixturesResult.fixtures)
+    : fixturesResult.fixtures.slice(0, 60);
+  const fixtures = filterFixturesByBroadcastPlatform(
+    baseFixtures,
+    broadcast,
+    broadcastOverrides,
+  ).slice(0, 30);
+  const news = query ? searchNewsArticles(query, newsResult.articles) : [];
+  const guides =
+    guidesEnabled && query
+      ? searchEditorialGuides(query, publishedGuides)
+      : [];
 
   const visibleCompetitions =
     type === "all" || type === "competitions" ? competitions : [];
   const visibleTeams = type === "all" || type === "teams" ? teams : [];
   const visibleFixtures = type === "all" || type === "fixtures" ? fixtures : [];
   const visibleNews = type === "all" || type === "news" ? news : [];
+  const visibleGuides =
+    guidesEnabled && (type === "all" || type === "guides") ? guides : [];
   const visibleNewsIntelligence: Record<string, ArticleIntelligenceSummary> = {};
   for (const item of visibleNews) {
     if (newsResult.intelligenceByArticleId[item.id]) {
@@ -143,27 +195,33 @@ export async function runSiteSearch(
   return {
     query,
     type,
+    broadcast,
+    broadcastOverrides,
     competitions: visibleCompetitions,
     teams: visibleTeams,
     fixtures: visibleFixtures,
     news: visibleNews,
     newsIntelligence: visibleNewsIntelligence,
+    guides: visibleGuides,
     counts: {
       competitions: competitions.length,
       teams: teams.length,
       fixtures: fixtures.length,
       news: news.length,
+      guides: guides.length,
       total:
         competitions.length +
         teams.length +
         fixtures.length +
-        news.length,
+        news.length +
+        guides.length,
     },
     visibleCount:
       visibleCompetitions.length +
       visibleTeams.length +
       visibleFixtures.length +
-      visibleNews.length,
+      visibleNews.length +
+      visibleGuides.length,
     scope,
   };
 }

@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { isPublicNewsNavEnabled } from "../../db";
 import {
   COMPETITION_CATEGORIES,
   COMPETITIONS,
@@ -10,8 +11,22 @@ import {
   taipeiDateKey,
 } from "../../lib/matches/normalize";
 import { evaluateMatchFreshness } from "../../lib/matches/freshness";
+import { loadBroadcastOverridesFromD1 } from "../../lib/matches/broadcast.server";
 import { listAllUpcomingFixtures } from "../../lib/matches/public.server";
-import { absoluteUrl, getRobotsMetadata, SITE_NAME } from "../../lib/seo";
+import { displayTeamName } from "../../lib/matches/team-names";
+import {
+  listPublishedNewsWithIntelligence,
+  type PublicNewsArticle,
+} from "../../lib/news/public.server";
+import type { ArticleIntelligenceSummary } from "../../lib/news/intelligence/presentation";
+import {
+  absoluteUrl,
+  buildSportsEventListJsonLd,
+  defaultOgImage,
+  getRobotsMetadata,
+  SITE_NAME,
+} from "../../lib/seo";
+import JsonLd from "../JsonLd";
 import { CompetitionBadge } from "../components/CompetitionBadge";
 import { FavoriteCompetitionButton } from "../components/FavoriteButtons";
 import {
@@ -37,11 +52,13 @@ export const metadata: Metadata = {
     siteName: SITE_NAME,
     title: `比賽中心｜${SITE_NAME}`,
     description,
+    images: [defaultOgImage(`比賽中心｜${SITE_NAME}`)],
   },
   twitter: {
-    card: "summary",
+    card: "summary_large_image",
     title: `比賽中心｜${SITE_NAME}`,
     description,
+    images: [absoluteUrl("/og.png")],
   },
 };
 
@@ -67,7 +84,22 @@ export default async function MatchesPage({
   const validCompetition = getCompetitionBySlug(rawCompetition)?.slug ?? "";
   const validDate = isValidDateKey(rawDate) ? rawDate : todayKey;
 
-  const result = await listAllUpcomingFixtures(500);
+  const [result, newsNavEnabled, broadcastOverrides] = await Promise.all([
+    listAllUpcomingFixtures(500),
+    isPublicNewsNavEnabled(),
+    loadBroadcastOverridesFromD1(),
+  ]);
+  let publishedNews: PublicNewsArticle[] = [];
+  let newsIntelligence: Record<string, ArticleIntelligenceSummary> = {};
+  if (newsNavEnabled) {
+    try {
+      const loaded = await listPublishedNewsWithIntelligence({ limit: 18 });
+      publishedNews = loaded.articles;
+      newsIntelligence = loaded.intelligenceByArticleId;
+    } catch {
+      publishedNews = [];
+    }
+  }
   const freshness = evaluateMatchFreshness(
     result.lastSyncedAt,
     result.lastDataReceivedAt,
@@ -86,8 +118,29 @@ export default async function MatchesPage({
     initialView = "upcoming";
   }
 
+  const sportsEventsJsonLd =
+    !result.unavailable && result.readState === "ready" && result.fixtures.length > 0
+      ? buildSportsEventListJsonLd(
+          result.fixtures.map((fixture) => ({
+            id: fixture.id,
+            kickoffAt: fixture.kickoffAt,
+            status: fixture.status,
+            homeTeamName: displayTeamName(fixture.homeTeam),
+            awayTeamName: displayTeamName(fixture.awayTeam),
+            competitionNameZh: fixture.competition.nameZh,
+            competitionShortName: fixture.competition.shortName,
+            competitionSlug: fixture.competition.slug,
+          })),
+          "/matches",
+          "跨聯賽未來足球賽程",
+          20,
+        )
+      : null;
+
   return (
-    <main>
+    <>
+      {sportsEventsJsonLd ? <JsonLd data={sportsEventsJsonLd} /> : null}
+      <main>
       <SiteNav active="matches" />
       <header className="hero hero--matches">
         <div className="hero__inner">
@@ -127,6 +180,10 @@ export default async function MatchesPage({
           initialDate={validDate}
           initialCompetition={validCompetition}
           initialTeam={rawTeam}
+          relatedNews={publishedNews}
+          relatedNewsIntel={newsIntelligence}
+          newsNavEnabled={newsNavEnabled}
+          broadcastOverrides={broadcastOverrides}
         />
 
         <div id="competition-directory" className="competition-directory">
@@ -175,5 +232,6 @@ export default async function MatchesPage({
         </div>
       </div>
     </main>
+    </>
   );
 }

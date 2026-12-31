@@ -343,7 +343,15 @@ test("AG-04 duplicate 433 posts are idempotent and Meta 401 token expiry trigger
 });
 
 test("AG-04 consistent publication, contradictory-claim block, withdrawal, and 433 revocation across all surfaces and RSC", async (t) => {
-  const app = await site({ ...admin, MVP_NEWS_READ: "433", MVP_MATCHES_READ: "enabled" });
+  const app = await site({
+    ...admin,
+    P0_PUBLIC: "enabled",
+    MVP_RELEASE_MODE: "v1.2-news",
+    MVP_NEWS_READ: "multi-source",
+    MVP_NEWS_INTEL_INGEST: "off",
+    MVP_MATCHES_READ: "enabled",
+    MVP_MATCHES_SYNC: "off",
+  });
   t.after(() => app.close());
   await seed(app.db);
   await grantOperator(app.db);

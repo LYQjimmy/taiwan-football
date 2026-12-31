@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {site,seed,syntheticReads} from "./local.mjs";
 
-for(const flags of [{},{MVP_NEWS_READ:"433"},{MVP_MATCHES_READ:"enabled"},syntheticReads]){
+for(const flags of [{},{MVP_STAGE:"staging",MVP_NEWS_READ:"433"},{MVP_STAGE:"staging",MVP_MATCHES_READ:"enabled"},syntheticReads]){
   const marker=crypto.randomUUID();
   const app=await site({...flags,NEWS_SIDECAR_TOKEN:marker,MATCHES_SIDECAR_TOKEN:marker});
   const get=(path,init)=>fetch(new URL(path,app.url),{...init,redirect:"error"});

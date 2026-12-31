@@ -1,15 +1,74 @@
 import type { PublicNewsArticle, PublicNewsSource } from "../public.server";
 import { CREDIBILITY_GRADE_LABELS_ZH, TIMELINE_STAGE_LABELS_ZH } from "./engine";
-import { DEFAULT_SOURCE_REGISTRY, normalizeSourceId } from "./registry";
+import {
+  DEFAULT_SOURCE_REGISTRY,
+  isProhibitedSource,
+  normalizeSourceId,
+} from "./registry";
 import type {
   AggregatedNewsEvent,
   CredibilityGrade,
   SourceReliabilityTier,
 } from "./types";
 
+export type ConservativeCredibilityTier =
+  | "official"
+  | "authoritative_media"
+  | "market_rumour"
+  | "disputed";
+
+export const CONSERVATIVE_TIER_LABELS_ZH: Record<ConservativeCredibilityTier, string> = {
+  official: "官方確認",
+  authoritative_media: "權威媒體",
+  market_rumour: "市場傳聞",
+  disputed: "存疑待查",
+};
+
+export function mapGradeToConservativeTier(
+  grade: CredibilityGrade,
+): ConservativeCredibilityTier {
+  if (grade === "official_confirmed") return "official";
+  if (grade === "high_credibility" || grade === "credible") {
+    return "authoritative_media";
+  }
+  if (grade === "disputed") return "disputed";
+  return "market_rumour";
+}
+
+/**
+ * Filters public source links to guarantee mandatory verified HTTPS attribution
+ * and zero prohibited-source leakage on UI surfaces.
+ */
+export function filterVerifiedPublicSources(
+  sources: readonly PublicNewsSource[],
+): PublicNewsSource[] {
+  const seen = new Set<string>();
+  const verified: PublicNewsSource[] = [];
+  for (const src of sources) {
+    if (!src.permalink || isProhibitedSource(src.name) || isProhibitedSource(src.permalink)) {
+      continue;
+    }
+    try {
+      const parsed = new URL(src.permalink);
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+        continue;
+      }
+      const key = `${normalizeSourceId(src.name)}|${parsed.toString()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      verified.push(src);
+    } catch {
+      continue;
+    }
+  }
+  return verified;
+}
+
 export type ArticleIntelligenceSummary = {
   grade: CredibilityGrade;
   gradeLabelZh: string;
+  conservativeTier: ConservativeCredibilityTier;
+  conservativeTierLabelZh: string;
   distinctSourceCount: number;
   syndicationCollapsedCount: number;
   sourceCountBadgeZh: string;
@@ -42,9 +101,12 @@ export function articleIntelligenceFromEvent(
       ? "1 個獨立來源"
       : `${credibility.independentSourceCount} 個獨立來源`;
 
+  const conservativeTier = mapGradeToConservativeTier(credibility.grade);
   return {
     grade: credibility.grade,
     gradeLabelZh: credibility.labelZh,
+    conservativeTier,
+    conservativeTierLabelZh: CONSERVATIVE_TIER_LABELS_ZH[conservativeTier],
     distinctSourceCount: credibility.independentSourceCount,
     syndicationCollapsedCount: credibility.syndicationCollapsedCount,
     sourceCountBadgeZh:
@@ -184,9 +246,12 @@ export function assessPublishedArticleIntelligence(
       permalink: src.permalink,
     }));
 
+  const conservativeTier = mapGradeToConservativeTier(grade);
   return {
     grade,
     gradeLabelZh,
+    conservativeTier,
+    conservativeTierLabelZh: CONSERVATIVE_TIER_LABELS_ZH[conservativeTier],
     distinctSourceCount,
     syndicationCollapsedCount: 0,
     sourceCountBadgeZh,

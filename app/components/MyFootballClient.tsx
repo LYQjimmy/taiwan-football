@@ -1,18 +1,33 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { fixtureMatchReasons } from "../../lib/favorites";
+import {
+  exportFavoritesBackupJson,
+  fixtureMatchReasons,
+  parseAndValidateFavoritesImport,
+} from "../../lib/favorites";
+import {
+  classifyTaipeiViewingSlot,
+  resolveTaiwanBroadcast,
+  type BroadcastOverrideTable,
+} from "../../lib/matches/broadcast";
 import {
   COMPETITION_CATEGORIES,
   COMPETITIONS,
 } from "../../lib/matches/catalog";
 import {
+  canonicalTeamKey,
   formatTaipeiDateHeading,
   formatTaipeiDateTime,
   shiftTaipeiDateKey,
   taipeiDateKey,
 } from "../../lib/matches/normalize";
+import {
+  buildMergedFavoritesIcs,
+  buildMergedFavoritesIcsFilename,
+  type IcsFixtureInput,
+} from "../../lib/matches/ics";
 import { KNOWN_TEAMS, displayTeamName } from "../../lib/matches/team-names";
 import type {
   MatchReadState,
@@ -27,6 +42,7 @@ import {
 import { normalizeSearchText } from "../../lib/search-utils";
 import { OverviewMatchCard } from "./OverviewMatchCard";
 import { TeamBadge } from "./TeamBadge";
+import { TeamCalendarExportButton } from "./TeamCalendarExportButton";
 import { useFavorites } from "./useFavorites";
 
 type MyFootballClientProps = {
@@ -40,9 +56,11 @@ type MyFootballClientProps = {
   matchesAttribution?: string | null;
   matchesLastUpdatedAt?: string | null;
   newsUnavailable: boolean;
+  broadcastOverrides?: BroadcastOverrideTable;
 };
 
 type MyScheduleRange = "all" | "today" | "week";
+type ViewingSlotFilter = "all" | "friendly" | "late";
 
 export function MyFootballClient({
   fixtures,
@@ -55,14 +73,29 @@ export function MyFootballClient({
   matchesAttribution = null,
   matchesLastUpdatedAt = null,
   newsUnavailable,
+  broadcastOverrides,
 }: MyFootballClientProps) {
   const effectiveMatchesState: MatchReadState =
     matchesReadState ?? (matchesUnavailable ? "error" : "ready");
-  const { favorites, toggleCompetition, toggleTeam, clearAll, totalCount } =
-    useFavorites();
+  const {
+    favorites,
+    toggleCompetition,
+    toggleTeam,
+    clearAll,
+    replaceFavorites,
+    totalCount,
+  } = useFavorites();
   const [range, setRange] = useState<MyScheduleRange>("all");
+  const [slotFilter, setSlotFilter] = useState<ViewingSlotFilter>("all");
+  const [exportTeamKey, setExportTeamKey] = useState("");
   const [teamFilter, setTeamFilter] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
+  const [mergedExportDoneCount, setMergedExportDoneCount] = useState<number | null>(null);
+  const [backupMessage, setBackupMessage] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const tomorrowKey = useMemo(() => shiftTaipeiDateKey(todayKey, 1), [todayKey]);
   const weekEndKey = useMemo(() => shiftTaipeiDateKey(todayKey, 6), [todayKey]);
@@ -96,7 +129,7 @@ export function MyFootballClient({
     return list;
   }, [fixtures, favorites, totalCount]);
 
-  const visibleFixtures = useMemo(() => {
+  const rangeFilteredFixtures = useMemo(() => {
     return matchedFixtures.filter(({ fixture }) => {
       const dayKey = taipeiDateKey(fixture.kickoffAt);
       if (range === "today") return dayKey === todayKey;
@@ -104,6 +137,122 @@ export function MyFootballClient({
       return true;
     });
   }, [matchedFixtures, range, todayKey, weekEndKey]);
+
+  const slotCounts = useMemo(() => {
+    let friendly = 0;
+    let late = 0;
+    for (const { fixture } of rangeFilteredFixtures) {
+      const slot = classifyTaipeiViewingSlot(fixture.kickoffAt);
+      if (slot.kind === "prime" || slot.kind === "daytime") {
+        friendly += 1;
+      } else {
+        late += 1;
+      }
+    }
+    return { all: rangeFilteredFixtures.length, friendly, late };
+  }, [rangeFilteredFixtures]);
+
+  const visibleFixtures = useMemo(() => {
+    if (slotFilter === "all") return rangeFilteredFixtures;
+    return rangeFilteredFixtures.filter(({ fixture }) => {
+      const slot = classifyTaipeiViewingSlot(fixture.kickoffAt);
+      if (slotFilter === "friendly") {
+        return slot.kind === "prime" || slot.kind === "daytime";
+      }
+      return slot.kind === "late_night" || slot.kind === "overnight";
+    });
+  }, [rangeFilteredFixtures, slotFilter]);
+
+  const mergedFavoritesIcsFixtures = useMemo<IcsFixtureInput[]>(() => {
+    return visibleFixtures.map(({ fixture }) => {
+      const broadcast = resolveTaiwanBroadcast(
+        { competitionSlug: fixture.competition.slug, fixtureId: fixture.id },
+        broadcastOverrides,
+      );
+      return {
+        id: fixture.id,
+        kickoffAt: fixture.kickoffAt,
+        status: fixture.status,
+        round: fixture.round,
+        competitionNameZh: fixture.competition.nameZh,
+        competitionShortName: fixture.competition.shortName,
+        competitionSlug: fixture.competition.slug,
+        homeTeamName: displayTeamName(fixture.homeTeam),
+        awayTeamName: displayTeamName(fixture.awayTeam),
+        broadcastNote: `${broadcast.fullLabelZh}（${broadcast.disclaimerZh}）`,
+      };
+    });
+  }, [visibleFixtures, broadcastOverrides]);
+
+  function handleExportMergedFavoritesIcs() {
+    if (mergedFavoritesIcsFixtures.length === 0) return;
+    const origin =
+      typeof window !== "undefined" ? window.location.origin : undefined;
+    const label =
+      range === "week"
+        ? "我的本週看球行程表"
+        : range === "today"
+          ? "我的今日收藏賽程"
+          : "我的收藏賽程";
+    const ics = buildMergedFavoritesIcs({
+      fixtures: mergedFavoritesIcsFixtures,
+      label,
+      siteUrl: origin,
+    });
+    const filename = buildMergedFavoritesIcsFilename({
+      todayKey,
+      rangeSlug: range === "all" && slotFilter === "all" ? "all" : `${range}-${slotFilter}`,
+    });
+    const blob = new Blob([ics], { type: "text/calendar;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setMergedExportDoneCount(mergedFavoritesIcsFixtures.length);
+    window.setTimeout(() => setMergedExportDoneCount(null), 2600);
+  }
+
+  function handleExportBackupJson() {
+    const json = exportFavoritesBackupJson(favorites);
+    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `my-football-favorites-backup-${todayKey.replace(/-/g, "")}.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setBackupMessage({
+      kind: "ok",
+      text: `已匯出備份檔（${favorites.competitions.length} 項聯賽、${favorites.teams.length} 支球隊）。`,
+    });
+  }
+
+  async function handleImportBackupFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseAndValidateFavoritesImport(text);
+      if (!parsed.ok) {
+        setBackupMessage({ kind: "error", text: parsed.error });
+        return;
+      }
+      replaceFavorites(parsed.state);
+      setBackupMessage({
+        kind: "ok",
+        text: `匯入成功：已還原 ${parsed.state.competitions.length} 項聯賽與 ${parsed.state.teams.length} 支球隊。`,
+      });
+    } catch {
+      setBackupMessage({ kind: "error", text: "讀取備份檔失敗，請重新選擇檔案。" });
+    }
+  }
 
   const groupedByDate = useMemo(() => {
     const groups: Array<{
@@ -221,6 +370,34 @@ export function MyFootballClient({
     [matchedFixtures, todayKey],
   );
 
+  const selectedExportTeam = useMemo(() => {
+    if (favorites.teams.length === 0) return null;
+    return (
+      favorites.teams.find((t) => t.key === exportTeamKey) ?? favorites.teams[0]
+    );
+  }, [favorites.teams, exportTeamKey]);
+
+  const selectedExportTeamIcsFixtures = useMemo<IcsFixtureInput[]>(() => {
+    if (!selectedExportTeam) return [];
+    return fixtures
+      .filter(
+        (fixture) =>
+          canonicalTeamKey(fixture.homeTeam.name) === selectedExportTeam.key ||
+          canonicalTeamKey(fixture.awayTeam.name) === selectedExportTeam.key,
+      )
+      .map((fixture) => ({
+        id: fixture.id,
+        kickoffAt: fixture.kickoffAt,
+        status: fixture.status,
+        round: fixture.round,
+        competitionNameZh: fixture.competition.nameZh,
+        competitionShortName: fixture.competition.shortName,
+        competitionSlug: fixture.competition.slug,
+        homeTeamName: displayTeamName(fixture.homeTeam),
+        awayTeamName: displayTeamName(fixture.awayTeam),
+      }));
+  }, [fixtures, selectedExportTeam]);
+
   return (
     <div className="my-football-shell">
       <section className="my-football-stats" aria-label="個人收藏摘要">
@@ -245,6 +422,38 @@ export function MyFootballClient({
           <p>
             僅保存在此瀏覽器的 LocalStorage，不需帳號登入，也不會傳送至伺服器。
           </p>
+          <div className="favorites-backup-controls" aria-label="收藏清單 JSON 備份與還原">
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              onClick={handleExportBackupJson}
+            >
+              匯出收藏 JSON
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              匯入收藏 JSON
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="sr-only"
+              aria-label="選擇收藏 JSON 備份檔"
+              onChange={handleImportBackupFile}
+            />
+          </div>
+          {backupMessage ? (
+            <p
+              className={`backup-status backup-status--${backupMessage.kind}`}
+              role={backupMessage.kind === "error" ? "alert" : "status"}
+            >
+              {backupMessage.text}
+            </p>
+          ) : null}
           {totalCount > 0 ? (
             confirmClear ? (
               <div className="clear-confirm">
@@ -324,11 +533,93 @@ export function MyFootballClient({
                 className={range === "week" ? "is-active" : undefined}
                 onClick={() => setRange("week")}
               >
-                未來 7 天
+                本週看球行程表
               </button>
             </div>
           ) : null}
         </div>
+
+        {totalCount > 0 && !matchesUnavailable && effectiveMatchesState === "ready" ? (
+          <div className="my-viewing-toolbar" aria-label="台灣觀賽時段篩選與收藏賽程匯出">
+            <div className="slot-filter-pills" role="group" aria-label="依台灣看球時段快速篩選">
+              <button
+                type="button"
+                className={`slot-filter-pill${slotFilter === "all" ? " is-active" : ""}`}
+                aria-pressed={slotFilter === "all"}
+                onClick={() => setSlotFilter("all")}
+              >
+                全部時段 ({slotCounts.all})
+              </button>
+              <button
+                type="button"
+                className={`slot-filter-pill${slotFilter === "friendly" ? " is-active" : ""}`}
+                aria-pressed={slotFilter === "friendly"}
+                onClick={() => setSlotFilter("friendly")}
+              >
+                免熬夜／黃金場 ({slotCounts.friendly})
+              </button>
+              <button
+                type="button"
+                className={`slot-filter-pill${slotFilter === "late" ? " is-active" : ""}`}
+                aria-pressed={slotFilter === "late"}
+                onClick={() => setSlotFilter("late")}
+              >
+                深夜／凌晨熬夜場 ({slotCounts.late})
+              </button>
+            </div>
+            <button
+              type="button"
+              className={`ics-btn${mergedExportDoneCount !== null ? " is-done" : ""}`}
+              disabled={mergedFavoritesIcsFixtures.length === 0}
+              onClick={handleExportMergedFavoritesIcs}
+            >
+              <span aria-hidden="true">{mergedExportDoneCount !== null ? "✓" : "📅"}</span>
+              <span>
+                {mergedExportDoneCount !== null
+                  ? `已匯出 ${mergedExportDoneCount} 場收藏賽程`
+                  : `匯出我的收藏賽程 .ics（${mergedFavoritesIcsFixtures.length} 場）`}
+              </span>
+            </button>
+          </div>
+        ) : null}
+
+        {selectedExportTeam &&
+        !matchesUnavailable &&
+        effectiveMatchesState === "ready" &&
+        fixtures.length > 0 ? (
+          <div className="my-team-export-bar" aria-label="單一球隊整季或區間行事曆匯出">
+            <div className="my-team-export-bar__picker">
+              <strong>單一球隊賽程 .ics 匯出</strong>
+              <label>
+                <span className="sr-only">選擇要匯出的收藏球隊</span>
+                <select
+                  value={selectedExportTeam.key}
+                  onChange={(event) => setExportTeamKey(event.target.value)}
+                >
+                  {favorites.teams.map((team) => (
+                    <option key={team.key} value={team.key}>
+                      {displayTeamName({
+                        name: team.name,
+                        nameZh: team.nameZh,
+                        canonicalKey: team.key,
+                      })}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <TeamCalendarExportButton
+              teamName={displayTeamName({
+                name: selectedExportTeam.name,
+                nameZh: selectedExportTeam.nameZh,
+                canonicalKey: selectedExportTeam.key,
+              })}
+              teamKey={selectedExportTeam.key}
+              fixtures={selectedExportTeamIcsFixtures}
+              todayKey={todayKey}
+            />
+          </div>
+        ) : null}
 
         {totalCount === 0 ? (
           <div className="match-empty">
@@ -424,6 +715,7 @@ export function MyFootballClient({
                         key={fixture.id}
                         fixture={fixture}
                         highlightBadge={reasonLabel}
+                        broadcastOverrides={broadcastOverrides}
                       />
                     ))}
                   </div>

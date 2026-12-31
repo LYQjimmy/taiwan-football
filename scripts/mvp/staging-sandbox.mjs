@@ -28,7 +28,7 @@ export async function runSyntheticStagingSandbox() {
   };
 
   // 1. Main site + D1 + AG-01/AG-02 public routes + simulated Access JWT Admin
-  const app = await site({ ...admin, ...syntheticReads });
+  const app = await site({ ...syntheticReads, ...admin });
   try {
     await seed(app.db);
     evidence.components.d1Migrations = (
