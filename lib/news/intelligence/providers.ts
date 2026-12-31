@@ -802,7 +802,7 @@ function extractAtomLinkHrefLinear(block: string, lowerBlock: string): string {
 function combineFeedDescription(
   summaryText: string,
   contentText: string,
-  maxChars = 1600,
+  maxChars = 2500,
 ): string {
   const s = summaryText.trim();
   const c = contentText.trim();
